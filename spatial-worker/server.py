@@ -18,16 +18,16 @@ from face_gate import PROVIDER_FACE_REVIEW_CODE, flagged_images
 from face_mask import FaceMaskingError, masking_provenance, missing_review_files
 from photo_pipeline import prepare_photo_dataset
 from scene_frame import analyse_dataset
-from source_set import prepare_source_set, read_prepared_record, write_prepared_record
+from source_set import apply_reviewed_set, prepare_source_set, read_prepared_record, write_prepared_record
 from splat_variants import OUTPUT_PROTOCOL, OUTPUT_VARIANTS, convert_export
 from video_pipeline import WorkerError, prepare_video_dataset
-from worker_token import NonceCache, TokenError, mask_flags, request_mode, verify_token
+from worker_token import NonceCache, TokenError, mask_flags, request_mode, review_request, verify_token
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 WORKER_AUTH_KEY_PATH = os.environ.get("WORKER_AUTH_KEY_PATH", "/var/lib/kubus-node/worker-auth.key")
 
 
-WORKER_VERSION = "kubus-spatial-worker/13"
+WORKER_VERSION = "kubus-spatial-worker/14"
 WORKER_INSTANCE_ID = str(uuid.uuid4())
 SHARED_ROOT = pathlib.Path("/var/lib/kubus-node").resolve()
 control = JobControl("/var/lib/kubus-node/private/worker-control", tree_root=SHARED_ROOT)
@@ -101,8 +101,11 @@ def health() -> dict[str, Any]:
         "capabilities": ["spatial.reconstruct", "spatial.gaussianSplat"],
         # Input modes `spatial.reconstruct` accepts: posed frames, one video, still photos, or photos plus one video.
         # `source_set` (photos and any number of clips) prepares a masked, posed dataset and stops before training;
+        # `reviewed_set` applies the artist's mask review decisions to such a dataset and stops before training too;
         # `prepared` trains such a dataset, as a remote provider does for the managed requester.
-        "inputModes": ["frames", "video", "photos", "mixed", "source_set", "prepared"],
+        "inputModes": ["frames", "video", "photos", "mixed", "source_set", "reviewed_set", "prepared"],
+        # The mask review (`input.maskReview: "collect"` on `source_set`, then `reviewed_set`; see mask_review.py).
+        "maskReview": 1,
         # Face masking of photos and video frames before reconstruction (`input.maskFaces`); see face_mask.py.
         "faceMasking": True,
         # The images face masking flags carry `file` (and a frame's `seconds`) in `needsLook.items`, so the Node can keep
@@ -136,7 +139,7 @@ def authorize_worker(token: str | None, request: JobRequest, purpose: str) -> No
         if purpose == "process":
             bound = {
                 "capture_directory": request.captureDirectory, "output_directory": request.outputDirectory,
-                "mode": request_mode(request.input), "mask": mask_flags(request.input),
+                "mode": request_mode(request.input), "mask": mask_flags(request.input), "review": review_request(request.input),
             }
         verify_token(token, secret, job_id=request.jobId, type_=request.type, purpose=purpose, seen=TOKEN_NONCES, **bound)
     except TokenError as error:
@@ -247,9 +250,11 @@ def require_no_face_review(record: dict) -> None:
         raise WorkerError(PROVIDER_FACE_REVIEW_CODE, f"{flagged} image(s) of the prepared dataset were flagged for a face review; the run stops before training", 422, {"count": flagged})
 
 
-def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, mask: bool) -> dict[str, Any]:
-    """The managed requester's stage: a masked, posed dataset and per-input feedback, without training."""
-    prepared = prepare_source_set(runner, capture, output, progress, mask=mask)
+def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, mask: bool, review_dir: pathlib.Path | None = None) -> dict[str, Any]:
+    """The managed requester's stage: a masked, posed dataset and per-input feedback, without training.
+
+    With `review_dir` (`maskReview: "collect"`) the unmasked review set goes there, beside the dataset and never into it."""
+    prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
     masked = masking_provenance(prepared["masking"])
     require_review_files(output, masked)
     dataset = prepared["dataset"]
@@ -269,8 +274,11 @@ def run_reconstruction(request: ProcessRequest):
     if request.type != "spatial.reconstruct":
         raise HTTPException(status_code=422, detail="job_type_not_supported_by_worker")
     mode = request.input.get("mode") or "frames"
-    if mode not in ("frames", "video", "photos", "mixed", "source_set", "prepared"):
+    if mode not in ("frames", "video", "photos", "mixed", "source_set", "reviewed_set", "prepared"):
         raise HTTPException(status_code=422, detail="input_mode_not_supported_by_worker")
+    review_value = request.input.get("maskReview")
+    if review_value is not None and (mode != "source_set" or review_value != "collect"):
+        raise WorkerError("mask_review_invalid", "maskReview is 'collect' and only applies to the source_set mode", 422)
     output.mkdir(parents=True, exist_ok=True)
     provenance: dict[str, Any] = {}
     timings: dict[str, float] = {}
@@ -281,7 +289,20 @@ def run_reconstruction(request: ProcessRequest):
     mask_photos = isinstance(mask, dict) and mask.get("photos") is True
     mask_video = isinstance(mask, dict) and mask.get("video") is True
     if mode == "source_set":
-        return prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video)
+        collecting = review_value == "collect"
+        if collecting and not (mask_photos or mask_video):
+            raise WorkerError("mask_review_invalid", "A mask review needs face masking of the photos or the video", 422)
+        return prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video,
+                            review_dir=output / "review" if collecting else None)
+    if mode == "reviewed_set":
+        applied = apply_reviewed_set(runner, capture, output, progress)
+        record = {"workerVersion": WORKER_VERSION, "sfm": applied["sfm"], "inputs": applied["inputs"],
+                  "faceMasking": applied["faceMasking"], "maskReview": applied["maskReview"]}
+        # Same checks and record as the other prepared stage; the dataset carries no flags, so nothing is left to keep.
+        require_review_files(output, applied["faceMasking"])
+        write_prepared_record(applied["dataset"], record)
+        progress("prepared", {"views": applied["sfm"].get("registeredViews")})
+        return {"prepared": {"path": str(applied["dataset"].relative_to(output)), **record}}
     if mode == "video":
         prepared = prepare_video_dataset(runner, capture, output, progress, mask_video=mask_video)
         dataset = prepared["dataset"]

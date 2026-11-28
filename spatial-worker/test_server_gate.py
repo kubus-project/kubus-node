@@ -189,6 +189,42 @@ class ServerGateTests(unittest.TestCase):
         self.addCleanup(lambda: (setattr(self.server, "gpu_info", previous[0]), setattr(self.server, "REAPS_ORPHANS", previous[1])))
         self.assertIs(self.server.health()["reapsOrphans"], False)
 
+    def test_health_advertises_the_mask_review_and_its_input_mode(self):
+        previous = self.server.gpu_info
+        self.server.gpu_info = lambda: {"available": True, "name": "test"}
+        self.addCleanup(setattr, self.server, "gpu_info", previous)
+        health = self.server.health()
+        self.assertEqual(health["version"], "kubus-spatial-worker/14")
+        self.assertEqual(health["maskReview"], 1)
+        self.assertIn("reviewed_set", health["inputModes"])
+        self.assertIn("source_set", health["inputModes"])
+
+    def test_the_review_request_must_be_the_one_the_token_names(self):
+        collect = self.request.model_copy(update={"input": {"mode": "source_set", "maskReview": "collect"}})
+        plain = self.request.model_copy(update={"input": {"mode": "source_set"}})
+        self.server.authorize_worker(token(mode="source_set", maskReview="collect"), collect, "process")
+        with self.assertRaises(self.http) as raised:
+            self.server.authorize_worker(token(mode="source_set"), collect, "process")
+        self.assertEqual(raised.exception.status_code, 401)
+        with self.assertRaises(self.http) as raised:
+            self.server.authorize_worker(token(mode="source_set", maskReview="collect"), plain, "process")
+        self.assertEqual(raised.exception.status_code, 401)
+
+    def test_a_review_request_is_refused_outside_source_set_and_for_unknown_values(self):
+        from unittest import mock
+
+        from video_pipeline import WorkerError
+
+        # Refused before anything is created on disk: the CUDA check is patched so the mode and review checks are reached.
+        with mock.patch.object(self.server.torch.cuda, "is_available", return_value=True):
+            for input_ in ({"mode": "prepared", "maskReview": "collect"}, {"mode": "source_set", "maskReview": "yes"},
+                           {"mode": "reviewed_set", "maskReview": "collect"}):
+                with self.subTest(input=input_):
+                    request = self.request.model_copy(update={"input": input_})
+                    with self.assertRaises(WorkerError) as raised:
+                        self.server.run_reconstruction(request)
+                    self.assertEqual(raised.exception.code, "mask_review_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()
