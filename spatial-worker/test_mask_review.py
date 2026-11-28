@@ -3,6 +3,7 @@
 The detector is a fake that reports the boxes it is given (and the large detections it leaves for a look); COLMAP and
 ffmpeg are fakes; Pillow and NumPy are real. Nothing here needs the GPU, the network or the detector weights.
 """
+import io
 import json
 import os
 import pathlib
@@ -60,6 +61,24 @@ def is_flat(pixels, margin=MARGIN):
 
 def inside(region_pixels, margin=MARGIN):
     return int(np.ptp(region_pixels[margin:-margin, margin:-margin])) > 60
+
+
+def quantization_at(quality):
+    """The quantisation tables Pillow writes at `quality`. They depend on the quality alone, not on the picture."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 16), (90, 120, 150)).save(buffer, "JPEG", quality=quality)
+    buffer.seek(0)
+    with Image.open(buffer) as encoded:
+        return encoded.quantization
+
+
+def carries_metadata(path):
+    """True when a JPEG has an EXIF, ICC or XMP segment, read from its headers and from the bytes themselves."""
+    with Image.open(path) as opened:
+        if {"exif", "icc_profile", "xmp"} & set(opened.info):
+            return True
+    data = pathlib.Path(path).read_bytes()
+    return any(marker in data for marker in (b"Exif\x00\x00", b"ICC_PROFILE\x00", b"http://ns.adobe.com/xap/1.0/"))
 
 
 class MaskReviewCase(unittest.TestCase):
@@ -153,10 +172,32 @@ class StageAWritesTheReviewSet(MaskReviewCase):
                 self.assertEqual(original.size, dataset.size)
                 self.assertEqual(original.info.get("exif") is not None, dataset.info.get("exif") is not None)
         with Image.open(work / "review" / "crop" / "photo_00000.0.jpg") as crop:
-            self.assertLessEqual(max(crop.size), 512)
+            self.assertLessEqual(max(crop.size), 256)
         with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
             self.assertLessEqual(max(thumb.size), 1024)
         self.assertEqual(result["masking"]["photos"], [1] * 30)
+
+    def test_the_unmasked_pictures_are_as_small_as_the_decision_allows_and_carry_no_metadata(self):
+        # A thumb-original is at most 320 px on the long side at quality 70, a crop at most 256 px at quality 80,
+        # and neither carries the photograph's EXIF (make, model, focal length). The blurred thumbnail keeps its own size.
+        work, _ = self.collect()
+        self.assertTrue(carries_metadata(work / "review" / "original" / "photo_00000.jpg"), "the fixture's unmasked original has EXIF")
+        for name in ("photo_00000", "photo_00029"):
+            original = work / "review" / "thumb-original" / f"{name}.jpg"
+            with Image.open(original) as opened:
+                self.assertEqual(max(opened.size), 320)  # a 640 x 480 photograph reduced to the limit
+                self.assertEqual(opened.quantization, quantization_at(70))
+            self.assertFalse(carries_metadata(original))
+        crop = work / "review" / "crop" / "photo_00000.0.jpg"  # the masked region's crop is 270 x 282 px: reduced to the limit
+        with Image.open(crop) as opened:
+            self.assertEqual(max(opened.size), 256)
+            self.assertEqual(opened.quantization, quantization_at(80))
+        self.assertFalse(carries_metadata(crop))
+        # The flagged region's crop is 188 x 201 px, inside the limit: it is kept at its own size, and an enlarging writer would give 256.
+        with Image.open(work / "review" / "crop" / "photo_00000.1.jpg") as opened:
+            self.assertLess(max(opened.size), 256, "a crop smaller than its limit is not enlarged to the limit")
+        with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
+            self.assertEqual(thumb.quantization, quantization_at(80))
 
     def test_the_original_is_unmasked_while_the_dataset_copy_is_flat_inside_the_mask(self):
         work, _ = self.collect()
