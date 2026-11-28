@@ -1,0 +1,556 @@
+import crypto from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
+import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
+import { ManagedRequesterBridge, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
+import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, validateReviewManifest } from '../src/compute/maskReview.js';
+import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
+
+/**
+ * The reviewed prepare (0.8.9, contract section 2) on the requester Node. The worker is a fake that writes what stage A and
+ * stage B write (the set, the dataset, `prepared.json`) and reads `apply.json` the way the real stage B does; the backend is
+ * a stateful fake of the mask-review routes (section 3.2), so every step's state rules are the ones the bridge relies on.
+ */
+
+const nodeId = '44444444-4444-4444-8444-444444444444';
+const reconstructionId = '9b6f6f0e-2d3c-4b8a-9a52-6c1f3e0d7a11';
+const providerA = '66666666-6666-4666-8666-666666666666';
+const jobId = '88888888-8888-4888-8888-888888888888';
+const PHOTO_ID = '11111111-1111-4111-8111-111111111111';
+const CLIP_ID = '22222222-2222-4222-8222-222222222222';
+const photo = Buffer.from('a photo of the artwork, eleven bytes over a chunk');
+const clip = Buffer.alloc(40, 9);
+const sha = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
+const logger = { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } as never;
+const providerKey = crypto.generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+const BINDING = 'c'.repeat(64);
+
+/** What the manifest of the fixture set says: one photo with one masked region, so three uploads are expected. */
+const EXPECTED_UPLOADS = [
+  { kind: 'thumb', name: 'photo_00000' },
+  { kind: 'original', name: 'photo_00000' },
+  { kind: 'crop', name: 'photo_00000.0' },
+];
+const UNMASKED_FULL = 'UNMASKED FULL RESOLUTION';
+const FIXTURE_FILES: Record<string, string> = {
+  'review/original/photo_00000.jpg': UNMASKED_FULL,
+  'review/thumb/photo_00000.jpg': 'thumb, masked',
+  'review/thumb-original/photo_00000.jpg': 'thumb, unmasked source',
+  'review/crop/photo_00000.0.jpg': 'crop, unmasked',
+};
+const manifestFixture = () => ({
+  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/14',
+  groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
+  images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
+});
+const decisionsFixture = () => ({ images: { photo_00000: { exclude: false, regions: { 0: 'show' } } } });
+
+type ReviewState = 'collecting' | 'awaiting' | 'decided' | 'applied' | 'expired' | null;
+interface Review { state: ReviewState; digest: string | null; manifest?: unknown; images: Map<string, Buffer>; decisions?: Record<string, unknown>; decisionsSha256?: string; summary?: unknown }
+
+let dataRoot: string;
+let sources: Map<string, Buffer>;
+let calls: Array<{ action: string; body: Record<string, unknown> }>;
+let review: Review;
+let puts: Array<{ kind: string; name: string; bytes: Buffer }>;
+let putCount: number;
+let failPutAt: number | null;
+let failNextApplied: boolean;
+let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean };
+let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
+let failures: string[];
+
+function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
+  return {
+    id: reconstructionId, artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', attempt: 1, state: 'preparing', stage: null,
+    sourceRevision: 3, sourceDigest: 'd'.repeat(64), chunkSizeBytes: 16, cancelRequested: false, computeJobId: null,
+    providerNodeId: null, candidateDraftId: null, leaseExpiresAt: null,
+    files: [
+      { id: PHOTO_ID, format: 'jpeg', sizeBytes: photo.length, sha256: sha(photo) },
+      { id: CLIP_ID, format: 'mp4', sizeBytes: clip.length, sha256: sha(clip) },
+    ],
+    ...overrides,
+  };
+}
+
+/** The attempt as the backend's claim view shows it: required, and the review's state at this moment. */
+function reviewAttempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
+  return attempt({ maskReview: { required: true, state: review.state }, ...overrides });
+}
+
+function job(): RemoteComputeJob {
+  return {
+    id: jobId, providerNodeId: providerA, type: 'spatial.reconstruct', protocolVersion: 'kubus.compute/1', jobSpecVersion: 'kubus.spatial-job/1',
+    requirements: {}, inputCid: 'bafyinput', inputBytes: 10, inputHash: 'a'.repeat(64), inputKeyEnvelope: {}, canonicalJobSpec: {}, jobSpecHash: 'b'.repeat(64),
+    state: 'PROCESSING', createdAt: '', expiresAt: '', outputCids: [], verification: { providerSigningPublicKey: providerKey }, requesterReceipt: { payload: { binding: BINDING } },
+  } as RemoteComputeJob;
+}
+
+function missingUploads(): Array<{ kind: string; name: string }> {
+  return EXPECTED_UPLOADS.filter(item => !review.images.has(`${item.kind}/${item.name}`));
+}
+
+/** The backend's review routes (section 3.2), with the state rules the bridge depends on. */
+function reviewRoute(action: string, body: Record<string, unknown>): unknown {
+  if (action === 'mask-review') {
+    const digest = canonicalSha256(body.manifest);
+    if (review.digest !== digest) {
+      // A different digest in any state resets the review to collecting (and forgets the images and decisions).
+      review = { state: 'collecting', digest, manifest: body.manifest, images: new Map() };
+    }
+    return { state: review.state, missing: missingUploads() };
+  }
+  if (action === 'mask-review/ready') {
+    if (review.state === 'awaiting') return { state: 'awaiting' };
+    const lacking = missingUploads();
+    if (lacking.length) throw new KubusApiError('incomplete', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_INCOMPLETE', missing: lacking });
+    review.state = 'awaiting';
+    return { state: 'awaiting' };
+  }
+  if (action === 'mask-review/applied') {
+    if (failNextApplied) { failNextApplied = false; throw new KubusApiError('boom', 500, { success: false }); }
+    if (review.state === 'applied') return { state: 'applied' };
+    if (review.state !== 'decided' || body.decisionsSha256 !== review.decisionsSha256) throw new KubusApiError('state', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_STATE' });
+    review.state = 'applied';
+    review.summary = body.summary;
+    review.images.clear();
+    return { state: 'applied' };
+  }
+  return undefined;
+}
+
+function decide(decisions: Record<string, unknown>, digest = canonicalSha256(decisions)): void {
+  review.state = 'decided';
+  review.decisions = decisions;
+  review.decisionsSha256 = digest;
+}
+
+function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
+  const api = {
+    claimReconstruction: vi.fn(async () => null as ManagedReconstruction | null),
+    reconstructionRetention: vi.fn(async () => ({ purge: [] as string[] })),
+    ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[]) => ({ acknowledged: ids.length })),
+    readReconstructionChunk: vi.fn(async (_id: string, fileId: string, offset: number) => sources.get(fileId)!.subarray(offset, offset + 16)),
+    getReconstructionComputeJob: vi.fn(async () => job()),
+    appendReconstructionCandidate: vi.fn(async () => { throw new Error('not used'); }),
+    getMaskReview: vi.fn(async () => ({
+      state: review.state ?? 'none', manifestSha256: review.digest ?? undefined,
+      ...(review.state === 'decided' || review.state === 'applied' ? { decisions: review.decisions, decisionsSha256: review.decisionsSha256 } : {}),
+    })),
+    putMaskReviewImage: vi.fn(async (_id: string, kind: string, name: string, bytes: Buffer) => {
+      putCount += 1;
+      if (failPutAt === putCount) { failPutAt = null; throw new Error('connection reset'); }
+      if (review.state !== 'collecting') throw new KubusApiError('state', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_COLLECTING' });
+      puts.push({ kind, name, bytes: Buffer.from(bytes) });
+      review.images.set(`${kind}/${name}`, Buffer.from(bytes));
+      return { state: 'collecting' };
+    }),
+    reconstructionCall: vi.fn(async (id: string, action: string, body: Record<string, unknown>) => {
+      calls.push({ action, body });
+      if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'] });
+      const reviewed = reviewRoute(action, body);
+      if (reviewed !== undefined) return reviewed;
+      if (action === 'providers') return providers.filter(item => !((body.excludeNodeIds as string[] | undefined) ?? []).includes(item.nodeId));
+      if (action === 'compute-job') return { computeJobId: jobId };
+      if (action === 'failure') { failures.push(String(body.code)); return {}; }
+      return {};
+    }),
+  };
+  const captures = { registerRemote: vi.fn(async (record: unknown) => record), removeRemote: vi.fn(async () => undefined) };
+  const transport = { encryptCapture: vi.fn(async () => ({ inputCid: 'bafyinput1', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 2 } })) };
+  const remote = {
+    stagePrivateOutput: vi.fn(), signedAcknowledgement: vi.fn(),
+    releaseInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
+    releaseUnusedInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
+    releaseInputsOwnedBy: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
+  };
+  const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> => runWorker(input));
+  const cancelPrepare = vi.fn(async () => undefined);
+  const bridge = new ManagedRequesterBridge({ api: api as never, nodeId: () => nodeId, dataRoot, prepare, cancelPrepare, captures: captures as never, transport: transport as never, remote: remote as never, logger, ...extra });
+  return { bridge, api, captures, transport, remote, prepare };
+}
+
+async function writeTree(root: string, files: Record<string, string>): Promise<void> {
+  for (const [relative, content] of Object.entries(files)) {
+    await fs.mkdir(path.dirname(path.join(root, relative)), { recursive: true });
+    await fs.writeFile(path.join(root, relative), content);
+  }
+}
+
+async function listTree(root: string, prefix = ''): Promise<string[]> {
+  const out: string[] = [];
+  for (const entry of await fs.readdir(path.join(root, prefix), { withFileTypes: true }).catch(() => [])) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...await listTree(root, relative));
+    else out.push(relative);
+  }
+  return out.sort();
+}
+
+const exists = (file: string) => fs.stat(file).then(() => true, () => false);
+
+function prepared(flagged: boolean, maskReview?: Record<string, unknown>): string {
+  const look = (images: number) => ({ images, weakExcluded: 0, largeBelowCertain: images, items: images ? [{ image: 0, largeBelowCertain: 1, file: 'dataset/images/photo_00000.jpg' }] : [] });
+  const clean = { images: 0, weakExcluded: 0, largeBelowCertain: 0, items: [] };
+  return JSON.stringify({ schema: 'kubus.prepared-dataset/1', faceMasking: { photos: { ran: true, needsLook: flagged ? look(1) : clean }, video: { ran: true, needsLook: clean } }, ...(maskReview ? { maskReview } : {}) });
+}
+
+/** The worker: stage A (`collect`) and stage B (`reviewed_set`), with the failures the tests ask for. */
+async function runWorker(input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> {
+  const run: (typeof runs)[number] = { review: input.review, captureDirectory: input.captureDirectory, outputDirectory: input.outputDirectory, seen: [] };
+  runs.push(run);
+  const dataset = path.join(input.outputDirectory, 'dataset');
+  if (worker.unsupported) return { ok: false, code: 'mask_review_unsupported', inputs: [], details: {} };
+  if (!input.review || input.review.kind === 'collect') {
+    await writeTree(dataset, { 'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}', 'prepared.json': prepared(worker.flaggedStageA) });
+    await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifestFixture()), ...FIXTURE_FILES });
+    return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
+  }
+  run.seen = await listTree(input.captureDirectory);
+  const apply = JSON.parse(await fs.readFile(path.join(input.captureDirectory, 'apply.json'), 'utf8')) as Record<string, unknown>;
+  run.apply = apply;
+  const record = { schema: 'kubus.mask-review/1', decisionsSha256: worker.wrongRecordDigest ? 'f'.repeat(64) : apply.decisionsSha256, reviewedImages: 1, shownRegions: 1, addedMasks: 0, excludedImages: 0 };
+  await writeTree(dataset, { 'images/photo_00000.jpg': 'final copy', 'transforms.json': '{"frames":[]}', 'prepared.json': prepared(worker.flaggedStageB, record) });
+  return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
+}
+
+const root = () => path.join(dataRoot, 'private', 'reconstructions', reconstructionId);
+const actions = () => calls.map(call => call.action);
+
+beforeEach(async () => {
+  dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-mask-review-'));
+  sources = new Map([[PHOTO_ID, photo], [CLIP_ID, clip]]);
+  calls = [];
+  puts = [];
+  putCount = 0;
+  failPutAt = null;
+  failNextApplied = false;
+  failures = [];
+  review = { state: null, digest: null, images: new Map() };
+  providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false };
+  runs = [];
+});
+
+afterEach(async () => { await fs.rm(dataRoot, { recursive: true, force: true }); });
+
+describe('mask review: the reviewed prepare on the requester bridge', () => {
+  test('stage A keeps the set, the backend gets it, the artist decides, stage B makes the only capture, and then it is matched', async () => {
+    const { bridge, api, prepare } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    // Stage A ran once, and the review is with the backend, waiting for a decision.
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+    expect(review.state).toBe('awaiting');
+    expect(actions()).toEqual(expect.arrayContaining(['mask-review', 'mask-review/ready']));
+    // Every expected image was sent, the unmasked full-resolution originals never were, and nothing was kept as a capture yet.
+    expect(puts.map(put => `${put.kind}/${put.name}`).sort()).toEqual(EXPECTED_UPLOADS.map(item => `${item.kind}/${item.name}`).sort());
+    expect(puts.some(put => put.bytes.toString() === UNMASKED_FULL)).toBe(false);
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+    expect(api.getMaskReview).not.toHaveBeenCalled();
+    expect(prepare).toHaveBeenCalledTimes(1);
+
+    // The artist decides; the next pass applies the decisions and matches the result.
+    decide(decisionsFixture());
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
+    expect(runs[1]!.apply).toEqual(applyDocument(canonicalSha256(decisionsFixture()), decisionsFixture().images));
+    // Stage B saw the stage A dataset, the review set with its unmasked originals, and the apply file.
+    expect(runs[1]!.seen).toEqual(expect.arrayContaining(['apply.json', 'dataset/prepared.json', 'review/review.json', 'review/original/photo_00000.jpg']));
+    // The backend hears that the decisions are applied before the attempt is matched to a provider.
+    expect(actions().indexOf('mask-review/applied')).toBeGreaterThan(-1);
+    expect(actions().indexOf('mask-review/applied')).toBeLessThan(actions().indexOf('compute-job'));
+    expect(calls.find(call => call.action === 'mask-review/applied')!.body).toMatchObject({ nodeId, decisionsSha256: canonicalSha256(decisionsFixture()), summary: { schema: 'kubus.mask-review/1', shownRegions: 1 } });
+    // Only the masked dataset is the capture; the review set, stage A and stage B are gone.
+    expect(await listTree(path.join(root(), 'capture'))).toEqual(expect.arrayContaining(['capture.json', 'dataset/prepared.json', 'dataset/images/photo_00000.jpg']));
+    expect((await listTree(path.join(root(), 'capture'))).some(file => file.includes('original') || file.startsWith('review'))).toBe(false);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-b'))).toBe(false);
+    expect(review.state).toBe('applied');
+    expect(review.summary).toMatchObject({ shownRegions: 1 });
+    expect(await fs.readFile(path.join(root(), 'capture', 'dataset', 'images', 'photo_00000.jpg'), 'utf8')).toBe('final copy');
+  });
+
+  test('a restart after stage A resumes at the upload, without running stage A again', async () => {
+    const first = makeHarness();
+    failPutAt = 2;
+    await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('connection reset');
+    expect(runs).toHaveLength(1);
+    // The second image went wrong: the first one is with the backend, the attempt is still `collected` here.
+    expect(review.images.size).toBe(1);
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs).toHaveLength(1);
+    expect(review.state).toBe('awaiting');
+    // Each image is stored once: the one sent before the failure is not sent again.
+    expect(review.images.size).toBe(EXPECTED_UPLOADS.length);
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+  });
+
+  test('a restart after the decision is applied but before the backend is told resumes the acknowledgement, without re-running stage B', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    failNextApplied = true;
+    await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('boom');
+    // The capture exists and the decisions are recorded locally; the backend still says decided.
+    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    expect(review.state).toBe('decided');
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
+    expect(review.state).toBe('applied');
+    expect(actions()).toEqual(expect.arrayContaining(['compute-job']));
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+  });
+
+  test('while the artist decides, each pass renews the lease only once in four minutes and does nothing else', async () => {
+    const { bridge, prepare } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    const before = prepare.mock.calls.length;
+    await bridge.advance(nodeId, reviewAttempt());
+    await bridge.advance(nodeId, reviewAttempt());
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(calls.filter(call => call.action === 'progress' && call.body.stage === 'awaiting_mask_review')).toHaveLength(1);
+    expect(prepare.mock.calls.length).toBe(before);
+    expect(calls.filter(call => call.action === 'mask-review')).toHaveLength(1);
+  });
+
+  test('a cancel while awaiting removes the review set and the stage directories, and the cleanup is reported complete', async () => {
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    expect(runs).toHaveLength(1);
+  });
+
+  test('decisions whose digest does not match what arrived are never applied, and nothing is sent', async () => {
+    const { bridge, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture(), 'a'.repeat(64));
+    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toMatchObject({ code: 'mask_review_decisions_mismatch' });
+    expect(runs).toHaveLength(1);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+  });
+
+  test('a worker without the review stages fails the attempt before anything is sent', async () => {
+    const { bridge, transport } = makeHarness();
+    worker.unsupported = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(calls.find(call => call.action === 'failure')!.body).toMatchObject({ nodeId, code: 'mask_review_unsupported' });
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a flagged stage A dataset goes to the artist, it is not a failure', async () => {
+    const { bridge } = makeHarness();
+    worker.flaggedStageA = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('awaiting');
+    expect(actions()).not.toContain('failure');
+  });
+
+  test('stage B that still shows a flagged face fails the attempt, and the review files go', async () => {
+    const { bridge, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    worker.flaggedStageB = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['face_review_required']);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-b'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a stage B record that names other decisions than the ones applied is not kept', async () => {
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    worker.wrongRecordDigest = true;
+    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toMatchObject({ code: 'mask_review_record_mismatch' });
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(actions()).not.toContain('mask-review/applied');
+  });
+
+  test('a review set the worker wrote unreadably fails as masking did not run, and nothing is uploaded', async () => {
+    const { bridge } = makeHarness();
+    worker.invalidReviewSet = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['face_masking_failed']);
+    expect(actions()).not.toContain('mask-review');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+  });
+
+  test('a purge removes the review set and its stage directories with the attempt', async () => {
+    const { bridge, api } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    await bridge.purgeExpired(nodeId);
+    expect(await exists(root())).toBe(false);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId]);
+  });
+
+  test('a sweep of an attempt nobody advances removes the review files and reports the cleanup complete', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    const second = makeHarness({ abandonedAfterMs: -1 });
+    await second.bridge.sweep(nodeId);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('an attempt the backend does not review takes the unchanged route, with no review request to the worker', async () => {
+    const { bridge, prepare } = makeHarness();
+    await bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
+    expect(actions()).not.toContain('mask-review');
+    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    expect(actions()).toContain('compute-job');
+  });
+
+  test('a backend that predates the review field is the same as required false', async () => {
+    const { bridge, prepare } = makeHarness();
+    await bridge.advance(nodeId, attempt());
+    expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
+    expect(actions()).not.toContain('mask-review');
+  });
+});
+
+describe('mask review: the requester side of the worker', () => {
+  const health = (extra: Record<string, unknown> = {}) => ({ status: 'ready', inputModes: ['source_set', 'reviewed_set'], faceMasking: true, workerInstanceId: 'w1', maskReview: 1, ...extra });
+  const masking = { photos: true, video: true };
+
+  test('stage A asks for the review set on the source_set request, and binds that same request in the token', async () => {
+    const issue = vi.fn(async () => 'token');
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/health')) return new Response(JSON.stringify(health()));
+      bodies.push(JSON.parse(String((init as RequestInit).body)));
+      return new Response(JSON.stringify({ prepared: { path: 'dataset', sfm: {}, inputs: [] } }));
+    });
+    try {
+      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue } as never });
+      await prepare({ jobId, captureDirectory: '/set', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'collect' } });
+      expect(bodies[0]!.input).toEqual({ mode: 'source_set', maskFaces: masking, maskReview: 'collect' });
+      expect(issue).toHaveBeenCalledWith(jobId, 'spatial.reconstruct', { purpose: 'process', captureDirectory: '/set', outputDirectory: '/out', input: { mode: 'source_set', maskFaces: masking, maskReview: 'collect' } });
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  test('stage B runs in the reviewed_set mode with no review request of its own', async () => {
+    const issue = vi.fn(async () => 'token');
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/health')) return new Response(JSON.stringify(health()));
+      bodies.push(JSON.parse(String((init as RequestInit).body)));
+      return new Response(JSON.stringify({ prepared: { path: 'dataset', sfm: {}, inputs: [] } }));
+    });
+    try {
+      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue } as never });
+      await prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } });
+      expect(bodies[0]!.input).toEqual({ mode: 'reviewed_set', maskFaces: masking });
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  test('a worker without maskReview >= 1 or the reviewed_set mode is refused as unsupported, before any run', async () => {
+    for (const unsupported of [health({ maskReview: undefined }), health({ maskReview: 0 }), health({ inputModes: ['source_set'] })]) {
+      const requests: string[] = [];
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+        requests.push(String(url));
+        return String(url).endsWith('/health') ? new Response(JSON.stringify(unsupported)) : new Response('{}', { status: 500 });
+      });
+      try {
+        const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
+        await expect(prepare({ jobId, captureDirectory: '/set', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'collect' } }))
+          .resolves.toEqual({ ok: false, code: 'mask_review_unsupported', inputs: [], details: {} });
+        expect(requests.some(url => url.endsWith('/v1/process'))).toBe(false);
+      } finally { fetchMock.mockRestore(); }
+    }
+  });
+
+  test('a typed review refusal from the worker keeps its code', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
+      ? new Response(JSON.stringify(health()))
+      : new Response(JSON.stringify({ detail: { code: 'mask_review_incomplete', message: 'a flagged region has no decision', details: {} } }), { status: 422 })));
+    try {
+      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
+      await expect(prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } }))
+        .resolves.toMatchObject({ ok: false, code: 'mask_review_incomplete' });
+    } finally { fetchMock.mockRestore(); }
+  });
+});
+
+describe('mask review: the backend calls', () => {
+  const client = (fetchFn: typeof fetch) => {
+    vi.stubGlobal('fetch', fetchFn);
+    return new KubusApiClient({ baseUrl: 'http://backend', auth: { headers: () => ({ Authorization: 'Bearer test' }) } as never, retries: 0 });
+  };
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  test('an image is sent as a binary PUT that names its digest and the node, and the review is read with the node', async () => {
+    const seen: Array<{ url: string; method?: string; headers: Record<string, string>; body?: Uint8Array }> = [];
+    const api = client((async (url: string | URL | Request, init?: RequestInit) => {
+      const request = init as RequestInit;
+      seen.push({ url: String(url), method: request.method, headers: request.headers as Record<string, string>, body: request.body as Uint8Array | undefined });
+      if (request.method === 'PUT') return new Response(JSON.stringify({ success: true, data: { state: 'collecting' } }));
+      return new Response(JSON.stringify({ success: true, data: { state: 'decided', decisionsSha256: 'a'.repeat(64) } }));
+    }) as typeof fetch);
+    const bytes = Buffer.from('crop bytes');
+    await expect(api.putMaskReviewImage(reconstructionId, 'crop', 'photo_00000.0', bytes, nodeId)).resolves.toEqual({ state: 'collecting' });
+    expect(seen[0]!.url).toBe(`http://backend/api/spatial/reconstruction-bridge/${reconstructionId}/mask-review/images/crop/photo_00000.0?nodeId=${nodeId}`);
+    expect(seen[0]!.method).toBe('PUT');
+    expect(seen[0]!.headers['X-Kubus-Sha256']).toBe(sha(bytes));
+    expect(seen[0]!.headers['Content-Type']).toBe('application/octet-stream');
+    expect(Buffer.from(seen[0]!.body!).equals(bytes)).toBe(true);
+    await expect(api.getMaskReview(reconstructionId, nodeId)).resolves.toMatchObject({ state: 'decided' });
+    expect(seen[1]!.url).toBe(`http://backend/api/spatial/reconstruction-bridge/${reconstructionId}/mask-review?nodeId=${nodeId}`);
+  });
+});
+
+describe('mask review: the pure helpers', () => {
+  test('canonical JSON sorts keys at every level, so the digest does not depend on key order', () => {
+    const one = { b: [{ d: 1, c: 2 }], a: 'x' };
+    const two = { a: 'x', b: [{ c: 2, d: 1 }] };
+    expect(canonicalJson(one)).toBe('{"a":"x","b":[{"c":2,"d":1}]}');
+    expect(canonicalSha256(one)).toBe(canonicalSha256(two));
+    expect(canonicalSha256(one)).toMatch(/^[0-9a-f]{64}$/);
+    expect(canonicalSha256({ a: 1 })).not.toBe(canonicalSha256({ a: 2 }));
+  });
+
+  test('a manifest is accepted only in the shape the backend and the worker agree on', () => {
+    expect(() => validateReviewManifest(manifestFixture())).not.toThrow();
+    const bad = (mutate: (m: ReturnType<typeof manifestFixture>) => void) => { const m = manifestFixture(); mutate(m); return () => validateReviewManifest(m); };
+    expect(bad(m => { m.images[0]!.name = '../etc'; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.regions[0]!.index = 1; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.regions[0]!.box = [0.3, 0.2, 0.1, 0.4]; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.regions[0]!.box = [0, 0, 1.5, 1]; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.regions[0]!.kind = 'other' as never; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.schema = 'kubus.mask-review-set/2' as never; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] })) as never; })).toThrow('mask_review_manifest_invalid');
+  });
+
+  test('the expected uploads are a thumbnail per image, the original of each image with a region, and a crop per region', () => {
+    const manifest = validateReviewManifest(manifestFixture());
+    expect(expectedReviewUploads(manifest)).toEqual([
+      { kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' },
+      { kind: 'original', name: 'photo_00000', relative: 'thumb-original/photo_00000.jpg' },
+      { kind: 'crop', name: 'photo_00000.0', relative: 'crop/photo_00000.0.jpg' },
+    ]);
+  });
+});
