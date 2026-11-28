@@ -13,8 +13,8 @@ import crypto from 'node:crypto';
  *   region, so the artist can see what a mask covers. It leaves the Node, to the backend. It is the only unmasked picture of
  *   a whole image that leaves the Node.
  * - `crop/<name>.<index>.jpg`: an UNMASKED crop of one region plus a margin, 512 px on the long side at most. It leaves the Node.
- * - `original/<name>.jpg`: the full-size UNMASKED copy of every image, which stage B rebuilds masked images from. It is never
- *   uploaded and never leaves this Node.
+ * - `original/<name>.jpg`: the UNMASKED copy of every image at the dataset's pixel size, which stage B rebuilds masked images from.
+ *   It is never uploaded and never leaves this Node.
  *
  * Only the final dataset goes to a provider. Stage B writes an unmasked pixel there only where the artist's decision shows
  * it, and the face gate refuses a dataset that has a flagged image or no masking record.
