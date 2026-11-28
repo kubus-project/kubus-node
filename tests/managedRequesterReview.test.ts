@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
 import { ManagedRequesterBridge, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
-import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, validateReviewManifest } from '../src/compute/maskReview.js';
+import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyRegions, validateReviewManifest } from '../src/compute/maskReview.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
 
 /**
@@ -50,6 +50,12 @@ const manifestFixture = () => ({
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
   images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });
+/** A manifest with one image of 65 regions, one more than the backend takes (contract 1.1). */
+const manyRegionsFixture = () => {
+  const manifest = manifestFixture();
+  manifest.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] }));
+  return manifest;
+};
 const decisionsFixture = () => ({ images: { photo_00000: { exclude: false, regions: { 0: 'show' } } } });
 
 type ReviewState = 'collecting' | 'awaiting' | 'decided' | 'applied' | 'expired' | null;
@@ -64,7 +70,7 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean; manyRegions: boolean };
 /** The progress stage at which the backend reports a cancel, or null for never. */
 let cancelOnStage: string | null;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
@@ -231,7 +237,8 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
       ...(worker.noPointCloud ? {} : { 'sparse_pc.ply': 'ply' }),
       'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA, undefined, !worker.noPointCloud),
     });
-    await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifestFixture()), ...reviewFiles() });
+    const manifest = worker.manyRegions ? manyRegionsFixture() : manifestFixture();
+    await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifest), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   }
   run.seen = await listTree(input.captureDirectory);
@@ -258,7 +265,7 @@ beforeEach(async () => {
   refuseManifest = false;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false };
   cancelOnStage = null;
   runs = [];
 });
@@ -680,6 +687,18 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'review'))).toBe(false);
   });
 
+  test('a set with more than 64 regions in one image fails as too many regions, not as masking that did not run, and nothing is sent', async () => {
+    const { bridge } = makeHarness();
+    worker.manyRegions = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_too_many_regions']);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
   test('a fresh set that lacks a crop its manifest names fails before anything is sent, and stage A is not run again on each pass', async () => {
     const { bridge } = makeHarness();
     worker.missingCrop = true;
@@ -841,6 +860,18 @@ describe('mask review: the pure helpers', () => {
     expect(bad(m => { m.images[0]!.regions[0]!.kind = 'other' as never; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.schema = 'kubus.mask-review-set/2' as never; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] })) as never; })).toThrow('mask_review_manifest_invalid');
+  });
+
+  test('a manifest with more than 64 regions in one image is named as too many regions, and any other manifest is not', () => {
+    expect(manifestHasTooManyRegions(manyRegionsFixture())).toBe(true);
+    expect(manifestHasTooManyRegions(manifestFixture())).toBe(false);
+    expect(manifestHasTooManyRegions({ schema: 'nope' })).toBe(false);
+    expect(manifestHasTooManyRegions(undefined)).toBe(false);
+    // Sixty-four is the limit itself, which is accepted.
+    const atLimit = manifestFixture();
+    atLimit.images[0]!.regions = Array.from({ length: 64 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] }));
+    expect(manifestHasTooManyRegions(atLimit)).toBe(false);
+    expect(() => validateReviewManifest(atLimit)).not.toThrow();
   });
 
   test('the expected uploads are a thumbnail per image, the original of each image with a region, and a crop per region', () => {

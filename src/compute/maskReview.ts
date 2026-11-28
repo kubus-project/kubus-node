@@ -76,6 +76,18 @@ export function validateReviewManifest(raw: unknown): ReviewManifest {
 }
 
 /**
+ * True when a parsed manifest has an image with more regions than the backend takes: the worker's own limit (contract 1.1,
+ * `mask_review_too_many_regions`), told apart from the other reasons a manifest is invalid so the artist is given the right cause.
+ */
+export function manifestHasTooManyRegions(raw: unknown): boolean {
+  const images = raw && typeof raw === 'object' ? (raw as { images?: unknown }).images : undefined;
+  return Array.isArray(images) && images.some(image => {
+    const regions = image && typeof image === 'object' ? (image as { regions?: unknown }).regions : undefined;
+    return Array.isArray(regions) && regions.length > MASK_REVIEW_MAX_REGIONS_PER_IMAGE;
+  });
+}
+
+/**
  * Every file the backend expects for a manifest: a thumbnail for each image, the unmasked original of each image with
  * at least one region, and a crop for each region. Order is the manifest's, so a listing is stable.
  */
