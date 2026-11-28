@@ -79,6 +79,8 @@ let failures: string[];
 let readyRefusals: number;
 /** Whether the backend refuses the manifest as too large (422). */
 let refuseManifest: boolean;
+/** How many failure reports the backend refuses (422, as for a code its failure route does not take) before it accepts one. */
+let refuseFailures: number;
 
 function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
   return {
@@ -177,7 +179,11 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
       if (reviewed !== undefined) return reviewed;
       if (action === 'providers') return providers.filter(item => !((body.excludeNodeIds as string[] | undefined) ?? []).includes(item.nodeId));
       if (action === 'compute-job') return { computeJobId: jobId };
-      if (action === 'failure') { failures.push(String(body.code)); return {}; }
+      if (action === 'failure') {
+        if (refuseFailures > 0) { refuseFailures -= 1; throw new KubusApiError('failure code refused', 422, { success: false, code: 'SPATIAL_RECONSTRUCTION_FAILURE_CODE' }); }
+        failures.push(String(body.code));
+        return {};
+      }
       return {};
     }),
   };
@@ -279,6 +285,7 @@ beforeEach(async () => {
   failures = [];
   readyRefusals = 0;
   refuseManifest = false;
+  refuseFailures = 0;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
   worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false };
@@ -1006,6 +1013,53 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(failures).toEqual(['requester_unavailable']);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+  });
+
+  test('a refused failure report on a reviewed attempt leaves its review files removed, and the next pass sends the same failure without running stage A or B again', async () => {
+    const { bridge, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture(), 'a'.repeat(64));
+    refuseFailures = 1;
+    // The report is refused, so the pass ends with the error; the unmasked originals were removed before the report went out.
+    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow();
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(failures).toEqual([]);
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(runs).toHaveLength(1);
+    expect(actions()).not.toContain('compute-job');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a refused failure report for a stage B that still shows a face leaves the review files removed, and the next pass does not run stage B again', async () => {
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    worker.flaggedStageB = true;
+    refuseFailures = 1;
+    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow();
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-b'))).toBe(false);
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['face_review_required']);
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+  });
+
+  test('a refused failure report for a stage A set that lacks a file leaves the review files removed, and the next pass does not run stage A again', async () => {
+    const { bridge } = makeHarness();
+    worker.missingCrop = true;
+    refuseFailures = 1;
+    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow();
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['face_masking_failed']);
+    expect(runs).toHaveLength(1);
+    expect(actions()).not.toContain('mask-review');
   });
 });
 
