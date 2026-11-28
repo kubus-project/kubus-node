@@ -816,18 +816,23 @@ export class ManagedRequesterBridge {
   private async withLease<T>(nodeId: string, attempt: ManagedReconstruction, stage: string, work: () => Promise<T>): Promise<T> {
     let busy = false;
     let beating: Promise<void> = Promise.resolve();
+    let renewing: Promise<unknown> = Promise.resolve();
     const timer = setInterval(() => {
       // Beats queue up in order, and a report that is still waiting for the backend does not hold them back.
       beating = beating.then(() => this.beat(attempt.id));
       if (busy) return;
       busy = true;
-      this.progress(nodeId, attempt, 'preparing', stage)
+      renewing = this.progress(nodeId, attempt, 'preparing', stage)
         .catch(error => this.deps.logger.warn({ code: 'managed_requester_lease_renewal_failed', error: String((error as Error)?.message || error) }, 'lease renewal failed'))
         .finally(() => { busy = false; });
     }, this.deps.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS);
     timer.unref();
     try { return await work(); } finally {
       clearInterval(timer);
+      // A renewal still in flight is finished before the step returns, as a beat is. It reports this step's stage, and a report that
+      // reached the backend after the step had moved on would put that stage back (after `ready`, the stage the backend holds is
+      // awaiting_mask_review, and a late collecting report would overwrite it). Nothing of this step is sent after it returns.
+      await renewing;
       // A beat still being written is finished before the step returns, so nothing writes into the attempt's directory after
       // the caller has started to remove it.
       await beating;
@@ -1070,14 +1075,14 @@ export class ManagedRequesterBridge {
           if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.manifestSha256, posted.missing)))) return false;
           await this.setMaskReviewState(id, 'uploaded');
           // A cancel that arrived during the uploads is seen by the check before `ready` (markReviewReady), as one between two uploads is.
-          if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest, posted.manifestSha256)))) return false;
+          if (!(await this.markReviewReady(nodeId, attempt, manifest, posted.manifestSha256))) return false;
           await this.setMaskReviewState(id, 'awaiting');
           return false;
         }
         if (posted.state === 'awaiting') {
           // Already with the artist, but this pass holds the claim (the backend hands a parked attempt back only when it was unparked):
           // `ready` is idempotent and parks it again, so the attempt is not left on a lease that lapses.
-          if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest, posted.manifestSha256)))) return false;
+          if (!(await this.markReviewReady(nodeId, attempt, manifest, posted.manifestSha256))) return false;
           await this.setMaskReviewState(id, 'awaiting');
           return false;
         }
@@ -1276,6 +1281,10 @@ export class ManagedRequesterBridge {
   /**
    * Calls `ready`. A backend that still lacks images refuses with the ones it lacks: they are sent and `ready` is tried
    * again, twice at most; a set still incomplete after that fails the attempt (`mask_review_not_ready`) rather than looping.
+   *
+   * `ready` is sent with no lease renewal running, and only the uploads of a retry are run under one. A renewal reports the
+   * collecting stage, and one that reached the backend beside or after `ready` would put that stage back over the awaiting one
+   * the backend sets (see withLease). `ready` is one quick call, so the attempt's lease is not at risk while it is in flight.
    */
   private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, reviewSet: string): Promise<boolean> {
     for (let round = 0; ; round += 1) {
@@ -1291,7 +1300,8 @@ export class ManagedRequesterBridge {
         // Still incomplete after the files it named were sent twice: the backend and this Node disagree about the set, which
         // no third try mends. The attempt is failed (a terminal code, see REVIEW_TERMINAL_CODES).
         if (round >= 2) throw Object.assign(new Error('mask_review_not_ready'), { code: 'mask_review_not_ready' });
-        if (!(await this.uploadReviewImages(nodeId, attempt, manifest, reviewSet, missing as Array<{ kind: string; name: string }>))) return false;
+        const retried = missing as Array<{ kind: string; name: string }>;
+        if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, reviewSet, retried)))) return false;
       }
     }
   }
