@@ -76,15 +76,22 @@ const POLL_MAX_BACKOFF_MS = 60000;
 const FAILURE_SUMMARY_INTERVAL_MS = 60000;
 
 /**
+ * Whether the backend gave the attempt-only refusal. The backend gives it before it creates the job, so it is a definite refusal and not
+ * an ambiguous submission: there is no committed job for a reconciliation to find.
+ */
+function isReconstructionAttemptRefusal(error: unknown): boolean {
+  if (!(error instanceof KubusApiError) || error.status !== 403) return false;
+  const details = error.details as { code?: unknown; errorCode?: unknown } | undefined;
+  return (details?.code ?? details?.errorCode) === 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED';
+}
+
+/**
  * The backend refuses a private-output job (`kubus.private-output/1`) from the generic compute route with 403
- * COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED: those jobs are made by reconstruction attempts only, where the mask review gates them
- * (contract section 8, ruling 21). The refusal is given to the local caller as a readable local error, not as the backend's text.
- * Any other error is returned as it is.
+ * COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED: those jobs are made by reconstruction attempts only, where the mask review gates them.
+ * The refusal is given to the local caller as a readable local error, not as the backend's text. Any other error is returned as it is.
  */
 export function reconstructionAttemptRefusal(error: unknown): unknown {
-  if (!(error instanceof KubusApiError) || error.status !== 403) return error;
-  const details = error.details as { code?: unknown; errorCode?: unknown } | undefined;
-  if ((details?.code ?? details?.errorCode) !== 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED') return error;
+  if (!isReconstructionAttemptRefusal(error)) return error;
   return localError(403, 'compute_reconstruction_attempt_required', {
     reason: 'a job that asks for private output is made by a reconstruction attempt, not by the generic compute route',
   });
@@ -325,13 +332,15 @@ export class RemoteComputeRuntime {
       });
       return job;
     } catch (error) {
-      // The backend may have committed the job before its response was lost.
-      // Retain the encrypted input for reconciliation rather than destroying
-      // an active provider's reference after an ambiguous submission failure.
-      await this.deps.store.update(state => {
-        const record = state.privateComputeCids?.[encrypted.inputCid];
-        if (record) { record.submissionState = 'unconfirmed'; record.submissionReconciliationRequired = true; }
-      }).catch(() => this.deps.logger.warn({ code: 'requester_submission_reconciliation_journal_failed' }, 'requester input remains retained for reconciliation'));
+      // A refusal the backend gave before it created the job leaves nothing to reconcile, so the input's record is not touched.
+      // Any other failure may follow a job the backend committed before its response was lost: the encrypted input is retained
+      // for reconciliation rather than destroyed, because an active provider's reference may depend on it.
+      if (!isReconstructionAttemptRefusal(error)) {
+        await this.deps.store.update(state => {
+          const record = state.privateComputeCids?.[encrypted.inputCid];
+          if (record) { record.submissionState = 'unconfirmed'; record.submissionReconciliationRequired = true; }
+        }).catch(() => this.deps.logger.warn({ code: 'requester_submission_reconciliation_journal_failed' }, 'requester input remains retained for reconciliation'));
+      }
       throw reconstructionAttemptRefusal(error);
     }
   }
