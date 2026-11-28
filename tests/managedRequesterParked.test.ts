@@ -282,6 +282,20 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     expect(calls.at(-1)).toEqual({ id: A, action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('a parked attempt answered with a 404 that carries no typed code keeps its set, and reports nothing', async () => {
+    // Only the backend's typed answers end a review. An untyped 404 (a route this backend does not serve, or a proxy in front of it)
+    // is no answer, so the artist's decision stays reachable and the cleanup is not reported as complete.
+    const { api, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    api.getMaskReview.mockRejectedValueOnce(new KubusApiError('Cannot GET', 404, undefined));
+    await bridge.sweep(nodeId);
+    expect(api.getMaskReview).toHaveBeenCalledWith(A, nodeId);
+    expect(await exists(path.join(root(A), 'review', 'review.json'))).toBe(true);
+    expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+  });
+
   test('a restarted Node with A parked and B mid-run keeps A parked, and stops B\'s recorded run before B runs again', async () => {
     const { api, prepare, cancelPrepare, bridgeWith } = harness();
     claims.push(A);
