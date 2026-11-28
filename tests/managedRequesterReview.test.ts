@@ -867,6 +867,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   test.each<[string, 'put' | 'ready' | 'applied', number, string, string]>([
     ['an image the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_IMAGE_TOO_LARGE', 'mask_review_too_large'],
     ['the review set the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_TOO_LARGE', 'mask_review_too_large'],
+    // The worker predates the backend's limit on an unmasked original or crop: the attempt says so, once, and nothing is retried.
+    ['an unmasked picture the backend refuses as larger than the worker may make (422)', 'put', 422, 'SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE', 'mask_review_unsupported'],
     ['an image of a review the backend no longer has (404)', 'put', 404, 'SPATIAL_MASK_REVIEW_NOT_FOUND', 'mask_review_failed'],
     ['a ready call the backend refuses in its state (409)', 'ready', 409, 'SPATIAL_MASK_REVIEW_STATE_INVALID', 'mask_review_failed'],
     ['an applied call the backend refuses for its digest (409)', 'applied', 409, 'SPATIAL_MASK_REVIEW_DECISIONS_MISMATCH', 'mask_review_failed'],
