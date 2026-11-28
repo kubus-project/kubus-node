@@ -6,8 +6,11 @@ the job's output directory:
     review/review.json                 the manifest: every image, its input file, its size and its regions
     review/original/<name>.jpg         every image, unmasked, upright, sRGB, at the dataset's size (never leaves the Node)
     review/thumb/<name>.jpg            every image with every region blurred (the "Blurred" view), long side 1024
-    review/thumb-original/<name>.jpg   the images with regions, unmasked, long side 1024
-    review/crop/<name>.<index>.jpg     one per region: the unmasked region with a margin, long side 512
+    review/thumb-original/<name>.jpg   the images with regions, unmasked, long side 320 (quality 70)
+    review/crop/<name>.<index>.jpg     one per region: the unmasked region with a margin, long side 256 (quality 80)
+
+The unmasked pictures are kept small on purpose: the backend holds them until the review ends and refuses any that is
+larger than these limits (see ORIGINAL_LONG_SIDE and CROP_LONG_SIDE below).
 
 A region is `masked` (the masker filled it) or `flagged` (a large detection the masker did not fill and left for a
 look). Its box is a fraction of the image, rounded outwards to six decimals so a box never shrinks. The boxes come from
@@ -44,7 +47,14 @@ APPLY_SCHEMA = "kubus.mask-review-apply/1"
 SUMMARY_SCHEMA = "kubus.mask-review/1"
 MAX_REGIONS_PER_IMAGE = 64
 THUMB_LONG_SIDE = 1024
-CROP_LONG_SIDE = 512
+THUMB_QUALITY = 80
+# The unmasked pictures are as small as the artist's decision allows. The backend refuses an original over
+# 320 px on the long side, a crop over 256 px, and any body over 64 KiB, so a picture kept larger would be refused on upload.
+# A picture already smaller than its limit is never enlarged.
+ORIGINAL_LONG_SIDE = 320
+ORIGINAL_QUALITY = 70
+CROP_LONG_SIDE = 256
+CROP_QUALITY = 80
 CROP_MARGIN = 0.2
 REVIEW_FOLDERS = ("original", "thumb", "thumb-original", "crop")
 KINDS = ("masked", "flagged")
@@ -224,9 +234,11 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
         raise WorkerError("prepared_dataset_invalid", "The review original does not match its dataset image", 500)
     width, height = original.size
     flagged = [pixel_box(region["box"], width, height) for region in regions if region["kind"] == "flagged"]
-    _save_private(_resized(_blurred(masked, original, flagged), THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", 80)
+    # The unmasked pictures below are written with no metadata at all: `_save_private` passes Pillow no EXIF, ICC or XMP
+    # argument, and Pillow writes a metadata segment only when it is passed one. The original's EXIF therefore stays behind.
+    _save_private(_resized(_blurred(masked, original, flagged), THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", THUMB_QUALITY)
     if regions:
-        _save_private(_resized(original, THUMB_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", 80)
+        _save_private(_resized(original, ORIGINAL_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", ORIGINAL_QUALITY)
     for region in regions:
         x0, y0, x1, y1 = pixel_box(region["box"], width, height)
         margin_x, margin_y = (x1 - x0) * CROP_MARGIN, (y1 - y0) * CROP_MARGIN
@@ -234,7 +246,7 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
             max(0, math.floor(x0 - margin_x)), max(0, math.floor(y0 - margin_y)),
             min(width, math.ceil(x1 + margin_x)), min(height, math.ceil(y1 + margin_y)),
         ))
-        _save_private(_resized(crop, CROP_LONG_SIDE), root / "crop" / f"{name}.{region['index']}.jpg", 85)
+        _save_private(_resized(crop, CROP_LONG_SIDE), root / "crop" / f"{name}.{region['index']}.jpg", CROP_QUALITY)
 
 
 # ---- the review sets a collect keeps on this host until the Node takes them -------------------------------------
