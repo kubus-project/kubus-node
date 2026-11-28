@@ -335,6 +335,92 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         self.assertGreater(flagged_images({"faceMasking": masking_provenance(stage_a["masking"])}), 0)
         applied, _, _ = self.apply(work, self.shown_flagged_everywhere(self.names()))
         self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
+        self.assertEqual(applied["faceMasking"]["photos"]["needsLook"], {"images": 0, "weakExcluded": 0, "largeBelowCertain": 0, "items": []})
+
+
+class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
+    """Stage B refuses a review set that does not hold what stage A's record says was flagged."""
+
+    def decide_shown(self, skip=()):
+        names = [f"photo_{index:05d}" for index in range(30)]
+        return {name: {"regions": {"1": "show"}} for name in names if name not in skip}
+
+    def change_json(self, path, change):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        change(document)
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+    def drop_flagged(self, work, name):
+        def change(review):
+            image = next(image for image in review["images"] if image["name"] == name)
+            image["regions"] = [region for region in image["regions"] if region["kind"] != "flagged"]
+        self.change_json(work / "review" / "review.json", change)
+
+    def change_record(self, work, change):
+        self.change_json(work / "dataset" / "prepared.json", change)
+
+    def cut_list(self, record):
+        look = record["faceMasking"]["photos"]["needsLook"]
+        look["items"], look["itemsTruncated"] = [], True
+
+    def test_the_review_must_hold_every_flagged_region_stage_a_recorded(self):
+        work, _ = self.collect()
+        self.drop_flagged(work, "photo_00000")
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, self.decide_shown(skip=["photo_00000"]))
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+    def test_a_review_that_holds_more_flags_than_stage_a_recorded_is_refused(self):
+        work, _ = self.collect()
+
+        def add_flag(review):
+            image = next(image for image in review["images"] if image["name"] == "photo_00001")
+            image["regions"].append({"index": len(image["regions"]), "kind": "flagged", "box": [0.5, 0.5, 0.6, 0.6]})
+
+        self.change_json(work / "review" / "review.json", add_flag)
+        decisions = {**self.decide_shown(), "photo_00001": {"regions": {"1": "show", "2": "show"}}}
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, decisions)
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+    def test_a_cut_list_is_checked_on_its_totals(self):
+        capture = self.capture(30)
+        work, _ = self.collect(capture=capture)
+        self.change_record(work, self.cut_list)
+        _, _, runner = self.apply(work, self.decide_shown())
+        self.assertEqual(runner.calls, [])  # every flagged region shown: nothing changed, so no COLMAP
+        damaged, _ = self.collect(capture=capture, work_name="work_cut")
+        self.change_record(damaged, self.cut_list)
+        self.drop_flagged(damaged, "photo_00000")
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(damaged, self.decide_shown(skip=["photo_00000"]))
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+    def test_a_record_of_weaker_detections_is_refused_because_no_region_holds_them(self):
+        work, _ = self.collect()
+
+        def weak(record):
+            record["faceMasking"]["photos"]["needsLook"]["weakExcluded"] = 1
+
+        self.change_record(work, weak)
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, self.decide_shown())
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+    def test_a_collected_set_without_its_masking_record_or_a_readable_review_is_refused(self):
+        capture = self.capture(30)
+        cases = (
+            ("no masking record", lambda work: self.change_record(work, lambda record: record.pop("faceMasking"))),
+            ("a review that is not JSON", lambda work: (work / "review" / "review.json").write_text("{not json", encoding="utf-8")),
+            ("no review", lambda work: (work / "review" / "review.json").unlink()),
+        )
+        for number, (label, damage) in enumerate(cases):
+            with self.subTest(label):
+                work, _ = self.collect(capture=capture, work_name=f"damaged_{number}")
+                damage(work)
+                with self.assertRaises(vp.WorkerError) as raised:
+                    self.apply(work, self.decide_shown())
+                self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
 
 
 class TokenBindsTheReview(unittest.TestCase):

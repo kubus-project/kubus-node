@@ -284,15 +284,72 @@ def _recomputed_inputs(previous: list, kept: list, registered: set) -> list:
     return _input_feedback(items, registered)
 
 
+def _flagged_regions_by_image(review: dict) -> dict:
+    """How many flagged regions each image of the review set holds, for the images that hold any."""
+    held: dict = {}
+    for image in review["images"]:
+        flagged = sum(1 for region in image["regions"] if region["kind"] == "flagged")
+        if flagged:
+            held[image["name"]] = flagged
+    return held
+
+
+def _mismatch(part: str) -> WorkerError:
+    return WorkerError("prepared_dataset_invalid", f"The collected dataset's {part} record of flagged images does not match its mask review set", 422)
+
+
+def _check_flags_against_stage_a(review: dict, previous: dict) -> None:
+    """Stage A's record of what needs a look must describe the review set it came with, image for image.
+
+    The final record says nothing is left to look at, and the provider gate believes it. That holds only when every image
+    stage A flagged has its flagged regions in the review set, where the artist decided on each one. So for each image the
+    record lists, the review holds as many flagged regions as the record's `largeBelowCertain`, and the totals agree. A cut
+    list (`itemsTruncated`) is checked on the images it lists and on the totals. A record with `weakExcluded` cannot be
+    checked this way (no region holds a weaker detection, and the source-set path never makes one), so it is refused.
+    """
+    held_by_image = _flagged_regions_by_image(review)
+    for part, prefix in (("photos", "photo_"), ("video", "video_")):
+        held = {name: count for name, count in held_by_image.items() if name.startswith(prefix)}
+        record = previous.get(part)
+        if record is None:  # this kind of input was not masked, so the review holds none of its images
+            if held:
+                raise _mismatch(part)
+            continue
+        look = record.get("needsLook") if isinstance(record, dict) else None
+        if not isinstance(look, dict) or not isinstance(look.get("items"), list):
+            raise WorkerError("prepared_dataset_invalid", f"The collected dataset's {part} masking record has no readable needsLook", 422)
+        listed: dict = {}
+        for item in look["items"]:
+            file = item.get("file") if isinstance(item, dict) else None
+            if not isinstance(file, str) or item.get("weakExcluded", 0) != 0:
+                raise _mismatch(part)
+            name = pathlib.PurePosixPath(file).stem
+            if name in listed:
+                raise _mismatch(part)
+            listed[name] = item.get("largeBelowCertain", 0)
+        if look.get("weakExcluded", 0) != 0 or look.get("images") != len(held) or look.get("largeBelowCertain") != sum(held.values()):
+            raise _mismatch(part)
+        if any(held.get(name) != count for name, count in listed.items()):
+            raise _mismatch(part)
+        if not look.get("itemsTruncated") and set(listed) != set(held):
+            raise _mismatch(part)
+
+
 def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
-    """The `faceMasking` record of the final images: the region counts as they now are, and nothing left to look at."""
+    """The `faceMasking` record of the final images: the region counts as they now are, and what is still flagged.
+
+    What is still flagged is counted from the plans, with the same function stage A used for its record. `resolve`
+    refuses a flagged region of a kept image that has no decision, so that count is zero here, and it is counted, not assumed.
+    """
     out: dict = {}
     for part, prefix in (("photos", "photo_"), ("video", "video_")):
         if not isinstance(previous.get(part), dict):
             continue
-        counts = [len(plans[image["name"]]["masked"]) for image in kept if image["name"].startswith(prefix)]
+        images = [image for image in kept if image["name"].startswith(prefix)]
+        counts = [len(plans[image["name"]]["masked"]) for image in images]
+        still = [{"largeBelowCertain": plans[image["name"]]["undecided"]} for image in images]
         out[part] = {**previous[part], **summarise(counts, photo_images=len(counts) if part == "photos" else 0),
-                     "needsLook": needs_look(None)}
+                     "needsLook": needs_look(still)}
     return out
 
 
@@ -312,6 +369,7 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     previous = stage_a.get("faceMasking")
     if not isinstance(previous, dict) or not isinstance(stage_a.get("sfm"), dict) or not isinstance(stage_a.get("inputs"), list):
         raise WorkerError("prepared_dataset_invalid", "The collected dataset has no masking record to review against")
+    _check_flags_against_stage_a(review, previous)
     plans = resolve(review, decisions)
     kept = [image for image in review["images"] if not plans[image["name"]]["excluded"]]
     if not kept:
