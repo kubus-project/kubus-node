@@ -9,7 +9,7 @@ import { LocalStore } from '../src/state/localStore.js';
 
 /**
  * The generic compute route (`POST /api/compute/jobs`) refuses a private-output job with 403 COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED
- * (contract section 8, ruling 21). The local caller must see that as a readable local error with its own code, not as the
+ * The local caller must see that as a readable local error with its own code, not as the
  * backend's message wrapped in a 500. Every other job, and every other 403, is left as it was.
  */
 

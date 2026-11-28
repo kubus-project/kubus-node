@@ -10,7 +10,7 @@ import { applyDocument, canonicalSha256 } from '../src/compute/maskReview.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
 
 /**
- * Several attempts on one requester Node, against a backend that keeps each attempt's review apart (contract section 8, ruling 18).
+ * Several attempts on one requester Node, against a backend that keeps each attempt's review apart.
  * A review the artist is deciding is parked: the backend does not hand it out, and the Node does not renew it. Claims come in the order
  * the test asks for, since the backend's claim order is not the Node's to decide; what the Node must get right is every piece of state
  * it keeps for each attempt, and the rule that no run starts over another attempt's recorded run.
@@ -233,7 +233,7 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     claims.push(A);
     await bridge.tick();
     cancelled.add(A);
-    // Between claims the sweep asks the backend, which answers closed (ruling 19): the set is removed and the cleanup reported.
+    // Between claims the sweep asks the backend, which answers closed: the set is removed and the cleanup reported.
     await bridge.sweep(nodeId);
     expect(await exists(path.join(root(A), 'review'))).toBe(false);
     expect(calls.at(-1)).toEqual({ id: A, action: 'cleanup', body: { nodeId, state: 'complete' } });
