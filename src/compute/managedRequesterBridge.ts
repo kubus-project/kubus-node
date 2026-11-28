@@ -281,6 +281,13 @@ const REVIEW_PASSED_WORKER_CODES = new Set([
   'face_masking_failed', 'mask_review_incomplete', 'mask_review_invalid',
 ]);
 /**
+ * Every code the reviewed route may send on a failure report: the review codes and the worker codes it passes on under their own
+ * names. Each failure call site already names one of these, and reportReviewFailure, the one place a reviewed failure is sent, holds
+ * any other code to them: it is sent as `mask_review_failed`, and the code it carried is logged, so a call site that sends an internal
+ * reason cannot put it on the wire.
+ */
+const REVIEW_SENDABLE_CODES = new Set([...REVIEW_REPORTED_CODES, ...REVIEW_PASSED_WORKER_CODES]);
+/**
  * The code the reviewed route sends for a worker failure. Any other code, typed or generic (`worker_failed`, `worker_unsupported`),
  * becomes `mask_review_failed`: the code the app labels for a review that did not finish. A code the app and the backend neither
  * label nor act on would reach the artist as a bare reconstruction failure with no reason. That covers the review internals
@@ -1033,7 +1040,11 @@ export class ManagedRequesterBridge {
   private async reportReviewFailure(nodeId: string, attempt: ManagedReconstruction, failure: NonNullable<LocalState['reviewFailure']>, captureId?: string): Promise<void> {
     await this.stopInheritedRun(attempt.id);
     await this.removeReview(attempt.id);
-    await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: failure.code, feedback: failure.feedback });
+    const code = REVIEW_SENDABLE_CODES.has(failure.code) ? failure.code : 'mask_review_failed';
+    if (code !== failure.code) {
+      this.deps.logger.warn({ code: 'managed_requester_mask_review_code_unsendable', reconstructionId: attempt.id, reason: failure.code }, 'a review failure carried a code the review does not name; it is reported as mask_review_failed');
+    }
+    await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code, feedback: failure.feedback });
     await this.finish(nodeId, attempt.id, captureId);
   }
 
