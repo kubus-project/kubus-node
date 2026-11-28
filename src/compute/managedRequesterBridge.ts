@@ -663,8 +663,13 @@ export class ManagedRequesterBridge {
     await this.reportReviewFailure(nodeId, attempt, failure, captureId);
   }
 
-  /** Removes the review files of a reviewed attempt that failed, reports the failure, and releases what the attempt holds. */
+  /**
+   * Removes the review files of a reviewed attempt that failed, reports the failure, and releases what the attempt holds. A run
+   * the record names is stopped first, as every path that ends an attempt does (contract section 7, ruling 16): the run may
+   * still be writing its unmasked originals into the review set, so nothing is removed until the worker confirms it stopped.
+   */
   private async reportReviewFailure(nodeId: string, attempt: ManagedReconstruction, failure: NonNullable<LocalState['reviewFailure']>, captureId?: string): Promise<void> {
+    await this.stopInheritedRun(attempt.id);
     await this.removeReview(attempt.id);
     await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: failure.code, feedback: failure.feedback });
     await this.finish(nodeId, attempt.id, captureId);
@@ -1588,8 +1593,9 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * The attempt is over, whichever way it ended. Releases what this requester holds (the provider job's input pin, an input
-   * no job holds, the prepared capture, every work file but the source copies and the attempt's own record), then reports
+   * The attempt is over, whichever way it ended. A worker run the record names is stopped first (see stopInheritedRun). Releases
+   * what this requester holds (the provider job's input pin, an input no job holds, the prepared capture, every work file but the
+   * source copies and the attempt's own record, the review set and its stage directories among them), then reports
    * the outcome of that cleanup (the staged provider result included): `complete` only when every pin was released,
    * `pending` while a pin is held because pin release is switched off, `failed` when a step failed. A pin that is not
    * released is listed and retried by later passes and the sweep. Reported on every terminal path: ready, failed, needs
@@ -1628,6 +1634,9 @@ export class ManagedRequesterBridge {
       }
     }
     try {
+      // A run the record names may still be writing into the work directories (stage A's unmasked originals among them): it is
+      // stopped first. When it cannot be confirmed stopped nothing is removed, and the cleanup is reported failed, as cleanupAttempt does.
+      await this.stopInheritedRun(id);
       // The provider's decrypted result, staged here to verify and import it, goes with the rest.
       await this.removeStaged(id);
       await this.purgeWork(id, captureId);
