@@ -1395,7 +1395,11 @@ export class ManagedRequesterBridge {
     // Stage B is a worker run, so it waits while another attempt's run is recorded. The check comes before the decisions are read,
     // so a waiting pass makes no call for the attempt at all.
     if (await this.otherRunRecorded(id)) return false;
-    const view = await this.deps.api.getMaskReview(id, nodeId).catch(error => { throw reviewRefusal(error); });
+    // Only the typed not-found is an answer here (ruling 30). It is refused as the review's own failure, as a refused review call is, because
+    // the attempt is still this Node's preparing attempt: releasing it would leave the claim to hand it back on every pass. Any other
+    // answer, an untyped 404 (a route this backend does not serve, or a proxy in front of it) included, is no answer: it is thrown as it is,
+    // nothing is stored or reported, and the next pass reads the decision again. reviewRefusal would make such a 404 a terminal failure.
+    const view = await this.deps.api.getMaskReview(id, nodeId).catch(error => { throw bridgeCode(error) === 'SPATIAL_MASK_REVIEW_NOT_FOUND' ? reviewRefusal(error) : error; });
     if (view.state !== 'decided' && view.state !== 'applied') return false;
     const images = view.decisions && typeof view.decisions === 'object' ? (view.decisions as { images?: unknown }).images : undefined;
     if (!view.decisions || typeof view.decisionsSha256 !== 'string' || !images || typeof images !== 'object' || Array.isArray(images)) {
