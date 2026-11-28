@@ -1,0 +1,365 @@
+"""Mask review tests: the review set written by stage A, the artist's decisions applied by stage B, and the token binding.
+
+The detector is a fake that reports the boxes it is given (and the large detections it leaves for a look); COLMAP and
+ffmpeg are fakes; Pillow and NumPy are real. Nothing here needs the GPU, the network or the detector weights.
+"""
+import json
+import pathlib
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+import face_mask as fm
+import mask_review as mr
+import source_set as ss
+import video_pipeline as vp
+import worker_token as wt
+from face_gate import flagged_images
+from face_mask import masking_provenance
+from test_face_mask import FakeMasker
+from test_photo_pipeline import FakeColmap, fake_convert, first_n, write_jpeg
+from test_video_pipeline import FakeTools, probe_json
+import test_worker_token as tw
+
+CLIP = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+MASKED = (100, 100, 200, 200)  # a detected face in a 640 x 480 photo (grown by find_regions)
+FLAGGED = (400, 40, 470, 130)  # a large detection the masker leaves for a look
+MASKED_FRAME = (10, 10, 40, 40)  # the same, for a 160 x 120 video frame
+FLAGGED_FRAME = (60, 30, 110, 80)
+
+
+class FlaggingMasker(FakeMasker):
+    """Masks the given boxes in every image and reports the flagged ones the way the real masker's review output does."""
+
+    def __init__(self, boxes=(), flagged=()):
+        super().__init__(list(boxes))
+        self.flagged = list(flagged)
+
+    def detect_detailed(self, rgb):
+        self.last_review = {"largeBelowCertain": len(self.flagged), "boxes": list(self.flagged)}
+        return super().detect_detailed(rgb)
+
+
+# JPEG rings about ten pixels into a flat fill from its noisy neighbours (measured: exactly flat from 10 px in), so the
+# checks look twelve pixels inside the region.
+MARGIN = 12
+
+
+def is_flat(pixels, margin=MARGIN):
+    """The inside of a region filled with one colour: JPEG keeps it within a few levels."""
+    inner = pixels[margin:-margin, margin:-margin]
+    return int(np.ptp(inner)) <= 4
+
+
+def inside(region_pixels, margin=MARGIN):
+    return int(np.ptp(region_pixels[margin:-margin, margin:-margin])) > 60
+
+
+class MaskReviewCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name)
+        self.stages = []
+        self.progress = lambda stage, detail: self.stages.append(stage)
+
+    def capture(self, photos=30):
+        capture = self.root / "capture"
+        (capture / "photos").mkdir(parents=True)
+        for index in range(photos):
+            write_jpeg(capture / "photos" / f"IMG_{index + 1}.jpg", seed=index)
+        return capture
+
+    def collect(self, capture=None, masker=None, photos=30, work_name="work"):
+        """Stage A with a review set, as the server runs it. Returns (work directory, the stage's result)."""
+        capture = capture or self.capture(photos)
+        work = self.root / work_name
+        masker = masker or FlaggingMasker([MASKED], [FLAGGED])
+        result = ss.prepare_source_set(FakeColmap(), capture, work, self.progress, masker=masker,
+                                       convert=fake_convert(first_n(10_000)), review_dir=work / "review")
+        shutil.rmtree(work / "dataset" / "colmap", ignore_errors=True)  # prepare_only removes it too
+        # prepare_only writes the record that stage B reads; the same content, without the server.
+        ss.write_prepared_record(work / "dataset", {"workerVersion": "kubus-spatial-worker/14", "sfm": result["sfm"],
+                                                    "inputs": result["inputs"], "faceMasking": masking_provenance(result["masking"])})
+        return work, result
+
+    def apply(self, work, decisions, document=None, runner=None):
+        """The Node's part of stage B: the collected dataset, the review set and `apply.json` become the capture."""
+        capture = self.root / "capture_b"
+        shutil.rmtree(capture, ignore_errors=True)
+        capture.mkdir(parents=True)
+        shutil.copytree(work / "dataset", capture / "dataset")
+        shutil.copytree(work / "review", capture / "review")
+        apply_document = document if document is not None else {"schema": mr.APPLY_SCHEMA, "decisionsSha256": "a" * 64, "images": decisions}
+        (capture / "apply.json").write_text(json.dumps(apply_document), encoding="utf-8")
+        out = self.root / "out_b"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        runner = runner or FakeColmap()
+        applied = ss.apply_reviewed_set(runner, capture, out, self.progress, convert=fake_convert(first_n(10_000)))
+        return applied, out, runner
+
+
+class RegionBoxes(unittest.TestCase):
+    def test_a_pixel_box_round_trips_outwards_and_never_shrinks(self):
+        for width, height, box in ((640, 480, (13, 27, 401, 299)), (4032, 3024, (1000, 1200, 1999, 2400)),
+                                   (160, 120, (0, 0, 160, 120)), (7, 5, (1, 1, 2, 2))):
+            with self.subTest(width=width, height=height, box=box):
+                fractions = mr.box_fraction(box, width, height)
+                self.assertTrue(all(0.0 <= value <= 1.0 for value in fractions))
+                self.assertTrue(fractions[0] < fractions[2] and fractions[1] < fractions[3])
+                self.assertTrue(all(round(value, 6) == value for value in fractions))
+                x0, y0, x1, y1 = mr.pixel_box(fractions, width, height)
+                self.assertTrue(x0 <= box[0] and y0 <= box[1] and x1 >= box[2] and y1 >= box[3])
+                self.assertTrue(box[0] - x0 <= 1 and box[1] - y0 <= 1 and x1 - box[2] <= 1 and y1 - box[3] <= 1)
+
+    def test_regions_list_masked_first_then_flagged_and_are_indexed_from_zero(self):
+        regions = mr.region_fractions([MASKED, (1, 1, 9, 9)], [FLAGGED], 640, 480)
+        self.assertEqual([(region["index"], region["kind"]) for region in regions], [(0, "masked"), (1, "masked"), (2, "flagged")])
+        with self.assertRaises(vp.WorkerError) as raised:
+            mr.region_fractions([(0, 0, 10, 10)] * 65, [], 640, 480)
+        self.assertEqual(raised.exception.code, "mask_review_too_many_regions")
+
+
+class StageAWritesTheReviewSet(MaskReviewCase):
+    def test_every_image_has_its_files_and_the_manifest_matches_the_masking(self):
+        work, result = self.collect()
+        review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
+        self.assertEqual(review["schema"], "kubus.mask-review-set/1")
+        self.assertEqual(review["workerVersion"], "kubus-spatial-worker/14")
+        self.assertEqual([image["name"] for image in review["images"]], [f"photo_{index:05d}" for index in range(30)])
+        self.assertEqual(review["groups"], [{"names": [f"photo_{index:05d}.jpg" for index in range(30)], "sameCamera": False}])
+        first = review["images"][0]
+        self.assertEqual((first["input"], first["kind"], first["width"], first["height"]), ("photos/IMG_1.jpg", "photo", 640, 480))
+        self.assertEqual([(region["index"], region["kind"]) for region in first["regions"]], [(0, "masked"), (1, "flagged")])
+        left, top, right, bottom = mr.pixel_box(first["regions"][0]["box"], 640, 480)
+        grown = fm.grow_box(MASKED, 640, 480)
+        self.assertTrue(left <= grown[0] and top <= grown[1] and right >= grown[2] and bottom >= grown[3])
+        for name in ("photo_00000", "photo_00029"):
+            self.assertTrue((work / "review" / "original" / f"{name}.jpg").is_file())
+            self.assertTrue((work / "review" / "thumb" / f"{name}.jpg").is_file())
+            self.assertTrue((work / "review" / "thumb-original" / f"{name}.jpg").is_file())
+            self.assertTrue((work / "review" / "crop" / f"{name}.0.jpg").is_file())
+            self.assertTrue((work / "review" / "crop" / f"{name}.1.jpg").is_file())
+            with Image.open(work / "dataset" / "images" / f"{name}.jpg") as dataset, Image.open(work / "review" / "original" / f"{name}.jpg") as original:
+                self.assertEqual(original.size, dataset.size)
+                self.assertEqual(original.info.get("exif") is not None, dataset.info.get("exif") is not None)
+        with Image.open(work / "review" / "crop" / "photo_00000.0.jpg") as crop:
+            self.assertLessEqual(max(crop.size), 512)
+        with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
+            self.assertLessEqual(max(thumb.size), 1024)
+        self.assertEqual(result["masking"]["photos"], [1] * 30)
+
+    def test_the_original_is_unmasked_while_the_dataset_copy_is_flat_inside_the_mask(self):
+        work, _ = self.collect()
+        x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
+        original = np.asarray(Image.open(work / "review" / "original" / "photo_00000.jpg").convert("RGB"))
+        dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
+        self.assertTrue(inside(original[y0:y1, x0:x1]))
+        self.assertTrue(is_flat(dataset[y0:y1, x0:x1]))
+
+    def test_a_flagged_region_stays_unmasked_in_the_dataset_and_is_counted_for_a_look(self):
+        work, result = self.collect()
+        fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
+        dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
+        self.assertTrue(inside(dataset[fy0:fy1, fx0:fx1]))
+        self.assertEqual(masking_provenance(result["masking"])["photos"]["needsLook"]["images"], 30)
+        self.assertGreater(flagged_images({"faceMasking": masking_provenance(result["masking"])}), 0)
+
+    def test_frames_of_a_clip_are_listed_with_their_seconds_and_keep_their_originals(self):
+        capture = self.root / "capture"
+        (capture / "videos").mkdir(parents=True)
+        (capture / "videos" / "clip_00.mp4").write_bytes(CLIP)
+        tools = FakeTools(probe=probe_json(duration=10.0), frames=[(1000 + index, 0) for index in range(120)])
+        colmap = FakeColmap()
+
+        def runner(command, timeout):
+            return tools(command, timeout) if command[0] in ("ffprobe", "ffmpeg") else colmap(command, timeout)
+
+        work = self.root / "work"
+        ss.prepare_source_set(runner, capture, work, self.progress, masker=FlaggingMasker([MASKED_FRAME], [FLAGGED_FRAME]),
+                              convert=fake_convert(first_n(10_000)), review_dir=work / "review")
+        review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
+        frames = sorted(path.name for path in (work / "dataset" / "images").glob("video_*.jpg"))
+        self.assertTrue(frames)
+        self.assertEqual([image["name"] for image in review["images"]], [name[:-4] for name in frames])
+        first = review["images"][0]
+        self.assertEqual((first["kind"], first["input"], first["width"], first["height"]), ("frame", "videos/clip_00.mp4", 160, 120))
+        self.assertIsInstance(first["seconds"], float)
+        self.assertEqual([(region["index"], region["kind"]) for region in first["regions"]], [(0, "masked"), (1, "flagged")])
+        self.assertTrue((work / "review" / "original" / "video_00000.jpg").is_file())
+        self.assertTrue((work / "review" / "crop" / "video_00000.1.jpg").is_file())
+        self.assertEqual(review["groups"][-1]["sameCamera"], True)
+        dataset = np.asarray(Image.open(work / "dataset" / "images" / "video_00000.jpg").convert("RGB"))
+        original = np.asarray(Image.open(work / "review" / "original" / "video_00000.jpg").convert("RGB"))
+        x0, y0, x1, y1 = mr.pixel_box(first["regions"][0]["box"], 160, 120)
+        self.assertTrue(is_flat(dataset[y0:y1, x0:x1]))
+        self.assertTrue(inside(original[y0:y1, x0:x1]))
+
+    def test_too_many_regions_in_one_image_stops_the_collection(self):
+        boxes = [(index * 8, 0, index * 8 + 6, 6) for index in range(65)]
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.collect(photos=1, masker=FlaggingMasker(boxes))
+        self.assertEqual(raised.exception.code, "mask_review_too_many_regions")
+
+    def test_the_prepared_record_and_the_cli_report_carry_counts_and_never_coordinates(self):
+        work, _ = self.collect()
+        self.assertNotIn('"filled"', (work / "dataset" / "prepared.json").read_text(encoding="utf-8"))
+        self.assertNotIn('"flagged"', (work / "dataset" / "prepared.json").read_text(encoding="utf-8"))
+        source = self.root / "cli_in"
+        source.mkdir()
+        for index in range(2):
+            write_jpeg(source / f"{index}.jpg", seed=index)
+        report = fm.mask_directory(source, self.root / "cli_out", masker=FlaggingMasker([MASKED], [FLAGGED]))
+        self.assertEqual(report["review"]["needsLook"][0], {"image": "0.jpg", "largeBelowCertain": 1})
+        self.assertNotIn("filled", json.dumps(report))
+        self.assertNotIn("flagged", json.dumps(report))
+
+    def test_without_a_review_directory_nothing_is_collected(self):
+        capture = self.capture(30)
+        work = self.root / "plain"
+        ss.prepare_source_set(FakeColmap(), capture, work, self.progress, masker=FlaggingMasker([MASKED], [FLAGGED]), convert=fake_convert(first_n(10_000)))
+        self.assertFalse((work / "review").exists())
+
+
+class StageBAppliesTheDecisions(MaskReviewCase):
+    def shown_flagged_everywhere(self, names, **extra):
+        """Every flagged region shown (so no image changes) unless `extra` gives an image its own decision."""
+        decisions = {name: {"regions": {"1": "show"}} for name in names}
+        decisions.update(extra)
+        return decisions
+
+    def names(self):
+        return [f"photo_{index:05d}" for index in range(30)]
+
+    def test_nothing_changed_copies_every_image_and_the_poses_and_runs_no_colmap(self):
+        work, stage_a = self.collect()
+        applied, out, runner = self.apply(work, self.shown_flagged_everywhere(self.names()))
+        self.assertEqual(runner.calls, [])
+        for name in self.names():
+            self.assertEqual((out / "dataset" / "images" / f"{name}.jpg").read_bytes(), (work / "dataset" / "images" / f"{name}.jpg").read_bytes())
+        for file in ("transforms.json", "sparse_pc.ply"):
+            self.assertEqual((out / "dataset" / file).read_bytes(), (work / "dataset" / file).read_bytes())
+        self.assertEqual(applied["maskReview"], {"schema": "kubus.mask-review/1", "decisionsSha256": "a" * 64, "reviewedImages": 30,
+                                                 "shownRegions": 0, "addedMasks": 0, "excludedImages": 0})
+        self.assertEqual(applied["sfm"], stage_a["sfm"])
+        self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
+        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 30)
+
+    def test_a_shown_region_rebuilds_only_its_image_from_the_original_and_solves_the_poses_again(self):
+        work, _ = self.collect()
+        decisions = self.shown_flagged_everywhere(self.names(), photo_00003={"regions": {"0": "show", "1": "show"}})
+        applied, out, runner = self.apply(work, decisions)
+        self.assertTrue(runner.calls)
+        self.assertEqual((out / "dataset" / "images" / "photo_00000.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00000.jpg").read_bytes())
+        self.assertNotEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
+        x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
+        self.assertTrue(inside(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
+        self.assertEqual(applied["maskReview"]["shownRegions"], 1)
+        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 29)
+        self.assertEqual(applied["faceMasking"]["photos"]["imagesWithRegions"], 29)
+
+    def test_a_flagged_region_masked_is_filled_flat_in_its_rebuilt_image(self):
+        work, _ = self.collect()
+        applied, out, _ = self.apply(work, self.shown_flagged_everywhere(self.names(), photo_00004={"regions": {"1": "mask"}}))
+        fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
+        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))
+        self.assertTrue(is_flat(rebuilt[fy0:fy1, fx0:fx1]))
+        self.assertEqual(applied["maskReview"]["addedMasks"], 1)
+        self.assertEqual(applied["maskReview"]["shownRegions"], 0)
+
+    def test_an_excluded_image_is_not_written_and_the_poses_are_solved_without_it(self):
+        work, _ = self.collect()
+        applied, out, runner = self.apply(work, self.shown_flagged_everywhere(self.names(), photo_00005={"exclude": True}))
+        self.assertTrue(runner.calls)
+        self.assertFalse((out / "dataset" / "images" / "photo_00005.jpg").exists())
+        self.assertEqual(len(list((out / "dataset" / "images").glob("photo_*.jpg"))), 29)
+        left = next(item for item in applied["inputs"] if item["input"] == "photos/IMG_6.jpg")
+        self.assertEqual((left["submittedViews"], left["usable"], left["reason"]), (0, False, "left_out_by_review"))
+        self.assertEqual(applied["maskReview"]["excludedImages"], 1)
+        self.assertFalse((out / "dataset" / "colmap").exists())
+
+    def test_an_undecided_flagged_region_refuses_the_run(self):
+        work, _ = self.collect()
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, {})
+        self.assertEqual((raised.exception.code, raised.exception.status), ("mask_review_incomplete", 422))
+        self.assertEqual(raised.exception.details["count"], 30)
+
+    def test_an_invalid_apply_is_refused_before_anything_is_written(self):
+        work, _ = self.collect()
+        bad = [
+            {"photo_99999": {}},
+            {"photo_00000": {"regions": {"7": "show"}}},
+            {"photo_00000": {"regions": {"0": "hide"}}},
+            {"photo_00000": {"regions": {"00": "show"}}},
+            {"photo_00000": {"exclude": "yes"}},
+            {"photo_00000": {"note": "unknown field"}},
+            {name: {"exclude": True} for name in self.names()},  # every image left out
+        ]
+        for decisions in bad:
+            with self.subTest(decisions=decisions):
+                with self.assertRaises(vp.WorkerError) as raised:
+                    self.apply(work, {**self.shown_flagged_everywhere(self.names()), **decisions})
+                self.assertEqual(raised.exception.code, "mask_review_invalid")
+        for document in (
+            {"schema": "other", "decisionsSha256": "a" * 64, "images": {}},
+            {"schema": mr.APPLY_SCHEMA, "decisionsSha256": "short", "images": {}},
+            {"schema": mr.APPLY_SCHEMA, "decisionsSha256": "a" * 64, "images": {}, "extra": 1},
+        ):
+            with self.subTest(document=document):
+                with self.assertRaises(vp.WorkerError) as raised:
+                    self.apply(work, None, document=document)
+                self.assertEqual(raised.exception.code, "mask_review_invalid")
+
+    def test_stage_b_never_runs_the_detector_and_writes_no_unmasked_pixel(self):
+        work, _ = self.collect()
+        decisions = self.shown_flagged_everywhere(self.names(), photo_00004={"regions": {"1": "mask"}})
+        with mock.patch.object(fm.FaceMasker, "__init__", side_effect=AssertionError("the detector must not run in stage B")):
+            _, out, _ = self.apply(work, decisions)
+        originals = [path.read_bytes() for path in (work / "review" / "original").glob("*.jpg")]
+        originals += [path.read_bytes() for path in (work / "review" / "thumb-original").glob("*.jpg")]
+        self.assertFalse((out / "review").exists())
+        self.assertFalse((out / "dataset" / "original").exists())
+        for written in (out / "dataset" / "images").glob("*.jpg"):
+            self.assertNotIn(written.read_bytes(), originals)
+        x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
+        self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))[y0:y1, x0:x1]))
+
+    def test_the_provider_gate_refuses_stage_a_flags_and_accepts_the_reviewed_record(self):
+        work, stage_a = self.collect()
+        self.assertGreater(flagged_images({"faceMasking": masking_provenance(stage_a["masking"])}), 0)
+        applied, _, _ = self.apply(work, self.shown_flagged_everywhere(self.names()))
+        self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
+
+
+class TokenBindsTheReview(unittest.TestCase):
+    def test_the_request_review_is_empty_for_none_and_invalid_for_anything_unknown(self):
+        self.assertEqual(wt.review_request({}), "")
+        self.assertEqual(wt.review_request({"maskReview": None}), "")
+        self.assertEqual(wt.review_request({"maskReview": "collect"}), "collect")
+        self.assertEqual(wt.review_request({"maskReview": ""}), "invalid")
+        self.assertEqual(wt.review_request({"maskReview": True}), "invalid")
+
+    def test_a_token_without_the_claim_is_for_a_request_without_a_review(self):
+        self.assertEqual(tw.verify(tw.sign(tw.claims()))["jobId"], tw.JOB)
+        self.assertEqual(tw.verify(tw.sign(tw.claims()), review="")["jobId"], tw.JOB)
+
+    def test_the_review_claim_must_match_the_request_both_ways(self):
+        self.assertEqual(tw.verify(tw.sign(tw.claims(maskReview="collect")), review="collect")["maskReview"], "collect")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview="collect"))), "binding_maskReview")
+        self.assertEqual(tw.reason(tw.sign(tw.claims()), review="collect"), "binding_maskReview")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview=0))), "binding_maskReview")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview="collect")), review="invalid"), "binding_maskReview")
+
+    def test_the_reviewed_set_mode_is_bound_like_the_others(self):
+        self.assertEqual(tw.verify(tw.sign(tw.claims(mode="reviewed_set")), mode="reviewed_set")["mode"], "reviewed_set")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(mode="reviewed_set")), mode="source_set"), "binding_mode")
+
+
+if __name__ == "__main__":
+    unittest.main()

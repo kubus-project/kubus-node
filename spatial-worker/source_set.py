@@ -12,6 +12,10 @@ Layout of the source set:
 
 The result names every input (`photos/<name>`, `videos/<name>`) with how many of its views were usable and, if none
 were, a reason code, so the artist can see what to reshoot.
+
+With a `review_dir` (the managed requester's `maskReview: "collect"`) the same run also keeps the mask review set beside
+the dataset (`mask_review.py`): the unmasked originals, thumbnails and crops, and `review.json`. Stage B
+(`apply_reviewed_set`) then applies the artist's decisions to this dataset, from those originals.
 """
 from __future__ import annotations
 
@@ -20,6 +24,18 @@ import pathlib
 import shutil
 from typing import Any, Callable
 
+from face_mask import needs_look, summarise
+from mask_review import (
+    ReviewCollector,
+    copy_original,
+    read_apply,
+    read_review,
+    region_fractions,
+    rebuild_masked,
+    resolve,
+    write_derivatives,
+)
+from mask_review import summary as mask_review_summary
 from photo_pipeline import (
     MAX_PHOTOS,
     _registered_names,
@@ -78,12 +94,13 @@ def prepare_source_set(
     masker: Any = None,
     convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert,
     mask: bool = True,
+    review_dir: pathlib.Path | None = None,
 ) -> dict:
     """Returns the dataset directory, per-input feedback, the pose-solving summary and the pipelines' `masking` record.
 
     A clip that cannot be read, is too short or too blurry is reported as unusable and the rest of the set goes on;
     only a set with nothing usable left, or one COLMAP cannot pose well enough, fails. A pose-solving failure carries
-    the per-input feedback in its details.
+    the per-input feedback in its details. With `review_dir` the mask review set is written there (see the module docstring).
     """
     photos = find_photos(capture)
     clips = find_clips(capture)
@@ -96,6 +113,10 @@ def prepare_source_set(
     images = dataset / "images"
     shutil.rmtree(dataset, ignore_errors=True)
     images.mkdir(parents=True)
+    review = None
+    if review_dir is not None:
+        shutil.rmtree(review_dir, ignore_errors=True)
+        review = ReviewCollector(review_dir)
     if mask and masker is None:
         from face_mask import FaceMasker
 
@@ -116,8 +137,9 @@ def prepare_source_set(
             name = f"photo_{position - 1:05d}.jpg"
             entry = {"input": f"photos/{path.name}", "kind": "photo", "names": []}
             inputs.append(entry)
+            original = review.root / "original" / name if review is not None else None
             try:
-                facts = prepare_photo(path, images / name, masker=masker if mask else None)
+                facts = prepare_photo(path, images / name, masker=masker if mask else None, original=original)
             except FaceMaskingError:
                 (images / name).unlink(missing_ok=True)
                 raise
@@ -130,6 +152,13 @@ def prepare_source_set(
             photo_regions.append(facts["maskedRegions"])
             photo_review.append(facts["maskReview"])
             photo_positions.append(position)
+            if review is not None:
+                # Boxes are fractions of the upright photo as it was decoded (before the downscale).
+                regions = region_fractions(facts["maskReview"].get("filled", []), facts["maskReview"].get("flagged", []),
+                                           facts["sourceWidth"], facts["sourceHeight"])
+                review.add(pathlib.Path(name).stem, input_path=entry["input"], kind="photo",
+                           width=facts["width"], height=facts["height"], regions=regions)
+                write_derivatives(review.root, pathlib.Path(name).stem, images / name, original, regions)
         if photo_names:
             groups.append((photo_names, False))
 
@@ -154,6 +183,11 @@ def prepare_source_set(
             entry["reason"] = error.code
             shutil.rmtree(staging, ignore_errors=True)
             continue
+        first = len(video_names)  # the dataset numbers of this clip's frames, in order
+        if review is not None:
+            # The unmasked frames are kept for the review before masking rewrites them in place.
+            for position, name in enumerate(names):
+                copy_original(staging / name, review.root / "original" / f"video_{first + position:05d}.jpg")
         if mask:
             progress("masking_faces", {"images": len(names)})
             regions = mask_frame_sequence(masker, staging, names, review=(clip_review := []))
@@ -169,6 +203,13 @@ def prepare_source_set(
             if regions is not None:
                 video_regions.append(regions[position])
                 video_review.append(clip_review[position] if position < len(clip_review) else None)
+            if review is not None:
+                frame_review = clip_review[position] if position < len(clip_review) else {}
+                width, height = _image_size(images / target)
+                frame_regions = region_fractions(frame_review.get("filled", []), frame_review.get("flagged", []), width, height)
+                review.add(pathlib.Path(target).stem, input_path=entry["input"], kind="frame", width=width, height=height,
+                           regions=frame_regions, seconds=video_seconds[-1])
+                write_derivatives(review.root, pathlib.Path(target).stem, images / target, review.root / "original" / target, frame_regions)
         shutil.rmtree(staging, ignore_errors=True)
         entry["names"] = clip_names
         if clip_names:
@@ -201,6 +242,8 @@ def prepare_source_set(
         "videoSeconds": video_seconds if mask and video_names else None,
         "version": masker.version if mask and masker else None,
     }
+    if review is not None:
+        review.write(groups)
     return {"dataset": dataset, "inputs": feedback, "sfm": sfm, "masking": masking}
 
 
@@ -217,3 +260,104 @@ def read_prepared_record(dataset: pathlib.Path) -> dict:
     if not isinstance(record, dict) or record.get("schema") != SET_SCHEMA:
         raise WorkerError("prepared_dataset_invalid", "The prepared dataset record has an unknown schema")
     return record
+
+
+def _image_size(path: pathlib.Path) -> tuple:
+    from PIL import Image
+
+    with Image.open(path) as opened:
+        return opened.size
+
+
+def _recomputed_inputs(previous: list, kept: list, registered: set) -> list:
+    """Per-input feedback once the review has left images out and poses were solved again."""
+    names_by_input: dict = {}
+    for image in kept:
+        names_by_input.setdefault(image["input"], []).append(f"{image['name']}.jpg")
+    items = []
+    for entry in previous:
+        names = names_by_input.get(entry["input"], [])
+        reason = entry.get("reason")
+        if not names and entry.get("submittedViews"):
+            reason = "left_out_by_review"  # every view of this input was left out by the artist
+        items.append({"input": entry["input"], "kind": entry["kind"], "names": names, "reason": reason})
+    return _input_feedback(items, registered)
+
+
+def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
+    """The `faceMasking` record of the final images: the region counts as they now are, and nothing left to look at."""
+    out: dict = {}
+    for part, prefix in (("photos", "photo_"), ("video", "video_")):
+        if not isinstance(previous.get(part), dict):
+            continue
+        counts = [len(plans[image["name"]]["masked"]) for image in kept if image["name"].startswith(prefix)]
+        out[part] = {**previous[part], **summarise(counts, photo_images=len(counts) if part == "photos" else 0),
+                     "needsLook": needs_look(None)}
+    return out
+
+
+def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
+    """Stage B (`reviewed_set`): the artist's decisions applied to stage A's dataset, from the review set's originals.
+
+    Only images whose masking changed are rebuilt (from their unmasked originals, every box still masked filled with the
+    same flat fill as stage A). Unchanged images are copied byte-identical. When nothing changed and nothing was left out,
+    the poses are copied and COLMAP does not run; otherwise they are solved again on the final images. This never runs the
+    detector and writes no unmasked pixel to `work/dataset`. Returns the parts of the prepared record; the caller adds the
+    worker version and writes `prepared.json`.
+    """
+    review_dir = capture / "review"
+    review = read_review(review_dir)
+    digest, decisions = read_apply(capture / "apply.json", review)
+    stage_a = read_prepared_record(capture / "dataset")
+    previous = stage_a.get("faceMasking")
+    if not isinstance(previous, dict) or not isinstance(stage_a.get("sfm"), dict) or not isinstance(stage_a.get("inputs"), list):
+        raise WorkerError("prepared_dataset_invalid", "The collected dataset has no masking record to review against")
+    plans = resolve(review, decisions)
+    kept = [image for image in review["images"] if not plans[image["name"]]["excluded"]]
+    if not kept:
+        raise WorkerError("mask_review_invalid", "Every image was left out; at least one must stay", 422)
+    dataset = work / "dataset"
+    images = dataset / "images"
+    shutil.rmtree(dataset, ignore_errors=True)
+    images.mkdir(parents=True)
+    source_images = capture / "dataset" / "images"
+    changed = sum(1 for image in kept if plans[image["name"]]["changed"])
+    left_out = sum(1 for image in review["images"] if plans[image["name"]]["excluded"])
+    progress("applying_mask_review", {"images": len(kept), "changed": changed, "leftOut": left_out})
+    for image in kept:
+        name = image["name"]
+        source, target = source_images / f"{name}.jpg", images / f"{name}.jpg"
+        if not source.is_file():
+            raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
+        if not plans[name]["changed"]:
+            shutil.copyfile(source, target)
+            continue
+        original = review_dir / "original" / f"{name}.jpg"
+        if not original.is_file():
+            raise WorkerError("mask_review_invalid", "The review set has no unmasked original for an image that changed", 422)
+        rebuild_masked(original, source, target, plans[name]["masked"], image["width"], image["height"])
+    if changed or left_out:
+        kept_files = {f"{image['name']}.jpg" for image in kept}
+        groups = []
+        for group in review["groups"]:
+            names = [file for file in group["names"] if file in kept_files]
+            if names:
+                groups.append((names, group["sameCamera"]))
+        sfm = run_pose_solving(runner, dataset, groups, len(kept), convert)
+        sfm["tool"] = "colmap"
+        sfm["toolVersion"] = colmap_version(runner)
+        shutil.rmtree(dataset / "colmap", ignore_errors=True)
+        registered = set(_registered_names(dataset / "transforms.json"))
+        inputs = _recomputed_inputs(stage_a["inputs"], kept, registered)
+    else:
+        for file in ("transforms.json", "sparse_pc.ply"):
+            if (capture / "dataset" / file).is_file():
+                shutil.copyfile(capture / "dataset" / file, dataset / file)
+        if not (dataset / "transforms.json").is_file():
+            raise WorkerError("prepared_dataset_invalid", "The collected dataset has no transforms.json to reuse", 422)
+        sfm, inputs = stage_a["sfm"], stage_a["inputs"]
+    return {
+        "dataset": dataset, "sfm": sfm, "inputs": inputs,
+        "faceMasking": _final_masking(previous, kept, plans),
+        "maskReview": mask_review_summary(digest, review, plans),
+    }

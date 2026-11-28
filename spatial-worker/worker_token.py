@@ -69,6 +69,18 @@ def request_mode(input_: Any) -> str:
     return mode if isinstance(mode, str) and mode else "frames"
 
 
+def review_request(input_: Any) -> str:
+    """The mask review the request asks for, as its token binds it: "" for none, else the value itself.
+
+    A value the worker does not know is not "": it is `invalid`, which no token carries, so the request is refused
+    at authorization rather than run without the review it asked for.
+    """
+    value = input_.get("maskReview") if isinstance(input_, dict) else None
+    if value is None:
+        return ""
+    return value if isinstance(value, str) and value else "invalid"
+
+
 def _decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
@@ -84,10 +96,15 @@ def verify_token(
     output_directory: str | None = None,
     mode: str | None = None,
     mask: str | None = None,
+    review: str | None = None,
     seen: NonceCache,
     now: int | None = None,
 ) -> dict:
-    """Returns the claims of an acceptable token; raises TokenError otherwise. A nonce is consumed only by a valid token."""
+    """Returns the claims of an acceptable token; raises TokenError otherwise. A nonce is consumed only by a valid token.
+
+    A `process` token binds the mask review request too (`review`, see `review_request`): a token without a `maskReview`
+    claim is for a request without one, and a claim is for exactly that review.
+    """
     if purpose not in PURPOSES:
         raise TokenError("purpose_unknown")
     if not token or "." not in token:
@@ -118,6 +135,9 @@ def verify_token(
             for key, wanted in bound.items():
                 if wanted is None or claims.get(key) != wanted:
                     raise TokenError(f"binding_{key}")
+            claimed_review = claims.get("maskReview")
+            if (claimed_review if claimed_review is not None else "") != (review or ""):
+                raise TokenError("binding_maskReview")
     except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
         raise TokenError("malformed")
     if not seen.remember(nonce, exp, now):
