@@ -677,6 +677,103 @@ class FillsAreFlat(MaskReviewCase):
         self.assertFalse(mr.fills_are_flat(path, [mr.box_fraction((40, 40, 140, 140), 100, 100)], 100, 100))
 
 
+class FillsAreCovered(MaskReviewCase):
+    """The check that every fill stage A put in its copy is named by a masked box of the review (`fills_are_covered`)."""
+
+    def pair(self, fills):
+        """The review's unmasked original (a texture) and stage A's copy of it, with each (box, colour) filled in order."""
+        texture = np.random.default_rng(3).integers(0, 256, (200, 200, 3), dtype=np.uint8)
+        copy = texture.copy()
+        for (x0, y0, x1, y1), colour in fills:
+            copy[y0:y1, x0:x1] = colour
+        original, source = self.root / "original.jpg", self.root / "copy.jpg"
+        Image.fromarray(texture).save(original, "JPEG", quality=95)
+        Image.fromarray(copy).save(source, "JPEG", quality=95)
+        return original, source
+
+    @staticmethod
+    def fractions(boxes):
+        return [mr.box_fraction(box, 200, 200) for box in boxes]
+
+    def test_a_fill_its_box_names_is_covered(self):
+        box = (40, 40, 140, 140)
+        original, source = self.pair([(box, (40, 90, 160))])
+        self.assertTrue(mr.fills_are_covered(original, source, self.fractions([box]), 200, 200))
+
+    def test_nothing_filled_needs_no_box(self):
+        original, source = self.pair([])
+        self.assertTrue(mr.fills_are_covered(original, source, [], 200, 200))
+
+    def test_a_fill_no_box_names_is_not_covered(self):
+        original, source = self.pair([((40, 40, 140, 140), (40, 90, 160))])
+        self.assertFalse(mr.fills_are_covered(original, source, self.fractions([(0, 0, 20, 20)]), 200, 200))
+
+    def test_a_box_moved_off_a_fill_by_more_than_the_margin_leaves_part_of_it_uncovered(self):
+        # The fill's left strip is twelve pixels from the moved box: the box covers the fill only within the margin.
+        box, moved = (40, 40, 140, 140), (52, 40, 152, 140)
+        original, source = self.pair([(box, (40, 90, 160))])
+        self.assertFalse(mr.fills_are_covered(original, source, self.fractions([moved]), 200, 200))
+
+    def test_a_box_moved_off_a_fill_by_less_than_the_margin_still_covers_it(self):
+        box, moved = (40, 40, 140, 140), (43, 40, 143, 140)
+        original, source = self.pair([(box, (40, 90, 160))])
+        self.assertTrue(mr.fills_are_covered(original, source, self.fractions([moved]), 200, 200))
+
+    def test_the_margin_stays_narrower_than_the_maskers_grown_pad(self):
+        # The review's boxes are the masker's grown boxes, which reach MIN_PAD_PIXELS beyond the detected face.
+        self.assertLess(mr.COVER_MARGIN, fm.MIN_PAD_PIXELS)
+
+    def test_a_copy_or_original_of_another_size_is_not_covered(self):
+        original, source = self.pair([((40, 40, 140, 140), (40, 90, 160))])
+        self.assertFalse(mr.fills_are_covered(original, source, self.fractions([(40, 40, 140, 140)]), 100, 100))
+
+
+class StageBCoversEveryFill(MaskReviewCase):
+    """A box moved off a face stage A filled, onto a flat wall, lies on a fill and so passes `_check_fills`; the rebuild
+    would then write the face unmasked. `_check_covered` refuses it, and the honest review of the same capture is rebuilt."""
+
+    def wall_capture(self):
+        """Photographs with a flat wall, and a textured face where the masker's box is, which stage A fills."""
+        capture = self.root / "wall"
+        (capture / "photos").mkdir(parents=True)
+        x0, y0, x1, y1 = MASKED
+        for index in range(30):
+            pixels = np.full((480, 640, 3), 200, dtype=np.uint8)
+            pixels[y0:y1, x0:x1] = np.random.default_rng(index).integers(0, 256, (y1 - y0, x1 - x0, 3), dtype=np.uint8)
+            Image.fromarray(pixels).save(capture / "photos" / f"IMG_{index + 1}.jpg", quality=95)
+        return capture
+
+    def decisions(self):
+        """Every flagged region shown, and the flagged region of photo_00003 masked: that makes photo_00003 a rebuilt image."""
+        names = [f"photo_{index:05d}" for index in range(30)]
+        decisions = {name: {"regions": {"1": "show"}} for name in names}
+        decisions["photo_00003"] = {"regions": {"1": "mask"}}
+        return decisions
+
+    def test_a_masked_box_moved_off_a_fill_onto_a_flat_wall_is_refused_before_anything_is_written(self):
+        work, _ = self.collect(capture=self.wall_capture(), masker=FlaggingMasker([MASKED], [FLAGGED]))
+        path = work / "review" / "review.json"
+        review = json.loads(path.read_text(encoding="utf-8"))
+        image = next(image for image in review["images"] if image["name"] == "photo_00003")
+        masked = next(region for region in image["regions"] if region["kind"] == "masked")
+        masked["box"] = mr.box_fraction((400, 300, 590, 450), 640, 480)  # flat wall in stage A's copy: passes _check_fills
+        path.write_text(json.dumps(review, sort_keys=True), encoding="utf-8")
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, self.decisions())
+        self.assertEqual((raised.exception.code, raised.exception.status), ("prepared_dataset_invalid", 422))
+        self.assertIn("does not name", raised.exception.message)  # refused by the coverage check, not the flat-fill check
+        self.assertFalse((self.root / "out_b" / "dataset").exists())
+
+    def test_the_honest_review_of_the_same_capture_is_rebuilt_and_its_face_stays_masked(self):
+        work, _ = self.collect(capture=self.wall_capture(), masker=FlaggingMasker([MASKED], [FLAGGED]))
+        applied, out, runner = self.apply(work, self.decisions())
+        self.assertTrue(runner.calls)  # photo_00003 changed, so the poses were solved again
+        self.assertEqual(applied["maskReview"]["addedMasks"], 1)
+        x0, y0, x1, y1 = MASKED
+        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))
+        self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
+
+
 class NamesAreWhole(MaskReviewCase):
     """A trailing newline is not the end of a name, an index or a digest: each check matches the whole value."""
 

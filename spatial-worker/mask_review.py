@@ -63,6 +63,15 @@ PRIVATE_FILE = 0o600
 # size tried (12 to 260 px, random placements, edge-rich neighbours); textured original content measures about 64. The
 # tolerance sits far from both, so a legitimate review is never refused and a box on a face is.
 FILL_MEAN_DEVIATION = 8.0
+# Stage A's dataset copy and the review's unmasked original differ where the masker filled, and in a band around each
+# fill: LANCZOS resampling spreads a fill about three output pixels, and the JPEG blocks at its edge ring a little further.
+# Measured with q95 JPEGs and the pipelines' own chain, in the worker image (Pillow 11) and on the host (Pillow 12), over
+# noise, textures and 0/255 checkerboards, full size and downscaled: at COVER_LEVELS no honest difference lies more than
+# 2 px outside its box, and at 16 levels such a difference reaches 9 px. A pixel that differs by more than COVER_LEVELS must
+# lie inside a masked box or within COVER_MARGIN of one. The margin is narrower than the masker's grown pad
+# (face_mask.MIN_PAD_PIXELS, six pixels), so a strip the margin leaves unchecked stays in that pad, clear of the detected face.
+COVER_LEVELS = 32
+COVER_MARGIN = 4
 
 
 def _invalid(message: str) -> WorkerError:
@@ -485,6 +494,33 @@ def fills_are_flat(source: pathlib.Path, boxes: list, width: int, height: int) -
         if float(np.abs(owned - median).mean()) > FILL_MEAN_DEVIATION:
             return False
     return True
+
+
+def fills_are_covered(original: pathlib.Path, source: pathlib.Path, boxes: list, width: int, height: int) -> bool:
+    """Whether every pixel that stage A's copy changed, against the review's unmasked original, lies inside a masked box.
+
+    `fills_are_flat` shows that each box lies on a fill. It cannot show that the boxes name every fill: a box moved off a
+    face onto a flat wall still lies on a fill, and the face is then rebuilt unmasked. The copy is the only evidence of
+    where stage A filled, so the pixels it changed are measured here. A pixel inside a box, or within COVER_MARGIN of one,
+    is covered. False means a changed pixel the review does not name, or a copy or original of another size.
+    """
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(source) as opened:
+        if opened.size != (width, height):
+            return False
+        copy = np.asarray(opened.convert("RGB")).astype(np.int16)
+    with Image.open(original) as opened:
+        if opened.size != (width, height):
+            return False
+        unmasked = np.asarray(opened.convert("RGB")).astype(np.int16)
+    changed = np.abs(copy - unmasked).max(axis=2) > COVER_LEVELS
+    covered = np.zeros((height, width), dtype=bool)
+    for box in boxes:
+        x0, y0, x1, y1 = pixel_box(box, width, height)
+        covered[max(0, y0 - COVER_MARGIN):min(height, y1 + COVER_MARGIN), max(0, x0 - COVER_MARGIN):min(width, x1 + COVER_MARGIN)] = True
+    return not bool(np.any(changed & ~covered))
 
 
 def rebuild_masked(original_path: pathlib.Path, source_path: pathlib.Path, target: pathlib.Path, boxes: list, width: int, height: int) -> None:
