@@ -352,6 +352,15 @@ function reviewRefusal(error: unknown): unknown {
   return Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode, status: error.status });
 }
 
+/**
+ * True once this Node has posted its review set, so the backend holds a review for it. `collected` is the only state before the post:
+ * the post is answered and recorded before `uploaded` is written, so every later state follows a post. Only then is the backend's
+ * not-found for the review an end (see askReview).
+ */
+function reviewPosted(state: LocalState): boolean {
+  return state.maskReview !== undefined && state.maskReview.state !== 'collected';
+}
+
 /** True for the backend's answer that a review set was superseded: the upload names a digest the backend no longer holds. */
 function isReviewSuperseded(error: unknown): boolean {
   return error instanceof KubusApiError && error.status === 409 && bridgeCode(error) === 'SPATIAL_MASK_REVIEW_SET_SUPERSEDED';
@@ -615,7 +624,7 @@ export class ManagedRequesterBridge {
       if (state.requesterCleanup === 'complete') continue;
       const finished = state.requesterCleanup !== undefined;
       if (!finished && this.isParked(state)) {
-        if (await this.reviewEndedOnBackend(nodeId, id, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
+        if (await this.reviewEndedOnBackend(nodeId, id, state, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
         continue;
       }
       const idle = await this.idleMs(id, state);
@@ -625,7 +634,7 @@ export class ManagedRequesterBridge {
       // the backend is asked: an ended review is released here, and a review the backend holds for this same set (its digest is the one
       // the post named) is recorded as awaiting, which parks it. Any other answer leaves the rules below in charge.
       if (!finished && state.maskReview?.state === 'uploaded' && idle > REVIEW_CHECK_AFTER_MS) {
-        const answer = await this.askReview(nodeId, id, REVIEW_CHECK_EVERY_MS);
+        const answer = await this.askReview(nodeId, id, state, REVIEW_CHECK_EVERY_MS);
         if (answer === 'ended') {
           await this.sweepRelease(nodeId, id, state);
           continue;
@@ -641,7 +650,7 @@ export class ManagedRequesterBridge {
       const abandoned = idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter);
       // The backend fails an attempt whose lease lapsed and never hands it back, so the set this Node holds for it is not left to the
       // window alone: once the attempt has gone unadvanced for a while, the backend is asked about the review, and a refusal releases it.
-      const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id, REVIEW_CHECK_EVERY_MS);
+      const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id, state, REVIEW_CHECK_EVERY_MS);
       if (!finished && !abandoned && !ended) continue;
       await this.sweepRelease(nodeId, id, state);
     }
@@ -673,23 +682,28 @@ export class ManagedRequesterBridge {
 
   /**
    * Asks the backend whether the review this Node holds for an attempt has ended: the attempt is no longer one this Node holds
-   * preparing (a refusal that says so, see ENDED_ATTEMPT_REFUSALS), the review reads expired or closed, or the review is not found
-   * (a 404). The question is asked at most once per `every` milliseconds (REVIEW_CHECK_EVERY_MS, or PARKED_REVIEW_CHECK_EVERY_MS for a
-   * parked review). Any other answer, a refusal that can clear, or no answer at all, is not an end: the set is kept and the
-   * question is asked again later.
+   * preparing (a refusal that says so, see ENDED_ATTEMPT_REFUSALS), the review reads expired or closed, or the backend no longer holds
+   * the review this Node posted (see askReview). The question is asked at most once per `every` milliseconds (REVIEW_CHECK_EVERY_MS, or
+   * PARKED_REVIEW_CHECK_EVERY_MS for a parked review). Any other answer, a refusal that can clear, an untyped 404, or no answer at all,
+   * is not an end: the set is kept and the question is asked again later.
    */
-  private async reviewEndedOnBackend(nodeId: string, id: string, every: number): Promise<boolean> {
-    return (await this.askReview(nodeId, id, every)) === 'ended';
+  private async reviewEndedOnBackend(nodeId: string, id: string, state: LocalState, every: number): Promise<boolean> {
+    return (await this.askReview(nodeId, id, state, every)) === 'ended';
   }
 
   /**
    * Asks the backend what it holds for the review of an attempt this Node holds, at most once per `every` milliseconds (the
-   * question is shared by every check of the sweep, so one window asks once). Answers `ended` when the review has ended (it reads
-   * expired or closed, it is not found, or the attempt is no longer one this Node holds preparing), and otherwise the state and the
-   * digest of the set the backend holds. Undefined when the question was not asked in this window, or when no answer came (a
-   * refusal that can clear, or no answer at all): the set is then kept and the question is asked again later.
+   * question is shared by every check of the sweep, so one window asks once). Answers `ended` when the review has ended: it reads
+   * expired or closed, the attempt is no longer one this Node holds preparing, or the backend no longer holds the review this Node
+   * posted (SPATIAL_MASK_REVIEW_NOT_FOUND). Otherwise it answers the state and the digest of the set the backend holds.
+   *
+   * Only the backend's typed answers say anything about the review. An untyped 404 comes from a route this backend does not serve, or
+   * from a proxy in front of it, so it is no answer. A set not yet posted (`collected`) has no review on the backend while the attempt
+   * is still being prepared, so the not-found answer is no end for it: the set is kept, as the attempt's own window decides.
+   * Undefined when the question was not asked in this window, or when no answer came (a refusal that can clear, an untyped 404, no answer
+   * at all): the set is then kept and the question is asked again later.
    */
-  private async askReview(nodeId: string, id: string, every: number): Promise<ReviewAnswer | undefined> {
+  private async askReview(nodeId: string, id: string, state: LocalState, every: number): Promise<ReviewAnswer | undefined> {
     const last = this.reviewCheckedAt.get(id);
     if (last !== undefined && Date.now() - last < every) return undefined;
     this.reviewCheckedAt.set(id, Date.now());
@@ -698,9 +712,10 @@ export class ManagedRequesterBridge {
       if (view.state === 'expired' || view.state === 'closed') return 'ended';
       return { state: view.state, manifestSha256: view.manifestSha256 };
     } catch (error) {
-      if (error instanceof KubusApiError && error.status === 404) return 'ended';
       const code = bridgeCode(error);
-      return code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code) ? 'ended' : undefined;
+      if (code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code)) return 'ended';
+      if (code === 'SPATIAL_MASK_REVIEW_NOT_FOUND' && reviewPosted(state)) return 'ended';
+      return undefined;
     }
   }
 
