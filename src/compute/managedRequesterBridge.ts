@@ -11,6 +11,7 @@ import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL, isOutputVerificationF
 import { verifyProviderCleanupAttestation, type ProviderCleanupPayload } from './providerCleanupAttestation.js';
 import type { PrivatePayloadTransport } from './privatePayloadTransport.js';
 import type { InputReleaseOutcome, RemoteComputeRuntime } from './remoteComputeRuntime.js';
+import { applyDocument, canonicalSha256, expectedReviewUploads, validateReviewManifest, type ReviewManifest, type ReviewUpload } from './maskReview.js';
 
 /**
  * The Kubus-operated requester Node's side of the browser pilot.
@@ -31,11 +32,18 @@ export type PrepareOutcome =
   | { ok: true; datasetDirectory: string; inputs: InputFeedback[]; sfm: Record<string, unknown> }
   | { ok: false; code: string; inputs: InputFeedback[]; details: Record<string, unknown> };
 
+/**
+ * The mask review stage a prepare run is for. `collect` (stage A) makes the review set next to the masked dataset;
+ * `apply` (stage B) applies the artist's decisions to the set and makes the dataset that may be sent. Absent for an
+ * attempt the backend does not review.
+ */
+export type ReviewPrepare = { kind: 'collect' } | { kind: 'apply' };
+
 export interface ManagedRequesterDeps {
-  api: Pick<KubusApiClient, 'claimReconstruction' | 'reconstructionRetention' | 'ackReconstructionRetention' | 'readReconstructionChunk' | 'reconstructionCall' | 'getReconstructionComputeJob' | 'appendReconstructionCandidate'>;
+  api: Pick<KubusApiClient, 'claimReconstruction' | 'reconstructionRetention' | 'ackReconstructionRetention' | 'readReconstructionChunk' | 'reconstructionCall' | 'getReconstructionComputeJob' | 'appendReconstructionCandidate' | 'getMaskReview' | 'putMaskReviewImage'>;
   nodeId: () => string | undefined;
   dataRoot: string;
-  prepare: (input: { jobId: string; captureDirectory: string; outputDirectory: string; fileIds: Map<string, string> }) => Promise<PrepareOutcome>;
+  prepare: (input: { jobId: string; captureDirectory: string; outputDirectory: string; fileIds: Map<string, string>; review?: ReviewPrepare }) => Promise<PrepareOutcome>;
   /** Stops a prepare run on the worker and waits until it has quiesced; used for a run an earlier process started and never saw end. */
   cancelPrepare: (jobId: string) => Promise<void>;
   captures: Pick<CaptureStore, 'registerRemote' | 'removeRemote'>;
@@ -130,6 +138,13 @@ interface LocalState {
   requesterCleanup?: 'complete' | 'pending' | 'failed';
   /** Retention acknowledged this attempt while an input pin was still held (release switched off); the sweep removes the record once the pin is released. */
   sourcesPurged?: boolean;
+  /**
+   * Where the attempt's mask review stands on this Node, so every step resumes after a restart. `collected`: the review set
+   * is held here; `uploaded`: every image the backend lacks is stored, `ready` not yet called; `awaiting`: the artist is
+   * deciding, or the decisions are being applied (`decisionsSha256` is set from the moment they are applied); `applied`:
+   * the backend has been told. `manifestSha256` is the digest of the manifest as it was posted.
+   */
+  maskReview?: { state: 'collected' | 'uploaded' | 'awaiting' | 'applied'; manifestSha256: string; decisionsSha256?: string };
 }
 
 /** The backend refuses a lightweight companion for a full file at or under this size; the full file serves as its own preview. */
@@ -201,6 +216,35 @@ async function sha256File(file: string): Promise<{ sha256: string; size: number 
   return { sha256: hash.digest('hex'), size };
 }
 
+async function exists(file: string): Promise<boolean> {
+  return fs.stat(file).then(() => true, () => false);
+}
+
+/**
+ * The files of a directory tree, hard-linked into a new tree (a copy where linking is refused). Used to assemble stage B's
+ * input from stage A's dataset and the review set without a second copy of either: the links go with the input directory,
+ * the originals stay where they are until the attempt's review is removed.
+ */
+async function linkTree(source: string, target: string): Promise<void> {
+  await fs.mkdir(target, { recursive: true, mode: 0o700 });
+  for (const entry of await fs.readdir(source, { withFileTypes: true })) {
+    const from = path.join(source, entry.name);
+    const to = path.join(target, entry.name);
+    if (entry.isDirectory()) await linkTree(from, to);
+    else if (entry.isFile()) await fs.link(from, to).catch(() => fs.copyFile(from, to));
+  }
+}
+
+/** Directories 0700 and files 0600 under a tree (POSIX modes; Windows keeps only the read-only bit, so this is a no-op there). */
+async function restrictTree(directory: string): Promise<void> {
+  await fs.chmod(directory, 0o700).catch(() => undefined);
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const target = path.join(directory, entry.name);
+    if (entry.isDirectory()) await restrictTree(target);
+    else if (entry.isFile()) await fs.chmod(target, 0o600).catch(() => undefined);
+  }
+}
+
 export class ManagedRequesterBridge {
   private timer?: NodeJS.Timeout;
   private running = false;
@@ -208,6 +252,8 @@ export class ManagedRequesterBridge {
   private lastSweepAt = 0;
   /** Per attempt: when the daily-cap warning was last given and how many refusals have followed it quietly. */
   private readonly capWarned = new Map<string, { at: number; quiet: number }>();
+  /** Per attempt: when the lease was last renewed while the artist decides (at most every lease-renewal interval). */
+  private readonly reviewRenewedAt = new Map<string, number>();
 
   constructor(private readonly deps: ManagedRequesterDeps) {}
 
@@ -526,7 +572,12 @@ export class ManagedRequesterBridge {
   /** Returns true when a prepared capture is registered and ready to send. */
   private async prepare(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     let state = await this.readState(attempt.id);
-    if (state.captureId) return true;
+    if (state.captureId) {
+      // A capture of a reviewed attempt is reported as applied before anything may match it: a restart that finds the
+      // capture but not the acknowledgement comes here first.
+      if (attempt.maskReview?.required === true) await this.recordApplied(nodeId, attempt, state);
+      return true;
+    }
     if (state.prepareJobId) {
       // A run an earlier process started and never saw end may still be writing into the work directory: it is stopped
       // (and waited for) before the directory is touched. When the worker cannot be asked, the pass fails and is retried.
@@ -535,6 +586,9 @@ export class ManagedRequesterBridge {
       state = rest;
       await this.writeState(attempt.id, state);
     }
+    // An attempt the backend reviews takes the reviewed route: its set goes to the backend, and nothing is kept until the
+    // artist's decisions are applied (see prepareReviewed). The route without review is unchanged.
+    if (attempt.maskReview?.required === true) return this.prepareReviewed(nodeId, attempt);
     await this.progress(nodeId, attempt, 'preparing', 'downloading_sources');
     const { set, fileIds } = await this.withLease(nodeId, attempt, 'downloading_sources', () => this.download(nodeId, attempt));
     await this.progress(nodeId, attempt, 'preparing', 'solving_poses');
@@ -563,11 +617,21 @@ export class ManagedRequesterBridge {
       await this.failPrepared(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(outcome.inputs) : outcome.inputs, details, state.captureId);
       return false;
     }
+    await this.storeCapture(attempt, outcome.datasetDirectory, work, state);
+    await this.progress(nodeId, attempt, 'preparing', 'prepared', this.feedback(outcome.inputs, { usableViews: outcome.sfm.registeredViews, submittedViews: outcome.sfm.submittedViews }));
+    return true;
+  }
+
+  /**
+   * Keeps a verified prepared dataset as the attempt's capture: `capture.json` and the dataset, nothing else. `work` is the
+   * run's work directory, removed once the dataset has been moved out of it.
+   */
+  private async storeCapture(attempt: ManagedReconstruction, datasetDirectory: string, work: string, state: LocalState): Promise<void> {
     // The capture that leaves this Node: capture.json and the masked dataset, nothing else.
     const captureDirectory = path.join(this.root(attempt.id), 'capture');
     await fs.rm(captureDirectory, { recursive: true, force: true });
     await fs.mkdir(captureDirectory, { recursive: true, mode: 0o700 });
-    await fs.rename(outcome.datasetDirectory, path.join(captureDirectory, 'dataset'));
+    await fs.rename(datasetDirectory, path.join(captureDirectory, 'dataset'));
     await fs.rm(work, { recursive: true, force: true });
     const files = await this.listFiles(captureDirectory);
     await fs.writeFile(path.join(captureDirectory, 'capture.json'), JSON.stringify({
@@ -582,8 +646,264 @@ export class ManagedRequesterBridge {
     } as CaptureRecord;
     await this.deps.captures.registerRemote(record);
     await this.writeState(attempt.id, { ...state, captureId, inputBytes: sizeBytes });
+  }
+
+  /**
+   * The reviewed prepare (`attempt.maskReview.required`). Stage A makes the review set and a masked dataset that the Node
+   * keeps; the set goes to the backend and the artist decides; the decisions are applied by stage B, and only its output
+   * becomes the capture. Each step records where it got to, so a restart resumes at that step. The backend answers a
+   * repeated manifest with the state it already holds, so repeating a step is safe.
+   */
+  private async prepareReviewed(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
+    const id = attempt.id;
+    let state = await this.readState(id);
+    if (!state.maskReview || !(await exists(path.join(this.root(id), 'review', 'review.json')))) {
+      // Nothing usable is held here (or the set was lost): stage A runs again, from the backend's verified files.
+      if (!(await this.collectReviewSet(nodeId, attempt))) return false;
+      state = await this.readState(id);
+    }
+    const reviewState = attempt.maskReview?.state ?? null;
+    if (state.maskReview!.state === 'awaiting') {
+      if (reviewState === 'decided' || reviewState === 'applied') return this.applyReview(nodeId, attempt);
+      if (reviewState === 'awaiting' || reviewState === 'expired') {
+        await this.renewWhileAwaiting(nodeId, attempt);
+        return false;
+      }
+    }
+    // Not yet with the backend, or the backend has reset the review: the manifest goes up, then what it lacks, then `ready`.
+    const manifest = validateReviewManifest(JSON.parse(await fs.readFile(path.join(this.root(id), 'review', 'review.json'), 'utf8')));
+    const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest });
+    if (posted.state === 'collecting') {
+      await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.missing));
+      await this.setMaskReviewState(id, 'uploaded');
+      await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest));
+      await this.setMaskReviewState(id, 'awaiting');
+      return false;
+    }
+    if (posted.state === 'awaiting') {
+      await this.setMaskReviewState(id, 'awaiting');
+      return false;
+    }
+    if (posted.state === 'decided' || posted.state === 'applied') {
+      await this.setMaskReviewState(id, 'awaiting');
+      return this.applyReview(nodeId, attempt);
+    }
+    // `expired`: the backend fails the attempt itself and never hands it out again.
+    if (posted.state === 'expired') return false;
+    throw Object.assign(new Error('mask_review_state_unexpected'), { code: 'mask_review_state_unexpected' });
+  }
+
+  /**
+   * Stage A of the reviewed prepare: the worker makes the review set and the masked dataset (`collect`). The set moves to
+   * `<root>/review/` and the dataset to `<root>/stage-a/dataset/`, and the review is recorded as `collected`. A flagged
+   * dataset is not a failure here (the artist decides on those images); a dataset whose masking did not run is, as today.
+   * Returns false when the attempt has been failed.
+   */
+  private async collectReviewSet(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
+    const id = attempt.id;
+    await this.progress(nodeId, attempt, 'preparing', 'downloading_sources');
+    const { set, fileIds } = await this.withLease(nodeId, attempt, 'downloading_sources', () => this.download(nodeId, attempt));
+    await this.progress(nodeId, attempt, 'preparing', 'solving_poses');
+    const work = path.join(this.root(id), `prepare-${attempt.attempt}`);
+    await fs.rm(work, { recursive: true, force: true });
+    await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    const outcome = await this.runPrepare(nodeId, attempt, 'solving_poses', jobId => this.deps.prepare({ jobId, captureDirectory: set, outputDirectory: work, fileIds, review: { kind: 'collect' } }));
+    if (!outcome.ok) {
+      await this.failPrepared(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
+      return false;
+    }
+    if ((await this.faceGate(outcome.datasetDirectory)).kind === 'unverified') {
+      this.deps.logger.warn({ code: 'managed_requester_face_masking_unverified', reconstructionId: id }, 'prepared dataset is not sent');
+      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      return false;
+    }
+    const reviewDirectory = path.join(work, 'review');
+    let manifest: ReviewManifest;
+    try {
+      manifest = validateReviewManifest(JSON.parse(await fs.readFile(path.join(reviewDirectory, 'review.json'), 'utf8')));
+    } catch {
+      this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id }, 'the worker did not write a readable review set; the attempt ends');
+      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      return false;
+    }
+    const base = this.root(id);
+    await fs.rm(path.join(base, 'review'), { recursive: true, force: true });
+    await fs.rm(path.join(base, 'stage-a'), { recursive: true, force: true });
+    await fs.mkdir(path.join(base, 'stage-a'), { recursive: true, mode: 0o700 });
+    await fs.rename(reviewDirectory, path.join(base, 'review'));
+    await fs.rename(outcome.datasetDirectory, path.join(base, 'stage-a', 'dataset'));
+    await fs.rm(work, { recursive: true, force: true });
+    await restrictTree(path.join(base, 'review'));
+    await restrictTree(path.join(base, 'stage-a'));
+    await this.writeState(id, { ...(await this.readState(id)), maskReview: { state: 'collected', manifestSha256: canonicalSha256(manifest) } });
+    return true;
+  }
+
+  /**
+   * Uploads the review set's files the backend lacks: all of them when it did not say, otherwise the `{ kind, name }` it
+   * listed. The unmasked originals (`review/original/`) are never among them.
+   */
+  private async uploadReviewImages(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, missing?: Array<{ kind: string; name: string }>): Promise<void> {
+    const expected = expectedReviewUploads(manifest);
+    let uploads: ReviewUpload[] = expected;
+    if (missing) {
+      const byKey = new Map<string, ReviewUpload>(expected.map(upload => [`${upload.kind}/${upload.name}`, upload]));
+      uploads = missing.map(item => {
+        const upload = byKey.get(`${String(item?.kind)}/${String(item?.name)}`);
+        if (!upload) throw Object.assign(new Error('mask_review_missing_unknown'), { code: 'mask_review_missing_unknown' });
+        return upload;
+      });
+    }
+    for (const upload of uploads) {
+      const bytes = await fs.readFile(path.join(this.root(attempt.id), 'review', upload.relative)).catch(() => {
+        throw Object.assign(new Error('mask_review_file_missing'), { code: 'mask_review_file_missing' });
+      });
+      await this.deps.api.putMaskReviewImage(attempt.id, upload.kind, upload.name, bytes, nodeId);
+    }
+  }
+
+  /**
+   * Calls `ready`. A backend that still lacks images refuses with the ones it lacks: they are sent and `ready` is tried
+   * again, twice at most, so a set that never completes ends in the lease lapsing rather than a loop.
+   */
+  private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<void> {
+    for (let round = 0; ; round += 1) {
+      try {
+        await this.deps.api.reconstructionCall(attempt.id, 'mask-review/ready', { nodeId });
+        return;
+      } catch (error) {
+        const missing = error instanceof KubusApiError ? (error.details as { missing?: unknown } | undefined)?.missing : undefined;
+        if (bridgeCode(error) !== 'SPATIAL_MASK_REVIEW_INCOMPLETE' || !Array.isArray(missing) || round >= 2) throw error;
+        await this.uploadReviewImages(nodeId, attempt, manifest, missing as Array<{ kind: string; name: string }>);
+      }
+    }
+  }
+
+  /**
+   * Stage B: the decisions are fetched, their digest is checked over the canonical JSON as received, and the worker applies
+   * them to the review set (`reviewed_set`). Its output must pass the face gate and must carry the same digest in its record;
+   * only then is it kept as the capture, the review files are removed, and the backend is told the decisions are applied.
+   * Returns false when the attempt has been failed, or when the backend has not decided after all.
+   */
+  private async applyReview(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
+    const id = attempt.id;
+    const view = await this.deps.api.getMaskReview(id, nodeId);
+    if (view.state !== 'decided' && view.state !== 'applied') return false;
+    const images = view.decisions && typeof view.decisions === 'object' ? (view.decisions as { images?: unknown }).images : undefined;
+    if (!view.decisions || typeof view.decisionsSha256 !== 'string' || !images || typeof images !== 'object' || Array.isArray(images)) {
+      throw Object.assign(new Error('mask_review_decisions_missing'), { code: 'mask_review_decisions_missing' });
+    }
+    // The digest is over the decisions exactly as received: a copy that differs in any content is never applied.
+    if (canonicalSha256(view.decisions) !== view.decisionsSha256) {
+      throw Object.assign(new Error('mask_review_decisions_mismatch'), { code: 'mask_review_decisions_mismatch' });
+    }
+    const decisionsSha256 = view.decisionsSha256;
+    const current = await this.readState(id);
+    if (!current.maskReview) throw Object.assign(new Error('mask_review_state_missing'), { code: 'mask_review_state_missing' });
+    await this.writeState(id, { ...current, maskReview: { ...current.maskReview, state: 'awaiting', decisionsSha256 } });
+    const base = this.root(id);
+    // Stage B's input is assembled fresh every time from links to stage A's dataset and the review set.
+    const input = path.join(base, 'stage-b');
+    await fs.rm(input, { recursive: true, force: true });
+    await fs.mkdir(input, { recursive: true, mode: 0o700 });
+    await linkTree(path.join(base, 'stage-a', 'dataset'), path.join(input, 'dataset'));
+    await linkTree(path.join(base, 'review'), path.join(input, 'review'));
+    await fs.writeFile(path.join(input, 'apply.json'), JSON.stringify(applyDocument(decisionsSha256, images as Record<string, unknown>)), { mode: 0o600 });
+    const work = path.join(base, `apply-${attempt.attempt}`);
+    await fs.rm(work, { recursive: true, force: true });
+    await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    const outcome = await this.runPrepare(nodeId, attempt, 'applying_mask_review', jobId => this.deps.prepare({ jobId, captureDirectory: input, outputDirectory: work, fileIds: this.fileIdsOf(attempt), review: { kind: 'apply' } }));
+    if (!outcome.ok) {
+      await this.failPrepared(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
+      return false;
+    }
+    const gate = await this.faceGate(outcome.datasetDirectory);
+    if (gate.kind !== 'clean') {
+      this.deps.logger.warn({ code: gate.kind === 'flagged' ? 'managed_requester_face_review_required' : 'managed_requester_face_masking_unverified', reconstructionId: id }, 'prepared dataset is not sent');
+      const details = { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews };
+      await this.failPrepared(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(outcome.inputs) : outcome.inputs, details);
+      return false;
+    }
+    // The worker's record must name these decisions, or nothing is kept from this run.
+    const record = await this.maskReviewRecord(outcome.datasetDirectory);
+    if (!record || record.decisionsSha256 !== decisionsSha256) throw Object.assign(new Error('mask_review_record_mismatch'), { code: 'mask_review_record_mismatch' });
+    await this.storeCapture(attempt, outcome.datasetDirectory, work, await this.readState(id));
+    await this.removeReview(id);
+    await this.recordApplied(nodeId, attempt, await this.readState(id));
     await this.progress(nodeId, attempt, 'preparing', 'prepared', this.feedback(outcome.inputs, { usableViews: outcome.sfm.registeredViews, submittedViews: outcome.sfm.submittedViews }));
     return true;
+  }
+
+  /**
+   * Tells the backend the decisions are applied, once the capture exists and the review files are gone. The summary is the
+   * worker's own record of what it applied, read from the stored dataset; the backend keeps it under `summary.worker`. A
+   * restart that finds the capture without the acknowledgement comes here first, and nothing is sent twice (the backend is
+   * idempotent on the digest).
+   */
+  private async recordApplied(nodeId: string, attempt: ManagedReconstruction, state: LocalState): Promise<void> {
+    const review = state.maskReview;
+    if (!review?.decisionsSha256) throw Object.assign(new Error('mask_review_state_missing'), { code: 'mask_review_state_missing' });
+    if (review.state === 'applied') return;
+    await this.removeReview(attempt.id);
+    const record = await this.maskReviewRecord(path.join(this.root(attempt.id), 'capture', 'dataset'));
+    if (!record || record.decisionsSha256 !== review.decisionsSha256) throw Object.assign(new Error('mask_review_record_mismatch'), { code: 'mask_review_record_mismatch' });
+    await this.deps.api.reconstructionCall(attempt.id, 'mask-review/applied', { nodeId, decisionsSha256: review.decisionsSha256, summary: record });
+    const current = await this.readState(attempt.id);
+    await this.writeState(attempt.id, { ...current, maskReview: { ...(current.maskReview ?? review), state: 'applied' } });
+  }
+
+  /** The worker's `maskReview` record from a prepared dataset's `prepared.json`, or null when it is missing or unreadable. */
+  private async maskReviewRecord(datasetDirectory: string): Promise<Record<string, unknown> & { decisionsSha256?: unknown } | null> {
+    try {
+      const record = JSON.parse(await fs.readFile(path.join(datasetDirectory, 'prepared.json'), 'utf8')) as { maskReview?: unknown };
+      const value = record.maskReview;
+      return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Removes what the reviewed prepare keeps on this Node until the decisions are applied: the review set (with the unmasked
+   * originals), the stage A dataset, the stage B input and any work directory. The capture and the record stay.
+   */
+  private async removeReview(id: string): Promise<void> {
+    const base = this.root(id);
+    for (const entry of ['review', 'stage-a', 'stage-b']) await fs.rm(path.join(base, entry), { recursive: true, force: true });
+    for (const entry of await fs.readdir(base).catch(() => [] as string[])) {
+      if (/^(apply|prepare)-[0-9]+$/.test(entry)) await fs.rm(path.join(base, entry), { recursive: true, force: true });
+    }
+  }
+
+  /** Records the review's state on this Node. */
+  private async setMaskReviewState(id: string, state: 'uploaded' | 'awaiting'): Promise<void> {
+    const current = await this.readState(id);
+    if (!current.maskReview) throw Object.assign(new Error('mask_review_state_missing'), { code: 'mask_review_state_missing' });
+    await this.writeState(id, { ...current, maskReview: { ...current.maskReview, state } });
+  }
+
+  /**
+   * While the artist decides, the lease is renewed (at most once per lease-renewal interval) and nothing else happens: the
+   * decision is picked up from the attempt's own view on a later pass.
+   */
+  private async renewWhileAwaiting(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
+    const last = this.reviewRenewedAt.get(attempt.id);
+    if (last !== undefined && Date.now() - last < (this.deps.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS)) return;
+    await this.progress(nodeId, attempt, 'preparing', 'awaiting_mask_review');
+    this.reviewRenewedAt.set(attempt.id, Date.now());
+  }
+
+  /**
+   * One worker prepare run, under its own job id: the id is recorded before the run starts (so a restarted Node can stop it)
+   * and forgotten once the run has answered. The lease is renewed for the whole run.
+   */
+  private async runPrepare(nodeId: string, attempt: ManagedReconstruction, stage: string, run: (jobId: string) => Promise<PrepareOutcome>): Promise<PrepareOutcome> {
+    const jobId = crypto.randomUUID();
+    await this.writeState(attempt.id, { ...(await this.readState(attempt.id)), prepareJobId: jobId });
+    const outcome = await this.withLease(nodeId, attempt, stage, () => run(jobId));
+    const { prepareJobId: _answered, ...answered } = await this.readState(attempt.id);
+    await this.writeState(attempt.id, answered);
+    return outcome;
   }
 
   private async listFiles(root: string, prefix = ''): Promise<string[]> {
@@ -1042,6 +1362,7 @@ export class ManagedRequesterBridge {
    * more views and cancelled.
    */
   private async finish(nodeId: string, id: string, captureId: string | undefined, job?: RemoteComputeJob): Promise<void> {
+    this.reviewRenewedAt.delete(id);
     let outcome: CleanupOutcome = 'complete';
     try {
       // An input prepared for a provider but never held by a job has no job to release it: release it here.
@@ -1174,17 +1495,20 @@ export class ManagedRequesterBridge {
     await this.writeState(id, { ...state, providerCleanups: { ...state.providerCleanups, [jobId]: { ...current, code: 'provider_job_view_unavailable' } } });
   }
 
-  /** Removes everything but the verified source copies, which retention removes later. */
+  /**
+   * Removes everything but the verified source copies, which retention removes later. That includes the mask review's set
+   * (with its unmasked originals) and the stage A and B directories, whatever state the review was in.
+   */
   private async purgeWork(id: string, captureId?: string): Promise<void> {
     if (captureId) await this.deps.captures.removeRemote(captureId).catch(() => undefined);
     const root = this.root(id);
     for (const entry of await fs.readdir(root).catch(() => [] as string[])) {
       if (entry !== 'set' && entry !== 'state.json') await fs.rm(path.join(root, entry), { recursive: true, force: true });
     }
-    // The attempt's record stays (provider statements, cleanup outcome) but no longer names a prepared capture.
+    // The attempt's record stays (provider statements, cleanup outcome) but no longer names a prepared capture or a review.
     const kept = await this.readState(id);
-    if (kept.captureId || kept.inputBytes !== undefined) {
-      const { captureId: _captureId, inputBytes: _inputBytes, ...rest } = kept;
+    if (kept.captureId || kept.inputBytes !== undefined || kept.maskReview) {
+      const { captureId: _captureId, inputBytes: _inputBytes, maskReview: _maskReview, ...rest } = kept;
       await this.writeState(id, rest);
     }
   }
@@ -1195,13 +1519,20 @@ export class ManagedRequesterBridge {
  * artwork), stopping before training. Typed failures carry per-input feedback, mapped back to the backend's file ids.
  */
 export function workerPrepare(deps: { workerUrl: string; workerAuth: WorkerAuthService }): ManagedRequesterDeps['prepare'] {
-  return async ({ jobId, captureDirectory, outputDirectory, fileIds }) => {
-    const health = await (await fetch(`${deps.workerUrl}/health`)).json() as { status?: string; inputModes?: unknown; workerInstanceId?: string; faceMasking?: unknown };
+  return async ({ jobId, captureDirectory, outputDirectory, fileIds, review }) => {
+    const health = await (await fetch(`${deps.workerUrl}/health`)).json() as { status?: string; inputModes?: unknown; workerInstanceId?: string; faceMasking?: unknown; maskReview?: unknown };
     if (health.status !== 'ready' || !Array.isArray(health.inputModes) || !health.inputModes.includes('source_set') || health.faceMasking !== true || !health.workerInstanceId) {
       throw Object.assign(new Error('The requester worker cannot prepare source sets; rebuild the worker image'), { code: 'worker_source_set_unsupported' });
     }
+    // A reviewed attempt needs both stages of the review on the worker; without them nothing is sent and the attempt fails.
+    if (review && (typeof health.maskReview !== 'number' || health.maskReview < 1 || !health.inputModes.includes('reviewed_set'))) {
+      return { ok: false, code: 'mask_review_unsupported', inputs: [], details: {} };
+    }
     const type = 'spatial.reconstruct';
-    const input = { mode: 'source_set', maskFaces: { photos: true, video: true } };
+    const maskFaces = { photos: true, video: true };
+    const input = review?.kind === 'collect' ? { mode: 'source_set', maskFaces, maskReview: 'collect' }
+      : review?.kind === 'apply' ? { mode: 'reviewed_set', maskFaces }
+        : { mode: 'source_set', maskFaces };
     const response = await longWorkerFetch(`${deps.workerUrl}/v1/process`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Kubus-Worker-Authorization': await deps.workerAuth.issue(jobId, type, { purpose: 'process', captureDirectory, outputDirectory, input }) },

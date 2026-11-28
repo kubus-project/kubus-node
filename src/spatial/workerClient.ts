@@ -84,6 +84,10 @@ export const WORKER_TYPED_ERROR_CODES = new Set([
   'face_review_images_unavailable',
   'provider_face_review_required',
   'output_conversion_failed',
+  // The mask review stages: a review set that is too large, and an `apply.json` that does not match the set (422 each).
+  'mask_review_too_many_regions',
+  'mask_review_incomplete',
+  'mask_review_invalid',
 ]);
 
 /**
