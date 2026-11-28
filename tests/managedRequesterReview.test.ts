@@ -630,6 +630,47 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
+  test('an attempt holding a review set that nobody advances is swept after half an hour, not after six hours', async () => {
+    // The backend expires a review and fails the attempt, and never hands it to this Node again: the sweep is what releases
+    // the unmasked originals, so the review window must be the short one.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const first = makeHarness();
+      await first.bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      vi.setSystemTime(Date.now() + 29 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a stage A run longer than the review window does not make its review set look abandoned when the pass ends', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { bridge, prepare } = makeHarness();
+      // Stage A takes forty minutes. The sweep that comes next must read the end of the pass, not the start of it.
+      prepare.mockImplementationOnce(async input => {
+        vi.setSystemTime(Date.now() + 40 * 60_000);
+        return runWorker(input);
+      });
+      await bridge.advance(nodeId, reviewAttempt());
+      expect(review.state).toBe('awaiting');
+      await bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a worker without the review stages fails the attempt before anything is sent', async () => {
     const { bridge, transport } = makeHarness();
     worker.unsupported = true;
