@@ -1682,7 +1682,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     await fs.writeFile(path.join(root(), 'state.json'), '');
     const second = makeHarness();
     await second.bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['requester_unavailable']);
+    // A reviewed attempt reports only the codes the review names, so an unreadable record is `mask_review_failed` here (it was
+    // `requester_unavailable` before the review route named its codes).
+    expect(failures).toEqual(['mask_review_failed']);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
   });
