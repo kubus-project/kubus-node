@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
 import { ManagedRequesterBridge, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
-import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyRegions, validateReviewManifest } from '../src/compute/maskReview.js';
+import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
 
 /**
@@ -43,7 +43,9 @@ const FIXTURE_FILES: Record<string, string> = {
 };
 /** The review set's files as stage A writes them; `missingCrop` leaves out the one crop the manifest names. */
 function reviewFiles(): Record<string, string> {
-  return worker.missingCrop ? Object.fromEntries(Object.entries(FIXTURE_FILES).filter(([relative]) => relative !== 'review/crop/photo_00000.0.jpg')) : FIXTURE_FILES;
+  const files = worker.missingCrop ? Object.fromEntries(Object.entries(FIXTURE_FILES).filter(([relative]) => relative !== 'review/crop/photo_00000.0.jpg')) : FIXTURE_FILES;
+  // A thumbnail one byte over the backend's 1 MiB image limit (section 3.1).
+  return worker.oversizeThumb ? { ...files, 'review/thumb/photo_00000.jpg': 'x'.repeat(1024 * 1024 + 1) } : files;
 }
 const manifestFixture = () => ({
   schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/14',
@@ -54,6 +56,14 @@ const manifestFixture = () => ({
 const manyRegionsFixture = () => {
   const manifest = manifestFixture();
   manifest.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] }));
+  return manifest;
+};
+/** A manifest with 1,201 photos and no regions: one more image than the backend takes (section 3.1). */
+const manyImagesFixture = () => {
+  const manifest = manifestFixture();
+  manifest.images = Array.from({ length: 1201 }, (_, index) => ({
+    name: `photo_${String(index).padStart(5, '0')}`, input: `photos/IMG_${index}.jpg`, kind: 'photo', width: 1600, height: 1200, regions: [],
+  }));
   return manifest;
 };
 const decisionsFixture = () => ({ images: { photo_00000: { exclude: false, regions: { 0: 'show' } } } });
@@ -70,7 +80,9 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean; manyRegions: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean; manyRegions: boolean; manyImages: boolean; oversizeThumb: boolean; oversizeManifest: boolean };
+/** A refusal the backend gives every call to one review route (`action`), with its status and code, until the test clears it. */
+let refuseRoute: { action: string; status: number; code: string } | null;
 /** The progress stage at which the backend reports a cancel, or null for never. */
 let cancelOnStage: string | null;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
@@ -114,6 +126,7 @@ function missingUploads(): Array<{ kind: string; name: string }> {
 
 /** The backend's review routes (section 3.2), with the state rules the bridge depends on. */
 function reviewRoute(action: string, body: Record<string, unknown>): unknown {
+  if (refuseRoute && refuseRoute.action === action) throw new KubusApiError('refused', refuseRoute.status, { success: false, code: refuseRoute.code });
   if (action === 'mask-review') {
     if (refuseManifest) throw new KubusApiError('too many images', 422, { success: false, code: 'SPATIAL_MASK_REVIEW_TOO_MANY_IMAGES' });
     const digest = canonicalSha256(body.manifest);
@@ -243,7 +256,9 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
       ...(worker.noPointCloud ? {} : { 'sparse_pc.ply': 'ply' }),
       'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA, undefined, !worker.noPointCloud),
     });
-    const manifest = worker.manyRegions ? manyRegionsFixture() : manifestFixture();
+    const manifest = worker.manyRegions ? manyRegionsFixture() : worker.manyImages ? manyImagesFixture() : manifestFixture();
+    // About 18 bytes a name, so 130,000 names put the request body past the 2 MiB limit (section 3.1).
+    if (worker.oversizeManifest) manifest.groups = [{ names: Array.from({ length: 130_000 }, (_, index) => `photo_${String(index % 100000).padStart(5, '0')}.jpg`), sameCamera: false }];
     await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifest), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   }
@@ -288,7 +303,8 @@ beforeEach(async () => {
   refuseFailures = 0;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false };
+  refuseRoute = null;
   cancelOnStage = null;
   runs = [];
 });
@@ -639,6 +655,84 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(actions()).not.toContain('failure');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test.each<[string, 'put' | 'ready' | 'applied', number, string]>([
+    ['an image the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_IMAGE_TOO_LARGE'],
+    ['the review set the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_TOO_LARGE'],
+    ['an image of a review the backend no longer has (404)', 'put', 404, 'SPATIAL_MASK_REVIEW_NOT_FOUND'],
+    ['a ready call the backend refuses in its state (409)', 'ready', 409, 'SPATIAL_MASK_REVIEW_STATE_INVALID'],
+    ['an applied call the backend refuses for its digest (409)', 'applied', 409, 'SPATIAL_MASK_REVIEW_DECISIONS_MISMATCH'],
+  ])('%s fails the attempt once, and its review files are removed without a second request', async (_label, route, status, code) => {
+    const { bridge, api } = makeHarness();
+    if (route === 'put') api.putMaskReviewImage.mockRejectedValueOnce(new KubusApiError('refused', status, { success: false, code }));
+    else refuseRoute = { action: route === 'ready' ? 'mask-review/ready' : 'mask-review/applied', status, code };
+    if (route === 'applied') {
+      await bridge.advance(nodeId, reviewAttempt());
+      decide(decisionsFixture());
+    }
+    await bridge.advance(nodeId, reviewAttempt());
+    const sent = route === 'put' ? 'mask-review' : route === 'ready' ? 'mask-review/ready' : 'mask-review/applied';
+    if (route === 'put') expect(api.putMaskReviewImage).toHaveBeenCalledTimes(1);
+    else expect(actions().filter(action => action === sent)).toHaveLength(1);
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a manifest the backend refuses as too large (413) fails the attempt once, and nothing is uploaded or kept', async () => {
+    const { bridge } = makeHarness();
+    refuseRoute = { action: 'mask-review', status: 413, code: 'SPATIAL_MASK_REVIEW_MANIFEST_TOO_LARGE' };
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions().filter(action => action === 'mask-review')).toHaveLength(1);
+    expect(puts).toHaveLength(0);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a claim this Node has lost is not a review refusal: the call is thrown, and nothing is reported as failed', async () => {
+    const { bridge, api } = makeHarness();
+    api.putMaskReviewImage.mockRejectedValueOnce(new KubusApiError('not found', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' }));
+    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('not found');
+    expect(failures).toEqual([]);
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+  });
+
+  test('a review set with an image over the backend limit of 1 MiB is refused before anything is sent', async () => {
+    const { bridge } = makeHarness();
+    worker.oversizeThumb = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a manifest whose request body is over the backend limit of 2 MiB is refused before anything is sent', async () => {
+    const { bridge } = makeHarness();
+    worker.oversizeManifest = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions()).not.toContain('mask-review');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a manifest with more than 1,200 images is named as an invalid set, and nothing is sent', async () => {
+    const { bridge } = makeHarness();
+    worker.manyImages = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_invalid']);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
@@ -1287,6 +1381,47 @@ describe('mask review: the pure helpers', () => {
     expect(bad(m => { m.images[0]!.regions[0]!.kind = 'other' as never; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.schema = 'kubus.mask-review-set/2' as never; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] })) as never; })).toThrow('mask_review_manifest_invalid');
+  });
+
+  test('a manifest the backend would refuse is not accepted: its image count, a frame or photo that breaks its own rules, an input, dimensions or a worker version', () => {
+    const bad = (mutate: (m: ReturnType<typeof manifestFixture>) => void) => { const m = manifestFixture(); mutate(m); return () => validateReviewManifest(m); };
+    expect(bad(m => { m.images = []; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.workerVersion = ''; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.workerVersion = undefined as never; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.kind = 'video' as never; })).toThrow('mask_review_manifest_invalid');
+    // A photo has no time in a clip; a frame is a `video_` name with its seconds.
+    expect(bad(m => { (m.images[0] as Record<string, unknown>).seconds = 3; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.kind = 'frame'; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.input = ''; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.input = 'photos/IMG\n1.jpg'; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.input = 'x'.repeat(241); })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.width = 0; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.height = 1.5; })).toThrow('mask_review_manifest_invalid');
+    const frame = manifestFixture();
+    frame.images = [{ name: 'video_00000', input: 'videos/a.mp4', kind: 'frame', seconds: 3.2, width: 1920, height: 1080, regions: [] }] as never;
+    expect(() => validateReviewManifest(frame)).not.toThrow();
+    frame.images[0] = { ...frame.images[0]!, seconds: 86401 } as never;
+    expect(() => validateReviewManifest(frame)).toThrow('mask_review_manifest_invalid');
+  });
+
+  test('a manifest with more than 1,200 images is named as such, and the limit itself is accepted', () => {
+    expect(manifestHasTooManyImages(manyImagesFixture())).toBe(true);
+    expect(manifestHasTooManyImages(manifestFixture())).toBe(false);
+    expect(() => validateReviewManifest(manyImagesFixture())).toThrow('mask_review_manifest_invalid');
+    const atLimit = manyImagesFixture();
+    atLimit.images = atLimit.images.slice(0, 1200);
+    expect(manifestHasTooManyImages(atLimit)).toBe(false);
+    expect(() => validateReviewManifest(atLimit)).not.toThrow();
+  });
+
+  test('a review set is refused for the first limit it breaks: the manifest body, then one file, then the whole set', () => {
+    const MiB = 1024 * 1024;
+    expect(reviewSizeRefusal(2 * MiB, [MiB, MiB])).toBeNull();
+    expect(reviewSizeRefusal(2 * MiB + 1, [])).toBe('manifest');
+    expect(reviewSizeRefusal(100, [MiB, MiB + 1])).toBe('image');
+    expect(reviewSizeRefusal(100, Array.from({ length: 300 }, () => MiB))).toBeNull();
+    expect(reviewSizeRefusal(100, [...Array.from({ length: 300 }, () => MiB), 1])).toBe('set');
+    expect(reviewSizeRefusal(100, [])).toBeNull();
   });
 
   test('a manifest with more than 64 regions in one image is named as too many regions, and any other manifest is not', () => {

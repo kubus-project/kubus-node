@@ -6,14 +6,36 @@ import crypto from 'node:crypto';
  * reads files, uploads them and decides what to do with the answers.
  *
  * The review is the owner's rule that a face stays blurred unless the person whose face it is has given permission (or
- * the mark sits on the artwork). Only the worker's masked copies and the crops of the marked regions go to the backend;
- * the unmasked originals stay on this Node until the artist has decided and the decisions are applied here.
+ * the mark sits on the artwork). What leaves this Node for the review, and what never does:
+ *
+ * - `thumb/<name>.jpg`: the masked copy of every image, as it will be sent. It leaves the Node.
+ * - `thumb-original/<name>.jpg`: an UNMASKED copy, reduced to 1024 px on the long side, of each image with at least one
+ *   region, so the artist can see what a mask covers. It leaves the Node, to the backend. It is the only unmasked picture of
+ *   a whole image that leaves the Node.
+ * - `crop/<name>.<index>.jpg`: an UNMASKED crop of one region plus a margin, 512 px on the long side at most. It leaves the Node.
+ * - `original/<name>.jpg`: the full-size UNMASKED copy of every image, which stage B rebuilds masked images from. It is never
+ *   uploaded and never leaves this Node.
+ *
+ * Only the final dataset goes to a provider. Stage B writes an unmasked pixel there only where the artist's decision shows
+ * it, and the face gate refuses a dataset that has a flagged image or no masking record.
  */
 
 export const MASK_REVIEW_SET_SCHEMA = 'kubus.mask-review-set/1';
 export const MASK_REVIEW_APPLY_SCHEMA = 'kubus.mask-review-apply/1';
-/** The backend caps a manifest at this many images and this many regions per image (section 3.1 of the 0.8.9 contract). */
+/**
+ * The backend's limits on a review set (section 3.1 of the 0.8.9 contract). It refuses a set over them with a 413 or a 422, and
+ * would refuse the same set on every pass, so the Node measures a set against these numbers before it sends anything.
+ */
+export const MASK_REVIEW_MAX_IMAGES = 1200;
 export const MASK_REVIEW_MAX_REGIONS_PER_IMAGE = 64;
+export const MASK_REVIEW_MAX_IMAGE_BYTES = 1024 * 1024;
+export const MASK_REVIEW_MAX_SET_BYTES = 300 * 1024 * 1024;
+export const MASK_REVIEW_MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+const MAX_INPUT_CHARS = 240;
+const MAX_WORKER_VERSION_CHARS = 64;
+const MAX_DIMENSION = 100000;
+const MAX_SECONDS = 86400;
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 
 const IMAGE_NAME = /^(photo|video)_[0-9]{5}$/;
 
@@ -53,16 +75,32 @@ export interface ReviewUpload {
   relative: string;
 }
 
-/** Throws `mask_review_manifest_invalid` for anything the backend would refuse or that could name a path outside the set. */
+/**
+ * Throws `mask_review_manifest_invalid` for anything the backend would refuse (its checks are section 3.1 and the backend's
+ * manifest normaliser) or that could name a path outside the set. A worker set that fails here is one the Node will not send.
+ */
 export function validateReviewManifest(raw: unknown): ReviewManifest {
   const fail = (): never => { throw Object.assign(new Error('mask_review_manifest_invalid'), { code: 'mask_review_manifest_invalid' }); };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail();
   const manifest = raw as Partial<ReviewManifest>;
   if (manifest.schema !== MASK_REVIEW_SET_SCHEMA || !Array.isArray(manifest.images)) fail();
+  if (typeof manifest.workerVersion !== 'string' || manifest.workerVersion.length < 1 || manifest.workerVersion.length > MAX_WORKER_VERSION_CHARS) fail();
+  const images = manifest.images as ReviewManifestImage[];
+  if (images.length < 1 || images.length > MASK_REVIEW_MAX_IMAGES) fail();
   const seen = new Set<string>();
-  for (const image of manifest.images as ReviewManifestImage[]) {
+  for (const image of images) {
     if (!image || typeof image !== 'object' || typeof image.name !== 'string' || !IMAGE_NAME.test(image.name) || seen.has(image.name)) fail();
     seen.add(image.name);
+    // A frame is a clip's frame: it is named `video_` and carries its time in the clip. A photo is named `photo_` and has no time.
+    if (image.kind === 'frame') {
+      if (!image.name.startsWith('video_') || typeof image.seconds !== 'number' || !Number.isFinite(image.seconds) || image.seconds < 0 || image.seconds > MAX_SECONDS) fail();
+    } else if (image.kind === 'photo') {
+      if (!image.name.startsWith('photo_') || (image.seconds !== undefined && image.seconds !== null)) fail();
+    } else {
+      fail();
+    }
+    if (typeof image.input !== 'string' || image.input.length < 1 || image.input.length > MAX_INPUT_CHARS || CONTROL_CHARACTER.test(image.input)) fail();
+    if (!isDimension(image.width) || !isDimension(image.height)) fail();
     if (!Array.isArray(image.regions) || image.regions.length > MASK_REVIEW_MAX_REGIONS_PER_IMAGE) fail();
     image.regions.forEach((region, position) => {
       if (!region || typeof region !== 'object' || region.index !== position) fail();
@@ -75,6 +113,10 @@ export function validateReviewManifest(raw: unknown): ReviewManifest {
   return manifest as ReviewManifest;
 }
 
+function isDimension(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= MAX_DIMENSION;
+}
+
 /**
  * True when a parsed manifest has an image with more regions than the backend takes: the worker's own limit (contract 1.1,
  * `mask_review_too_many_regions`), told apart from the other reasons a manifest is invalid so the artist is given the right cause.
@@ -85,6 +127,12 @@ export function manifestHasTooManyRegions(raw: unknown): boolean {
     const regions = image && typeof image === 'object' ? (image as { regions?: unknown }).regions : undefined;
     return Array.isArray(regions) && regions.length > MASK_REVIEW_MAX_REGIONS_PER_IMAGE;
   });
+}
+
+/** True when a parsed manifest lists more images than the backend takes (section 3.1). */
+export function manifestHasTooManyImages(raw: unknown): boolean {
+  const images = raw && typeof raw === 'object' ? (raw as { images?: unknown }).images : undefined;
+  return Array.isArray(images) && images.length > MASK_REVIEW_MAX_IMAGES;
 }
 
 /**
@@ -102,6 +150,14 @@ export function expectedReviewUploads(manifest: ReviewManifest): ReviewUpload[] 
     }
   }
   return uploads;
+}
+
+/** The first limit a review set would break, or null: the manifest request body, then any one file, then the whole set. */
+export function reviewSizeRefusal(manifestBodyBytes: number, fileBytes: number[]): 'manifest' | 'image' | 'set' | null {
+  if (manifestBodyBytes > MASK_REVIEW_MAX_MANIFEST_BYTES) return 'manifest';
+  if (fileBytes.some(bytes => bytes > MASK_REVIEW_MAX_IMAGE_BYTES)) return 'image';
+  if (fileBytes.reduce((sum, bytes) => sum + bytes, 0) > MASK_REVIEW_MAX_SET_BYTES) return 'set';
+  return null;
 }
 
 /**
