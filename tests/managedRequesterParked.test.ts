@@ -630,3 +630,92 @@ describe('mask review: a failure for one attempt in a pass does not stop the att
     ]);
   });
 });
+
+describe('mask review: a recorded worker run whose attempt claim no longer returns (ruling 31)', () => {
+  /** Ticks once a minute from the start, with claim answering empty (nothing is handed out), and returns what the run owner was asked. */
+  async function minutesIdle(bridge: ManagedRequesterBridge, start: number, minutes: number): Promise<void> {
+    for (let minute = 1; minute <= minutes; minute += 1) {
+      vi.setSystemTime(start + minute * 60_000);
+      await bridge.tick();
+    }
+  }
+
+  test('a run whose attempt claim has not returned for ten minutes is stopped and its attempt cleaned up once the backend says the attempt is no longer this Node\'s', async () => {
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-no-longer-handed-out', lastAdvancedAt: new Date(start).toISOString() });
+    api.getMaskReview.mockRejectedValueOnce(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' }));
+    await minutesIdle(bridge, start, 12);
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(1);
+    expect(cancelPrepare).toHaveBeenCalledWith('b-run-no-longer-handed-out');
+    expect(await readRecord(B)).not.toHaveProperty('prepareJobId');
+    expect(calls.filter(call => call.id === B && call.action === 'cleanup')).toEqual([{ id: B, action: 'cleanup', body: { nodeId, state: 'complete' } }]);
+    expect(failures).toEqual([]);
+  });
+
+  test('a plain attempt whose review is not found is not ended by that answer: its run is left running, and the backend is asked every ten minutes', async () => {
+    // An attempt without a review has no review on the backend, so a review not-found is no end for it (only the attempt-level not-found is).
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-still-listed', lastAdvancedAt: new Date(start).toISOString() });
+    api.getMaskReview.mockRejectedValue(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_FOUND' }));
+    await minutesIdle(bridge, start, 25);
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(2); // minutes 11 and 21
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-run-still-listed');
+    expect(failures).toEqual([]);
+  });
+
+  test('nothing is asked while claim is not answering: the backend is not questioned about a run during an outage of the claim', async () => {
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-during-outage', lastAdvancedAt: new Date(start).toISOString() });
+    await minutesIdle(bridge, start, 2);
+    api.claimReconstruction.mockRejectedValue(new Error('the backend is unreachable'));
+    for (let minute = 3; minute <= 30; minute += 1) {
+      vi.setSystemTime(start + minute * 60_000);
+      await bridge.tick().catch(() => undefined);
+    }
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(0);
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-run-during-outage');
+  });
+
+  test('an attempt claim keeps returning is not asked about, even while its own run cannot be stopped', async () => {
+    // The attempt is served on every pass, so it is never unserved for ten minutes. Its stop fails on each pass, so its run stays recorded.
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-that-cannot-be-stopped', lastAdvancedAt: new Date(start).toISOString() });
+    cancelPrepare.mockRejectedValue(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
+    for (let minute = 1; minute <= 30; minute += 1) {
+      vi.setSystemTime(start + minute * 60_000);
+      claims.push(B);
+      await bridge.tick().catch(() => undefined);
+    }
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(0);
+    expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-run-that-cannot-be-stopped');
+    expect(failures).toEqual([]);
+  });
+
+  test('a run whose attempt is answered ended by a state refusal is not released by ruling 31: the run is kept and the backend asked again', async () => {
+    // Ruling 30 does not list a state refusal as an end, so ruling 31 does not end the run on it either.
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-state-refused', lastAdvancedAt: new Date(start).toISOString() });
+    api.getMaskReview.mockRejectedValue(new KubusApiError('ended', 409, { success: false, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' }));
+    await minutesIdle(bridge, start, 12);
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(1);
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-run-state-refused');
+  });
+});
