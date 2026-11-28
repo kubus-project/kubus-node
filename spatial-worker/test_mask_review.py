@@ -148,16 +148,15 @@ class RegionBoxes(unittest.TestCase):
 
 
 class UnmaskedPictureBodies(unittest.TestCase):
-    """The body the encoder makes of an unmasked picture, against the backend's 64 KiB cap.
+    """The body of an unmasked review picture is held to its byte limit by stepping the quality down.
 
-    The worker keeps the sizes and the qualities, not the body (docs/DISTRIBUTED_COMPUTE.md, step 6). Through the path the
-    worker runs (a q95 review original, then the picture's own quality), dense content at its limit comes within a few per
-    cent of the cap, and nothing keeps it under. These pin both facts with the worker's own writer: a crop of dense content
-    stays under the cap with room to spare, and an original of the same content lies close to it. If the worker ever keeps
-    the body under the cap by its own rule, the second test and the docs change together.
+    The backend refuses a thumb-original over 96 KiB and a crop over 64 KiB. The worker encodes at the picture's own quality
+    first, then at each quality in BODY_STEP_DOWN while the body is over the limit, and keeps the first body that fits. These
+    pin the three outcomes with the worker's own writer: a picture that fits at its first quality keeps it, a dense picture
+    that is over the limit is written at the first lower quality that fits, and a picture still over the limit at the lowest
+    quality fails stage A as `mask_review_failed`. Where a step is needed the limit is patched to a size between the bodies
+    the encoder actually makes, so the tests do not depend on how dense the noise encodes on a given Pillow.
     """
-
-    CAP = 64 * 1024
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -175,22 +174,96 @@ class UnmaskedPictureBodies(unittest.TestCase):
         Image.fromarray(pixels).save(original, "JPEG", quality=95)
         return masked, original
 
-    def test_a_crop_at_its_limit_of_dense_content_stays_under_the_body_cap(self):
-        masked, original = self.dense_pair(256)
-        mr.write_derivatives(self.review, "photo_00000", masked, original, [{"index": 0, "kind": "masked", "box": [0.0, 0.0, 1.0, 1.0]}])
-        crop = self.review / "crop" / "photo_00000.0.jpg"
-        with Image.open(crop) as opened:
-            self.assertEqual(max(opened.size), 256)
-        self.assertLess(os.path.getsize(crop), self.CAP)
+    @staticmethod
+    def picture(original, long_side):
+        """The unmasked picture the writer encodes for a whole-image box: the review original, reduced to `long_side`."""
+        with Image.open(original) as opened:
+            return mr._resized(opened.convert("RGB"), long_side)
 
-    def test_dense_content_at_its_limit_comes_within_a_few_per_cent_of_the_body_cap(self):
-        masked, original = self.dense_pair(320)
+    @staticmethod
+    def body(image, quality):
+        """The body Pillow writes for `image` at `quality`, with no metadata argument, as the writer writes it."""
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=quality)
+        return buffer.getvalue()
+
+    def write(self, masked, original):
         mr.write_derivatives(self.review, "photo_00000", masked, original, [{"index": 0, "kind": "masked", "box": [0.0, 0.0, 1.0, 1.0]}])
+
+    def test_the_byte_limits_are_the_backends_and_the_steps_are_the_ones_the_contract_names(self):
+        self.assertEqual(mr.ORIGINAL_BODY_LIMIT, 96 * 1024)
+        self.assertEqual(mr.CROP_BODY_LIMIT, 64 * 1024)
+        self.assertEqual(mr.BODY_STEP_DOWN, (60, 50, 40))
+
+    def test_a_picture_that_fits_at_its_first_quality_keeps_that_quality(self):
+        masked, original = self.dense_pair(320)
+        self.write(masked, original)
         thumb_original = self.review / "thumb-original" / "photo_00000.jpg"
+        # Dense content at 320 px is about 63.5 KiB at quality 70 (Pillow 11 and 12.3): under 96 KiB, so no step is taken.
+        self.assertLess(os.path.getsize(thumb_original), mr.ORIGINAL_BODY_LIMIT)
+        self.assertEqual(written_quantization(thumb_original), quantization_at(mr.ORIGINAL_QUALITY))
         with Image.open(thumb_original) as opened:
-            self.assertEqual(max(opened.size), 320)  # the size is kept; the body is not reduced to fit the cap
-        # 63.5 KiB with Pillow 11 (the worker image) and with Pillow 12.3: under the cap, and not by much.
-        self.assertGreater(os.path.getsize(thumb_original), self.CAP - 4 * 1024)
+            self.assertEqual(max(opened.size), 320)
+        # A dense crop at its limit of 256 px fits its 64 KiB at the crop quality too.
+        masked, original = self.dense_pair(256)
+        self.write(masked, original)
+        crop = self.review / "crop" / "photo_00000.0.jpg"
+        self.assertLess(os.path.getsize(crop), mr.CROP_BODY_LIMIT)
+        self.assertEqual(written_quantization(crop), quantization_at(mr.CROP_QUALITY))
+
+    def test_a_dense_original_over_its_limit_is_encoded_again_at_the_first_lower_quality_that_fits(self):
+        masked, original = self.dense_pair(320)
+        picture = self.picture(original, mr.ORIGINAL_LONG_SIDE)
+        sizes = {quality: len(self.body(picture, quality)) for quality in (70, 60, 50, 40)}
+        # The limit lies between the bodies at 60 and at 70: the first body within it is the one at 60, not 50 or 40.
+        self.assertGreaterEqual(sizes[70] - sizes[60], 2, "the encoder must make a smaller body at 60 than at 70 for this content")
+        limit = sizes[60] + (sizes[70] - sizes[60]) // 2
+        self.assertTrue(sizes[60] <= limit < sizes[70])
+        with mock.patch.object(mr, "ORIGINAL_BODY_LIMIT", limit):
+            self.write(masked, original)
+        thumb_original = self.review / "thumb-original" / "photo_00000.jpg"
+        self.assertLessEqual(os.path.getsize(thumb_original), limit)
+        self.assertEqual(written_quantization(thumb_original), quantization_at(60))
+        with Image.open(thumb_original) as opened:
+            self.assertEqual(max(opened.size), 320)  # the size is kept: only the quality steps down
+        self.assertFalse(carries_metadata(thumb_original))
+
+    def test_a_dense_crop_over_its_limit_is_encoded_again_at_the_first_lower_quality_that_fits(self):
+        masked, original = self.dense_pair(256)
+        picture = self.picture(original, mr.CROP_LONG_SIDE)
+        sizes = {quality: len(self.body(picture, quality)) for quality in (80, 60, 50, 40)}
+        self.assertGreaterEqual(sizes[80] - sizes[60], 2, "the encoder must make a smaller body at 60 than at 80 for this content")
+        limit = sizes[60] + (sizes[80] - sizes[60]) // 2
+        self.assertTrue(sizes[60] <= limit < sizes[80])
+        with mock.patch.object(mr, "CROP_BODY_LIMIT", limit):
+            self.write(masked, original)
+        crop = self.review / "crop" / "photo_00000.0.jpg"
+        self.assertLessEqual(os.path.getsize(crop), limit)
+        self.assertEqual(written_quantization(crop), quantization_at(60))
+
+    def test_a_picture_still_over_its_limit_at_the_lowest_quality_fails_stage_a_as_mask_review_failed(self):
+        masked, original = self.dense_pair(320)
+        picture = self.picture(original, mr.ORIGINAL_LONG_SIDE)
+        limit = len(self.body(picture, 40)) - 1  # one byte short of the lowest step
+        with self.subTest("thumb-original"), mock.patch.object(mr, "ORIGINAL_BODY_LIMIT", limit):
+            with self.assertRaises(vp.WorkerError) as raised:
+                self.write(masked, original)
+            self.assertEqual(raised.exception.code, "mask_review_failed")
+            self.assertEqual(raised.exception.status, 422)
+            self.assertFalse((self.review / "thumb-original" / "photo_00000.jpg").exists(), "nothing over the limit is written")
+        crop_picture = self.picture(original, mr.CROP_LONG_SIDE)
+        crop_limit = len(self.body(crop_picture, 40)) - 1
+        with self.subTest("crop"), mock.patch.object(mr, "CROP_BODY_LIMIT", crop_limit):
+            with self.assertRaises(vp.WorkerError) as raised:
+                self.write(masked, original)
+            self.assertEqual(raised.exception.code, "mask_review_failed")
+            self.assertFalse((self.review / "crop" / "photo_00000.0.jpg").exists(), "nothing over the limit is written")
+
+
+def written_quantization(path):
+    """The quantisation tables of a written JPEG, read back from the file."""
+    with Image.open(path) as opened:
+        return opened.quantization
 
 
 class StageAWritesTheReviewSet(MaskReviewCase):

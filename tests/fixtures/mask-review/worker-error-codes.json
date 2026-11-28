@@ -2,6 +2,7 @@
   "face_masking_failed",
   "face_review_images_unavailable",
   "frames_too_blurry",
+  "mask_review_failed",
   "mask_review_incomplete",
   "mask_review_invalid",
   "mask_review_too_many_regions",

@@ -10,7 +10,8 @@ the job's output directory:
     review/crop/<name>.<index>.jpg     one per region: the unmasked region with a margin, long side 256 (quality 80)
 
 The unmasked pictures are kept small on purpose: the backend holds them until the review ends and refuses any that is
-larger than these limits (see ORIGINAL_LONG_SIDE and CROP_LONG_SIDE below).
+larger than these limits (see ORIGINAL_LONG_SIDE and CROP_LONG_SIDE below). Each is also held to a byte limit: a body over
+it is encoded again at a lower quality (see BODY_STEP_DOWN), and a picture still over it fails stage A.
 
 A region is `masked` (the masker filled it) or `flagged` (a large detection the masker did not fill and left for a
 look). Its box is a fraction of the image, rounded outwards to six decimals so a box never shrinks. The boxes come from
@@ -26,6 +27,7 @@ Nothing here imports torch, FastAPI or NumPy at import time.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import math
@@ -49,14 +51,18 @@ MAX_REGIONS_PER_IMAGE = 64
 THUMB_LONG_SIDE = 1024
 THUMB_QUALITY = 80
 # The unmasked pictures are as small as the artist's decision allows. The backend refuses an original over 320 px on the
-# long side, a crop over 256 px, and any body over 64 KiB. The worker keeps the sizes and the qualities, not the body: the
-# encoder decides the body, and dense content at 320 px comes within a few per cent of the cap (about 63.5 KiB for saturated
-# per-channel noise at quality 70, pinned by test_mask_review.py), so nothing here stops a denser picture from being refused.
-# The Node reports that refusal as mask_review_unsupported. A picture already smaller than its limit is never enlarged.
+# long side, a crop over 256 px, a thumb-original body over 96 KiB and a crop body over 64 KiB. The worker keeps every one of
+# those limits itself. The encoder decides the body, so a body over its limit is encoded again at the next quality down in
+# BODY_STEP_DOWN, and the first body within the limit is the one kept. A picture still over its limit at the last step fails
+# stage A as mask_review_failed: nothing the backend would refuse is written. A picture already smaller than its limit is never
+# enlarged.
 ORIGINAL_LONG_SIDE = 320
 ORIGINAL_QUALITY = 70
+ORIGINAL_BODY_LIMIT = 96 * 1024
 CROP_LONG_SIDE = 256
 CROP_QUALITY = 80
+CROP_BODY_LIMIT = 64 * 1024
+BODY_STEP_DOWN = (60, 50, 40)
 CROP_MARGIN = 0.2
 REVIEW_FOLDERS = ("original", "thumb", "thumb-original", "crop")
 KINDS = ("masked", "flagged")
@@ -192,6 +198,29 @@ def _save_private(image: Any, target: pathlib.Path, quality: int, **options: Any
     os.chmod(target, PRIVATE_FILE)
 
 
+def _save_unmasked(image: Any, target: pathlib.Path, quality: int, limit: int, name: str) -> None:
+    """An unmasked review picture, written with the first body within `limit` bytes.
+
+    The body is encoded at `quality` and, while it is over `limit`, again at each quality in BODY_STEP_DOWN below it. The first
+    body within the limit is kept. A body still over the limit at the last step is not written: stage A fails instead, so the
+    backend is never sent a picture it must refuse. Nothing but the picture and its quality reaches the encoder, so the body has
+    no metadata segment (see write_derivatives).
+    """
+    for step in (quality, *(below for below in BODY_STEP_DOWN if below < quality)):
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=step)
+        body = buffer.getvalue()
+        if len(body) <= limit:
+            target.write_bytes(body)
+            os.chmod(target, PRIVATE_FILE)
+            return
+    raise WorkerError(
+        "mask_review_failed",
+        f"The unmasked picture {name} is still over {limit} bytes at quality {BODY_STEP_DOWN[-1]}, so the review cannot send it",
+        422,
+    )
+
+
 def copy_original(source: pathlib.Path, target: pathlib.Path) -> None:
     """A frame's unmasked pixels for the review: decoded as they are, JPEG quality 95, the source's EXIF kept."""
     from PIL import Image
@@ -236,11 +265,11 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
         raise WorkerError("prepared_dataset_invalid", "The review original does not match its dataset image", 500)
     width, height = original.size
     flagged = [pixel_box(region["box"], width, height) for region in regions if region["kind"] == "flagged"]
-    # The unmasked pictures below are written with no metadata at all: `_save_private` passes Pillow no EXIF, ICC or XMP
-    # argument, and Pillow writes a metadata segment only when it is passed one. The original's EXIF therefore stays behind.
+    # The unmasked pictures below are written with no metadata at all: `_save_private` and `_save_unmasked` pass Pillow no EXIF, ICC
+    # or XMP argument, and Pillow writes a metadata segment only when it is passed one. The original's EXIF therefore stays behind.
     _save_private(_resized(_blurred(masked, original, flagged), THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", THUMB_QUALITY)
     if regions:
-        _save_private(_resized(original, ORIGINAL_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", ORIGINAL_QUALITY)
+        _save_unmasked(_resized(original, ORIGINAL_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", ORIGINAL_QUALITY, ORIGINAL_BODY_LIMIT, name)
     for region in regions:
         x0, y0, x1, y1 = pixel_box(region["box"], width, height)
         margin_x, margin_y = (x1 - x0) * CROP_MARGIN, (y1 - y0) * CROP_MARGIN
@@ -248,7 +277,8 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
             max(0, math.floor(x0 - margin_x)), max(0, math.floor(y0 - margin_y)),
             min(width, math.ceil(x1 + margin_x)), min(height, math.ceil(y1 + margin_y)),
         ))
-        _save_private(_resized(crop, CROP_LONG_SIDE), root / "crop" / f"{name}.{region['index']}.jpg", CROP_QUALITY)
+        _save_unmasked(_resized(crop, CROP_LONG_SIDE), root / "crop" / f"{name}.{region['index']}.jpg", CROP_QUALITY, CROP_BODY_LIMIT,
+                       f"{name}.{region['index']}")
 
 
 # ---- the review sets a collect keeps on this host until the Node takes them -------------------------------------
