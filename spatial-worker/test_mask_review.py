@@ -4,6 +4,7 @@ The detector is a fake that reports the boxes it is given (and the large detecti
 ffmpeg are fakes; Pillow and NumPy are real. Nothing here needs the GPU, the network or the detector weights.
 """
 import json
+import os
 import pathlib
 import shutil
 import tempfile
@@ -519,6 +520,100 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
                 with self.assertRaises(vp.WorkerError) as raised:
                     self.apply(work, self.decide_shown())
                 self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+
+class ReviewHoldsSweep(MaskReviewCase):
+    """The review sets a finished collect leaves on this host: removed once held past the hold, and never anything else."""
+    JOB = "2b1f6c1e-0000-4000-8000-000000000001"
+
+    def setUp(self):
+        super().setUp()
+        self.clock = [1000.0]
+        self.shared = self.root / "shared"
+        self.holds = mr.ReviewHolds(self.root / "holds", containment=self.shared, hold_seconds=100, clock=lambda: self.clock[0])
+
+    def review_set(self, body=b'{"schema": "kubus.mask-review-set/1"}'):
+        review = self.shared / "job" / "output" / "review"
+        (review / "original").mkdir(parents=True)
+        (review / "review.json").write_bytes(body)
+        (review / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+        return review
+
+    def records(self):
+        return list((self.root / "holds").glob("*.json"))
+
+    def test_a_held_set_survives_until_the_hold_runs_out_and_is_then_removed_with_its_record(self):
+        review = self.review_set()
+        self.holds.hold(self.JOB, review)
+        self.clock[0] += 99
+        self.assertEqual(self.holds.sweep(), 0)
+        self.assertTrue((review / "original" / "photo_00000.jpg").is_file())
+        self.clock[0] += 1
+        self.assertEqual(self.holds.sweep(), 1)
+        self.assertFalse(review.exists())
+        self.assertTrue(review.parent.is_dir())  # the job's output directory is the worker's to keep, not the hold's
+        self.assertEqual(self.records(), [])
+
+    def test_a_set_the_node_already_moved_is_only_forgotten(self):
+        review = self.review_set()
+        self.holds.hold(self.JOB, review)
+        shutil.rmtree(review)  # the Node took it
+        self.clock[0] += 1000
+        self.assertEqual(self.holds.sweep(), 0)
+        self.assertEqual(self.records(), [])
+
+    def test_a_different_set_at_the_recorded_path_is_never_removed(self):
+        review = self.review_set(body=b'{"a": 1}')
+        self.holds.hold(self.JOB, review)
+        (review / "review.json").write_bytes(b'{"a": 2}')  # a later collect into the same directory
+        self.clock[0] += 1000
+        self.assertEqual(self.holds.sweep(), 0)
+        self.assertTrue((review / "original" / "photo_00000.jpg").is_file())
+        self.assertEqual(self.records(), [])
+
+    def test_a_record_that_names_a_path_outside_the_shared_runtime_removes_nothing(self):
+        outside = self.root / "elsewhere" / "review"
+        (outside / "original").mkdir(parents=True)
+        (outside / "review.json").write_bytes(b"{}")
+        self.holds.hold(self.JOB, outside)
+        self.clock[0] += 1000
+        self.assertEqual(self.holds.sweep(), 0)
+        self.assertTrue((outside / "review.json").is_file())
+        self.assertEqual(self.records(), [])
+
+    def test_an_unreadable_record_is_dropped_and_a_directory_not_named_review_is_never_removed(self):
+        self.holds.root.mkdir(parents=True)
+        (self.holds.root / "broken.json").write_text("{not json", encoding="utf-8")
+        dataset = self.shared / "job" / "output" / "dataset"
+        dataset.mkdir(parents=True)
+        (dataset / "keep.txt").write_text("the dataset", encoding="utf-8")
+        (self.holds.root / "named.json").write_text(json.dumps({"review": str(dataset), "manifestSha256": "0" * 64, "since": 0}), encoding="utf-8")
+        self.clock[0] += 1000
+        self.assertEqual(self.holds.sweep(), 0)
+        self.assertEqual(self.records(), [])
+        self.assertTrue((dataset / "keep.txt").is_file())
+
+    def test_a_sweep_with_nothing_held_does_nothing(self):
+        self.assertEqual(self.holds.sweep(), 0)
+
+    def test_a_hold_refuses_a_bad_job_id_and_a_set_without_its_manifest(self):
+        review = self.review_set()
+        with self.assertRaises(ValueError):
+            self.holds.hold("../escape", review)
+        (review / "review.json").unlink()
+        with self.assertRaises(OSError):
+            self.holds.hold(self.JOB, review)
+        self.assertEqual(self.records(), [])
+
+    def test_the_hold_takes_its_setting_and_falls_back_to_the_default_for_an_invalid_one(self):
+        with mock.patch.dict(os.environ, {"KUBUS_SPATIAL_REVIEW_HOLD_SECONDS": "90"}):
+            self.assertEqual(mr.review_hold_seconds(), 90.0)
+        for value in ("soon", "-5", "0", "nan", "inf"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"KUBUS_SPATIAL_REVIEW_HOLD_SECONDS": value}):
+                self.assertEqual(mr.review_hold_seconds(), float(mr.REVIEW_HOLD_SECONDS))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("KUBUS_SPATIAL_REVIEW_HOLD_SECONDS", None)
+            self.assertEqual(mr.review_hold_seconds(), float(mr.REVIEW_HOLD_SECONDS))
 
 
 class TokenBindsTheReview(unittest.TestCase):

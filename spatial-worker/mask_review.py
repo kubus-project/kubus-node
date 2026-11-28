@@ -22,15 +22,21 @@ Nothing here imports torch, FastAPI or NumPy at import time.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
 import os
 import pathlib
 import re
-from typing import Any
+import shutil
+import time
+from typing import Any, Callable
 
 from video_pipeline import WorkerError
 from worker_version import WORKER_VERSION
+
+log = logging.getLogger("kubus.worker.mask_review")
 
 REVIEW_SCHEMA = "kubus.mask-review-set/1"
 APPLY_SCHEMA = "kubus.mask-review-apply/1"
@@ -45,6 +51,8 @@ ACTIONS = ("mask", "show")
 IMAGE_NAME = re.compile(r"^(photo|video)_[0-9]{5}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 INDEX = re.compile(r"^(0|[1-9][0-9]{0,3})$")
+# The hold's record names are matched whole: \Z, not $, which also matches before a trailing newline.
+HOLD_NAME = re.compile(r"^[0-9A-Za-z-]{1,64}\Z")
 
 
 def _invalid(message: str) -> WorkerError:
@@ -177,6 +185,97 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
             min(width, math.ceil(x1 + margin_x)), min(height, math.ceil(y1 + margin_y)),
         ))
         _resized(crop, CROP_LONG_SIDE).save(root / "crop" / f"{name}.{region['index']}.jpg", "JPEG", quality=85)
+
+
+# ---- the review sets a finished collect holds on this host until the Node takes them ------------------------------
+
+REVIEW_HOLD_SECONDS = 6 * 60 * 60
+
+
+def review_hold_seconds() -> float:
+    """How long a finished collect's review set may wait on this host for the Node (KUBUS_SPATIAL_REVIEW_HOLD_SECONDS).
+
+    The Node takes the set within minutes of the collect finishing. Six hours outlasts a Node that restarted, and keeps the
+    unmasked originals from sitting on a rig for days. An invalid value takes the default.
+    """
+    default = float(REVIEW_HOLD_SECONDS)
+    try:
+        value = float(os.environ.get("KUBUS_SPATIAL_REVIEW_HOLD_SECONDS", default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+class ReviewHolds:
+    """One record per finished collect (the review set it left and when), swept until the Node has taken the set or the hold ran out.
+
+    A collect keeps its review set in the job's output directory until the Node moves it to the attempt (contract section 2,
+    step 3). A Node that dies, or loses its local state, in between would leave the unmasked originals on this host, and
+    nothing else on the worker removes them; the sweep does. A set the Node already moved is only forgotten. A set whose
+    review.json is no longer the one recorded (a later collect into the same directory) is only forgotten too, so it is never
+    removed. Only a directory named review under `containment` is ever removed. A Node that comes back after the sweep finds
+    the set gone and collects again: the fail-closed outcome.
+    """
+
+    def __init__(self, root: pathlib.Path, containment: pathlib.Path, hold_seconds: float, clock: Callable[[], float] = time.time):
+        self.root = pathlib.Path(root)
+        self.containment = pathlib.Path(containment).resolve()
+        self.hold_seconds = float(hold_seconds)
+        self.clock = clock
+
+    def hold(self, job_id: str, review: pathlib.Path) -> None:
+        """Records the review set of a finished collect. Raises OSError or ValueError when it cannot be recorded."""
+        if HOLD_NAME.match(job_id) is None:
+            raise ValueError("invalid job id")
+        digest = hashlib.sha256((review / "review.json").read_bytes()).hexdigest()
+        record = {"review": str(review), "manifestSha256": digest, "since": self.clock()}
+        self.root.mkdir(parents=True, exist_ok=True)
+        temporary = self.root / f"{job_id}.json.tmp"
+        temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, self.root / f"{job_id}.json")
+
+    def sweep(self) -> int:
+        """Forgets the records whose set is gone or is not the one recorded, and removes the sets held past the hold.
+
+        Returns how many sets were removed. A set that cannot be removed keeps its record, so the next sweep tries again.
+        """
+        if not self.root.is_dir():
+            return 0
+        removed = 0
+        now = self.clock()
+        for record_path in sorted(self.root.glob("*.json")):
+            try:
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                review = pathlib.Path(record["review"])
+                digest, since = record["manifestSha256"], float(record["since"])
+            except (OSError, ValueError, KeyError, TypeError):
+                record_path.unlink(missing_ok=True)  # a record that cannot be read names nothing to remove
+                continue
+            if review.name != "review" or self.containment not in review.resolve().parents:
+                log.warning("forgetting a mask review hold that names a path outside the shared runtime")
+                record_path.unlink(missing_ok=True)
+                continue
+            if _digest(review / "review.json") != digest:  # moved away, or a different set now
+                record_path.unlink(missing_ok=True)
+                continue
+            if now - since < self.hold_seconds:
+                continue
+            shutil.rmtree(review, ignore_errors=True)
+            if review.exists():
+                log.warning("could not remove a held mask review set; it stays recorded for the next sweep")
+                continue
+            log.info("removed a mask review set the Node did not take")
+            record_path.unlink(missing_ok=True)
+            removed += 1
+        return removed
+
+
+def _digest(path: pathlib.Path) -> str:
+    """SHA-256 of a file's bytes, or an empty string when it cannot be read (which matches no recorded digest)."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 # ---- stage B: the artist's decisions -------------------------------------------------------------------------------

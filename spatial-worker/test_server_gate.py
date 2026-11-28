@@ -328,6 +328,73 @@ class ServerGateTests(unittest.TestCase):
                 self.server.run_reconstruction(request)
         self.assertEqual(raised.exception.code, "mask_review_invalid")
 
+    def server_collect(self, root, holds):
+        """Stage A through the server's own run_reconstruction; the fake masker and COLMAP stand in for the real ones."""
+        import subprocess
+        from unittest import mock
+
+        import source_set as ss
+        from test_mask_review import FLAGGED, MASKED, FlaggingMasker
+        from test_photo_pipeline import FakeColmap, fake_convert, first_n, write_jpeg
+
+        capture, output = root / "capture", root / "output"
+        (capture / "photos").mkdir(parents=True)
+        for index in range(30):
+            write_jpeg(capture / "photos" / f"IMG_{index + 1}.jpg", seed=index)
+        real_prepare = ss.prepare_source_set
+
+        def prepare(runner, capture_dir, work, progress, mask=True, review_dir=None):
+            return real_prepare(FakeColmap(), capture_dir, work, progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
+                                convert=fake_convert(first_n(10_000)), mask=mask, review_dir=review_dir)
+
+        class QuietControl:
+            def run(self, job, command, timeout=None):
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+        request = self.request.model_copy(update={
+            "captureDirectory": str(capture), "outputDirectory": str(output),
+            "input": {"mode": "source_set", "maskReview": "collect", "maskFaces": {"photos": True}},
+        })
+        previous = self.server.control
+        self.addCleanup(setattr, self.server, "control", previous)
+        self.server.control = QuietControl()
+        patches = (
+            mock.patch.object(self.server, "SHARED_ROOT", root.resolve()),
+            mock.patch.object(self.server.torch.cuda, "is_available", return_value=True),
+            mock.patch.object(self.server, "prepare_source_set", prepare),
+            mock.patch.object(self.server, "REVIEW_HOLDS", holds),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return self.server.run_reconstruction(request), output
+
+    def test_a_finished_collect_is_held_and_the_sweep_removes_it_when_the_node_never_takes_it(self):
+        root = pathlib.Path(self.temp.name) / "held"
+        clock = [1000.0]
+        holds = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100, clock=lambda: clock[0])
+        result, output = self.server_collect(root, holds)
+        self.assertIn("prepared", result)
+        self.assertTrue((root / "holds" / f"{JOB}.json").is_file())
+        self.assertTrue((output / "review" / "original" / "photo_00000.jpg").is_file())
+        clock[0] += 100
+        self.assertEqual(holds.sweep(), 1)
+        self.assertFalse((output / "review").exists())
+        self.assertTrue((output / "dataset" / "transforms.json").is_file())
+
+    def test_a_collect_whose_hold_cannot_be_recorded_fails_and_leaves_no_review_set(self):
+        from unittest import mock
+
+        from video_pipeline import WorkerError
+
+        root = pathlib.Path(self.temp.name) / "unheld"
+        holds = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100)
+        with mock.patch.object(holds, "hold", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(WorkerError) as raised:
+                self.server_collect(root, holds)
+        self.assertEqual(raised.exception.code, "review_hold_failed")
+        self.assertFalse((root / "output" / "review").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
