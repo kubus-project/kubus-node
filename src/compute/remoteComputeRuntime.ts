@@ -315,7 +315,11 @@ export class RemoteComputeRuntime {
     if (input.privateOutput && input.provider.privateOutputProtocol !== PRIVATE_OUTPUT_PROTOCOL) {
       throw localError(409, 'private_output_provider_protocol_required');
     }
-    const encrypted = await this.deps.transport.encryptCapture(input.captureId, input.provider.nodeId, input.provider.encryptionPublicKey);
+    // The pin owner is chosen before the ciphertext is made, so whatever this submission pins is found by its owner however the
+    // submission ends before the backend has answered. Nothing was sent when encryption fails, so nothing can hold that pin.
+    const pinOwner = `requester-input:${crypto.randomUUID()}`;
+    const encrypted = await this.deps.transport.encryptCapture(input.captureId, input.provider.nodeId, input.provider.encryptionPublicKey, { pinOwner })
+      .catch(async (error: unknown) => { await this.releaseSubmissionPin(pinOwner); throw error; });
     try {
       const job = await this.deps.api.createRemoteComputeJob({
         providerNodeId: input.provider.nodeId,
@@ -332,10 +336,13 @@ export class RemoteComputeRuntime {
       });
       return job;
     } catch (error) {
-      // A refusal the backend gave before it created the job leaves nothing to reconcile, so the input's record is not touched.
+      // A refusal the backend gave before it created the job means no job holds the input, and nothing will reconcile it later.
+      // The pin this submission took is released now, rather than left pinned under a record nothing counts.
       // Any other failure may follow a job the backend committed before its response was lost: the encrypted input is retained
       // for reconciliation rather than destroyed, because an active provider's reference may depend on it.
-      if (!isReconstructionAttemptRefusal(error)) {
+      if (isReconstructionAttemptRefusal(error)) {
+        await this.releaseSubmissionPin(pinOwner);
+      } else {
         await this.deps.store.update(state => {
           const record = state.privateComputeCids?.[encrypted.inputCid];
           if (record) { record.submissionState = 'unconfirmed'; record.submissionReconciliationRequired = true; }
@@ -343,6 +350,15 @@ export class RemoteComputeRuntime {
       }
       throw reconstructionAttemptRefusal(error);
     }
+  }
+
+  /**
+   * Releases the input pins one submission took under its own owner. A release that fails is not thrown at the caller, who has
+   * an error of their own to report. The pin stays listed in the managed pin state (`release_pending` or `release_uncertain`),
+   * which `cleanupDiagnostics` counts and the reconcile pass tries again, so it is never left unrecorded.
+   */
+  private async releaseSubmissionPin(pinOwner: string): Promise<void> {
+    await this.releaseInputsOwnedBy(pinOwner).catch(() => this.deps.logger.warn({ code: 'requester_input_release_retry_required' }, 'an encrypted input of a refused or failed submission remains pinned until its release is retried'));
   }
 
   async getRequesterJob(jobId: string, authorization: string): Promise<RemoteComputeJob> {
