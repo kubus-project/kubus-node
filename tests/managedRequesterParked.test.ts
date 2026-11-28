@@ -581,3 +581,52 @@ describe('mask review: a Node that serves its attempts in turn waits for another
     expect(failures).toEqual([]);
   });
 });
+
+describe('mask review: a failure for one attempt in a pass does not stop the attempts after it', () => {
+  test('a sweep whose release fails for one attempt still sweeps the attempts after it', async () => {
+    // A is parked and the backend has expired its review, so the sweep releases it; B is a finished attempt whose cleanup is pending, so the
+    // sweep releases it too. The release of A throws. Whichever of the two the directory lists first, B must still be swept.
+    const { bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    review(A).state = 'expired';
+    await leaveRecord(B, { requesterCleanup: 'failed' });
+    await fs.mkdir(path.join(root(B), 'prepare-1'), { recursive: true });
+    await fs.writeFile(path.join(root(B), 'prepare-1', 'work.bin'), 'work');
+    type Sweeps = { sweepRelease: (nodeId: string, id: string, state: unknown) => Promise<void> };
+    const owner = bridge as unknown as Sweeps;
+    const release = owner.sweepRelease.bind(bridge);
+    const spy = vi.spyOn(owner, 'sweepRelease').mockImplementation(async (nodeId, id, state) => {
+      if (id === A) throw new Error('the set could not be removed');
+      return release(nodeId, id, state);
+    });
+    await bridge.sweep(nodeId);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(await exists(path.join(root(B), 'prepare-1'))).toBe(false);
+    expect(await exists(path.join(root(A), 'review', 'review.json'))).toBe(true);
+    expect((logger as unknown as { warn: { mock: { calls: unknown[][] } } }).warn.mock.calls).toContainEqual([
+      expect.objectContaining({ code: 'managed_requester_sweep_attempt_failed', reconstructionId: A }), expect.any(String),
+    ]);
+  });
+
+  test('an attestation that cannot be recorded for one attempt does not stop the scan of the attempts after it', async () => {
+    const { bridgeWith } = harness();
+    const bridge = bridgeWith();
+    const awaiting = (jobId: string) => ({ jobId, providerNodeId: providerA, finalState: 'FAILED', status: 'awaiting', attempts: 0, since: new Date().toISOString() });
+    await leaveRecord(A, { providerCleanups: { [C]: awaiting(C) } });
+    await leaveRecord(B, { providerCleanups: { [D]: awaiting(D) } });
+    type Attestations = { recordAttestation: (id: string, job: unknown) => Promise<void> };
+    const owner = bridge as unknown as Attestations;
+    const visited: string[] = [];
+    vi.spyOn(owner, 'recordAttestation').mockImplementation(async id => {
+      visited.push(id);
+      if (id === A) throw new Error('the record could not be written');
+    });
+    await bridge.collectAttestations(nodeId);
+    expect(visited.sort()).toEqual([A, B].sort());
+    expect((logger as unknown as { warn: { mock: { calls: unknown[][] } } }).warn.mock.calls).toContainEqual([
+      expect.objectContaining({ code: 'managed_requester_attestation_failed', reconstructionId: A }), expect.any(String),
+    ]);
+  });
+});
