@@ -930,6 +930,9 @@ export class ManagedRequesterBridge {
       }
       if (reviewState === 'expired' || reviewState === 'closed') return this.releaseEndedReview(nodeId, attempt);
     }
+    // The first call that puts this set with the backend is made only for an attempt the artist has not cancelled. The flag above was
+    // last refreshed by stage A's own reports, so a cancel the backend took after the last of them is asked for here (cancelRequestedNow).
+    if (await this.cancelRequestedNow(nodeId, attempt)) return false;
     // The backend refuses a set over its limits (section 3.1) with a 413, and would refuse the same set on every pass. The set is
     // measured first, so an oversize one fails here, before anything is sent. The contract names no size code, so it is failed as
     // `mask_review_failed` (ruling 6); the artist sees the generic failure, and the cause is in this Node's log.
@@ -946,8 +949,7 @@ export class ManagedRequesterBridge {
       // A cancel that stops the uploads or `ready` leaves the state as it is: the next pass cancels the attempt.
       if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.missing)))) return false;
       await this.setMaskReviewState(id, 'uploaded');
-      // A cancel that arrived during the last upload is seen before `ready` is called, as one that arrived between uploads.
-      if (attempt.cancelRequested) return false;
+      // A cancel that arrived during the uploads is seen by the check before `ready` (markReviewReady), as one between two uploads is.
       if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest)))) return false;
       await this.setMaskReviewState(id, 'awaiting');
       return false;
@@ -1107,7 +1109,9 @@ export class ManagedRequesterBridge {
       });
     }
     for (const upload of uploads) {
-      // A cancel seen between two uploads stops them: the next pass cancels the attempt, and nothing more is offered for it.
+      // A cancel seen between two uploads stops them: the next pass cancels the attempt, and nothing more is offered for it. This reads
+      // the flag as the last report left it (at most a renewal interval old), not the backend: a request per image would be one per
+      // file of a large set. Nothing is offered by an upload; `ready` asks the backend first (markReviewReady).
       if (attempt.cancelRequested) return false;
       const bytes = await fs.readFile(path.join(this.root(attempt.id), 'review', upload.relative)).catch(() => {
         throw Object.assign(new Error('mask_review_file_missing'), { code: 'mask_review_file_missing' });
@@ -1123,6 +1127,9 @@ export class ManagedRequesterBridge {
    */
   private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<boolean> {
     for (let round = 0; ; round += 1) {
+      // `ready` is what offers the set to the artist, so it is not called for an attempt the artist has cancelled since the last
+      // report (see cancelRequestedNow). The uploads before a retry are stopped by their own check.
+      if (await this.cancelRequestedNow(nodeId, attempt)) return false;
       try {
         await this.deps.api.reconstructionCall(attempt.id, 'mask-review/ready', { nodeId });
         return true;
@@ -1175,7 +1182,9 @@ export class ManagedRequesterBridge {
     const outcome = await this.runPrepare(nodeId, attempt, 'applying_mask_review', jobId => this.deps.prepare({ jobId, captureDirectory: input, outputDirectory: work, fileIds: this.fileIdsOf(attempt), review: { kind: 'apply' } }));
     // A cancel that arrived while stage B ran is left to the next pass, which cancels the attempt and removes this run's output
     // with the rest: nothing is kept, reported as applied or failed for an attempt the artist has cancelled. Stage A checks alike.
-    if (attempt.cancelRequested) return false;
+    // Stage B is the longest step, and the flag can be a renewal interval old by now, so the backend is asked before the first of
+    // those effects (the failure reports below, the capture, `applied`).
+    if (await this.cancelRequestedNow(nodeId, attempt)) return false;
     if (!outcome.ok) {
       await this.failReviewed(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
       return false;
@@ -1298,6 +1307,21 @@ export class ManagedRequesterBridge {
     attempt.state = updated.state;
     attempt.cancelRequested = updated.cancelRequested;
     return updated;
+  }
+
+  /**
+   * Whether the artist has cancelled the attempt, as the backend holds it now. The flag an attempt carries is refreshed only by a
+   * report to the backend, and a long step reports on each lease renewal (every four minutes), so the flag can be a renewal interval
+   * old: a cancel the backend took after the last report is not in it. The steps that first put the review with the backend, offer it
+   * to the artist (`ready`) or keep a capture for the attempt ask first. The report names no stage, so the stage the backend holds at
+   * that moment (`awaiting_mask_review` or `applying_mask_review`) is left as it is. The backend does not refuse a report for a
+   * cancelled attempt; it answers with the flag, and that is all this reads.
+   */
+  private async cancelRequestedNow(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
+    if (attempt.cancelRequested) return true;
+    const updated = await this.deps.api.reconstructionCall<ManagedReconstruction>(attempt.id, 'progress', { nodeId, state: 'preparing' });
+    attempt.cancelRequested = updated.cancelRequested;
+    return attempt.cancelRequested;
   }
 
   /** Picks an eligible provider and sends it the encrypted dataset, or reports Waiting for a node. */
