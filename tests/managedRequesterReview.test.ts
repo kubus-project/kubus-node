@@ -1002,6 +1002,25 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
+  test('a claim that hands back an attempt recorded as cleaned up reopens the record, so a later sweep still releases its review set', async () => {
+    // A cleanup recorded for an earlier end does not describe an attempt the backend hands back: the claim is the backend's word that
+    // it is live, so the record is reopened and the sweep treats the attempt as unfinished again.
+    await makeHarness().bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ requesterCleanup: 'complete' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const second = makeHarness();
+      await second.bridge.advance(nodeId, reviewAttempt());
+      expect((await readRecord()).requesterCleanup).toBeUndefined();
+      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a worker without the review stages fails the attempt before anything is sent', async () => {
     const { bridge, transport } = makeHarness();
     worker.unsupported = true;

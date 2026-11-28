@@ -527,6 +527,7 @@ export class ManagedRequesterBridge {
   async advance(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
     try {
       await this.stamp(attempt.id);
+      await this.reopen(attempt.id);
       // A review the backend has closed belongs to an attempt that has ended (contract section 7, ruling 9). Nothing is collected,
       // uploaded or applied for it, and nothing is cancelled on the backend either: the attempt is released and the cleanup
       // reported, as for an expired review. Only a preparing attempt holds a review set, so the other states are left alone.
@@ -583,6 +584,18 @@ export class ManagedRequesterBridge {
     const state = await this.readState(id);
     if (state.lastAdvancedAt && Date.now() - Date.parse(state.lastAdvancedAt) < STAMP_EVERY_MS) return;
     await this.writeState(id, { ...state, lastAdvancedAt: new Date().toISOString() });
+  }
+
+  /**
+   * A claim hands an attempt back only while the backend still has it live, so a cleanup this Node recorded for an earlier end does
+   * not describe it any more. The record is reopened: the sweep then treats the attempt as unfinished, and a review set it holds is
+   * not kept for ever behind a `complete` that no longer applies.
+   */
+  private async reopen(id: string): Promise<void> {
+    const state = await this.readState(id);
+    if (state.requesterCleanup === undefined) return;
+    const { requesterCleanup: _earlier, ...rest } = state;
+    await this.writeState(id, rest);
   }
 
   private async readState(id: string): Promise<LocalState> {
