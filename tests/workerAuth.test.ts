@@ -38,6 +38,21 @@ describe('spatial worker authorization', () => {
     expect(claimsOf(video)).toMatchObject({ mode: 'video', mask: 'v' });
   });
 
+  it('binds the mask review request of a process token, empty when the request has none', async () => {
+    const { auth } = await service();
+    const masking = { photos: true, video: true };
+    const collect = await auth.issue('job-1', 'spatial.reconstruct', { purpose: 'process', captureDirectory: '/a', outputDirectory: '/b', input: { mode: 'source_set', maskFaces: masking, maskReview: 'collect' } });
+    expect(claimsOf(collect)).toMatchObject({ mode: 'source_set', mask: 'pv', review: 'collect' });
+    // The apply stage names its mode and carries no review request, so its review claim is empty.
+    const apply = await auth.issue('job-1', 'spatial.reconstruct', { purpose: 'process', captureDirectory: '/a', outputDirectory: '/b', input: { mode: 'reviewed_set', maskFaces: masking } });
+    expect(claimsOf(apply)).toMatchObject({ mode: 'reviewed_set', review: '' });
+    // A request without a review, as before this change, still carries the claim (empty), the same way `mask` is always present.
+    const plain = await auth.issue('job-1', 'spatial.reconstruct', { purpose: 'process', captureDirectory: '/a', outputDirectory: '/b', input: { mode: 'source_set', maskFaces: masking } });
+    expect(claimsOf(plain)).toMatchObject({ review: '' });
+    // A cancel token has no review claim at all.
+    expect(claimsOf(await auth.issue('job-1', 'spatial.reconstruct', { purpose: 'cancel' }))).not.toHaveProperty('review');
+  });
+
   it('gives every token its own nonce and keeps the lifetime within 15 s to 300 s', async () => {
     const { auth } = await service();
     const nonces = new Set<unknown>();

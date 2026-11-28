@@ -231,6 +231,12 @@ export interface ManagedReconstruction {
   providerNodeId: string | null;
   candidateDraftId: string | null;
   leaseExpiresAt: string | null;
+  /**
+   * The mask review the backend holds for this attempt. `required` is the backend's `SPATIAL_MASK_REVIEW` setting for the
+   * attempt; `state` is the review's state (`collecting`, `awaiting`, `decided`, `applied`, `expired`) or null before the
+   * manifest is in. Absent on a backend that predates the review, which is the same as `required: false`.
+   */
+  maskReview?: { required: boolean; state: string | null };
 }
 
 export interface RemoteComputeJob {
