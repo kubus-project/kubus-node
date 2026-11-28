@@ -1017,7 +1017,7 @@ export class ManagedRequesterBridge {
    */
   private async failPrepared(nodeId: string, attempt: ManagedReconstruction, code: string, inputs: InputFeedback[], details: Record<string, unknown>, captureId?: string): Promise<void> {
     await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code, feedback: this.feedback(inputs, details) });
-    await this.finish(nodeId, attempt.id, captureId);
+    await this.finish(nodeId, attempt, captureId);
   }
 
   /**
@@ -1045,7 +1045,7 @@ export class ManagedRequesterBridge {
       this.deps.logger.warn({ code: 'managed_requester_mask_review_code_unsendable', reconstructionId: attempt.id, reason: failure.code }, 'a review failure carried a code the review does not name; it is reported as mask_review_failed');
     }
     await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code, feedback: failure.feedback });
-    await this.finish(nodeId, attempt.id, captureId);
+    await this.finish(nodeId, attempt, captureId);
   }
 
   /**
@@ -1124,7 +1124,7 @@ export class ManagedRequesterBridge {
     state = answered;
     if (!outcome.ok) {
       await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: outcome.code, feedback: this.feedback(outcome.inputs, outcome.details) });
-      await this.finish(nodeId, attempt.id, state.captureId);
+      await this.finish(nodeId, attempt, state.captureId);
       return false;
     }
     // Nothing leaves this Node with an image the face masker flagged for a human look, or that nobody checked.
@@ -1333,7 +1333,7 @@ export class ManagedRequesterBridge {
    */
   private async releaseEndedReview(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     const state = await this.readState(attempt.id);
-    await this.finish(nodeId, attempt.id, state.captureId);
+    await this.finish(nodeId, attempt, state.captureId);
     return false;
   }
 
@@ -1672,7 +1672,7 @@ export class ManagedRequesterBridge {
       await this.progress(nodeId, attempt, 'waiting_for_node', 'waiting_for_node');
       return;
     }
-    const encrypted = await this.inputFor(nodeId, attempt.id, state, provider);
+    const encrypted = await this.inputFor(nodeId, attempt.id, state, provider, attempt.maskReview?.required === true);
     try {
       await this.deps.api.reconstructionCall(attempt.id, 'compute-job', {
         nodeId, providerNodeId: encrypted.providerNodeId, type: 'spatial.reconstruct',
@@ -1726,7 +1726,7 @@ export class ManagedRequesterBridge {
    * before releasing, the attempt's job is asked for. When one holds the stored input it is returned as it is (its
    * `providerNodeId` is the job's provider) and the repeated request binds the same job to the attempt.
    */
-  private async inputFor(nodeId: string, id: string, state: LocalState, provider: ComputeCandidate): Promise<PendingJobInput> {
+  private async inputFor(nodeId: string, id: string, state: LocalState, provider: ComputeCandidate, reviewed: boolean): Promise<PendingJobInput> {
     // A pin owner chosen for an encryption that never stored its descriptor (the process died, or the transport failed):
     // whatever was pinned under it is released like any unused input.
     await this.listInterruptedOwner(id);
@@ -1734,7 +1734,7 @@ export class ManagedRequesterBridge {
     const stored = state.pendingInput;
     if (stored && stored.captureId === state.captureId && stored.providerNodeId === provider.nodeId && stored.providerEncryptionPublicKey === provider.encryptionPublicKey) return stored;
     if (stored) {
-      if (await this.jobHoldingInput(nodeId, id, stored.inputCid)) return stored;
+      if (await this.jobHoldingInput(nodeId, id, stored.inputCid, reviewed)) return stored;
       // Moved to the retry list before the release is tried, so a failing release neither blocks matching nor loses the pin.
       const current = await this.readState(id);
       await this.writeState(id, { ...current, pendingInput: undefined, unusedInputs: Array.from(new Set([...(current.unusedInputs ?? []), stored.inputCid])) });
@@ -1756,15 +1756,17 @@ export class ManagedRequesterBridge {
 
   /**
    * The attempt's provider job when it was created from this input, otherwise null. Also null for the backend's typed answer that it
-   * has no job for the attempt (NO_JOB_REFUSALS). A 404 with no typed code is no answer: it comes from a route this backend does not
-   * serve, or from a proxy in front of it, and it says nothing about the jobs. Any other failure propagates: whether a job holds the
-   * input is then unknown, and an input is released only when it is known that none does.
+   * has no job for the attempt (NO_JOB_REFUSALS). On a reviewed attempt a 404 with no typed code is no answer: it comes from a route
+   * this backend does not serve, or from a proxy in front of it, and it says nothing about the jobs. An attempt without a review keeps
+   * the reading it has always had (any 404 is no job), so the reviewed route does not change what an unreviewed attempt does with its
+   * input. Any other failure propagates: whether a job holds the input is then unknown, and an input is released only when it is
+   * known that none does.
    */
-  private async jobHoldingInput(nodeId: string, id: string, inputCid: string): Promise<RemoteComputeJob | null> {
+  private async jobHoldingInput(nodeId: string, id: string, inputCid: string, reviewed: boolean): Promise<RemoteComputeJob | null> {
     let held: RemoteComputeJob | null | undefined;
     try { held = await this.deps.api.getReconstructionComputeJob(id, nodeId); } catch (error) {
       const code = bridgeCode(error);
-      if (error instanceof KubusApiError && error.status === 404 && code !== undefined && NO_JOB_REFUSALS.has(code)) return null;
+      if (error instanceof KubusApiError && error.status === 404 && (!reviewed || (code !== undefined && NO_JOB_REFUSALS.has(code)))) return null;
       throw error;
     }
     return held && typeof held.inputCid === 'string' && held.inputCid === inputCid ? held : null;
@@ -1936,7 +1938,7 @@ export class ManagedRequesterBridge {
     const feedback = flagged ? this.feedback(this.faceReviewInputs(await this.storedInputs(attempt)), {}) : undefined;
     await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'face_review_required', ...(feedback ? { feedback } : {}) });
     const state = await this.readState(attempt.id);
-    await this.finish(nodeId, attempt.id, state.captureId, job);
+    await this.finish(nodeId, attempt, state.captureId, job);
   }
 
   private async providerLost(nodeId: string, attempt: ManagedReconstruction, job: RemoteComputeJob): Promise<void> {
@@ -1957,7 +1959,7 @@ export class ManagedRequesterBridge {
       const outdated = state.outdatedProviders ?? [];
       const code = losses.every(loss => outdated.includes(loss.providerNodeId)) ? 'provider_output_outdated' : 'no_provider_completed';
       await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code });
-      await this.finish(nodeId, attempt.id, state.captureId);
+      await this.finish(nodeId, attempt, state.captureId);
       return;
     }
     await this.progress(nodeId, attempt, 'waiting_for_node', 'provider_lost');
@@ -2014,7 +2016,7 @@ export class ManagedRequesterBridge {
     }
     await this.trackProviderJob(attempt.id, job);
     const state = await this.readState(attempt.id);
-    await this.finish(nodeId, attempt.id, state.captureId, job);
+    await this.finish(nodeId, attempt, state.captureId, job);
   }
 
   /** Sends one file's missing bytes, each next offset being the one the server reports. Returns the last reconstruction view. */
@@ -2050,7 +2052,7 @@ export class ManagedRequesterBridge {
     await this.trackProviderJob(attempt.id, job);
     await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code });
     const state = await this.readState(attempt.id);
-    await this.finish(nodeId, attempt.id, state.captureId, job);
+    await this.finish(nodeId, attempt, state.captureId, job);
   }
 
   private async cancel(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
@@ -2060,13 +2062,13 @@ export class ManagedRequesterBridge {
     let job: RemoteComputeJob | undefined;
     // A request whose answer was lost may have created a job the attempt does not name yet: it is cancelled like any other.
     const pending = attempt.computeJobId ? undefined : (await this.readState(attempt.id)).pendingInput;
-    if (attempt.computeJobId || (pending && await this.jobHoldingInput(nodeId, attempt.id, pending.inputCid))) {
+    if (attempt.computeJobId || (pending && await this.jobHoldingInput(nodeId, attempt.id, pending.inputCid, attempt.maskReview?.required === true))) {
       job = await this.deps.api.reconstructionCall<RemoteComputeJob>(attempt.id, 'compute-job/cancel', { nodeId });
       await this.trackProviderJob(attempt.id, job);
     }
     const state = await this.readState(attempt.id);
     await this.deps.api.reconstructionCall(attempt.id, 'cancelled', { nodeId });
-    await this.finish(nodeId, attempt.id, state.captureId, job);
+    await this.finish(nodeId, attempt, state.captureId, job);
   }
 
   /**
@@ -2078,7 +2080,9 @@ export class ManagedRequesterBridge {
    * released is listed and retried by later passes and the sweep. Reported on every terminal path: ready, failed, needs
    * more views and cancelled.
    */
-  private async finish(nodeId: string, id: string, captureId: string | undefined, job?: RemoteComputeJob): Promise<void> {
+  private async finish(nodeId: string, attempt: ManagedReconstruction, captureId: string | undefined, job?: RemoteComputeJob): Promise<void> {
+    const id = attempt.id;
+    const reviewed = attempt.maskReview?.required === true;
     this.reviewCheckedAt.delete(id);
     let outcome: CleanupOutcome = 'complete';
     try {
@@ -2086,7 +2090,7 @@ export class ManagedRequesterBridge {
       // A job the backend created from it (the answer was lost) owns it and releases it with the job, not here.
       const unused = (await this.readState(id)).pendingInput;
       if (unused) {
-        if (await this.jobHoldingInput(nodeId, id, unused.inputCid)) await this.clearPendingInput(id, unused.inputCid);
+        if (await this.jobHoldingInput(nodeId, id, unused.inputCid, reviewed)) await this.clearPendingInput(id, unused.inputCid);
         else {
           const current = await this.readState(id);
           await this.writeState(id, { ...current, pendingInput: undefined, unusedInputs: Array.from(new Set([...(current.unusedInputs ?? []), unused.inputCid])) });
