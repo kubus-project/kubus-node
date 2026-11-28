@@ -476,7 +476,15 @@ export class ManagedRequesterBridge {
     if (!nodeId) return;
     this.running = true;
     try {
-      if (Date.now() - this.lastRetentionAt > 10 * 60_000) await this.purgeExpired(nodeId);
+      // The retention pass is best-effort, as the attestation scan and the sweep are. A listing the backend fails, or an answer
+      // without a `purge` list, is logged and the claim still runs: thrown here, it would end every tick before the claim, so this
+      // Node would claim, advance and renew nothing, its leases would lapse, and the backend would fail its active attempts as stale.
+      // The clock is read before the pass, as the sweep's is, so a listing that keeps failing is asked again after ten minutes, not on
+      // every tick.
+      if (Date.now() - this.lastRetentionAt > 10 * 60_000) {
+        this.lastRetentionAt = Date.now();
+        await this.purgeExpired(nodeId).catch(error => this.deps.logger.warn({ code: 'managed_requester_retention_pass_failed', error: String((error as Error)?.message || error) }, 'retention purge pass failed; the claim still runs and the backend lists the attempts again'));
+      }
       await this.collectAttestations(nodeId).catch(error => this.deps.logger.warn({ code: 'managed_requester_attestation_scan_failed', error: String((error as Error)?.message || error) }, 'provider cleanup attestation scan failed'));
       if (Date.now() - this.lastSweepAt > SWEEP_EVERY_MS) {
         this.lastSweepAt = Date.now();
@@ -513,7 +521,6 @@ export class ManagedRequesterBridge {
         this.deps.logger.warn({ code: 'managed_requester_purge_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'requester attempt could not be purged; it stays for the next pass');
       }
     }
-    this.lastRetentionAt = Date.now();
     for (let offset = 0; offset < purged.length; offset += ACK_BATCH) {
       const batch = purged.slice(offset, offset + ACK_BATCH);
       await this.deps.api.ackReconstructionRetention(nodeId, batch)
