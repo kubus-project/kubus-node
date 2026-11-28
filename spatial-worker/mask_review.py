@@ -265,19 +265,21 @@ def read_apply(path: pathlib.Path, review: dict) -> tuple:
 
 
 def resolve(review: dict, decisions: dict) -> dict:
-    """Per image: whether it is left out, the boxes that stay masked, and whether its masking changed.
+    """Per image: whether it is left out, the boxes that stay masked, whether its masking changed, and how many of its
+    flagged regions have no decision.
 
     The final action of a region: an explicit decision wins (`show` lifts a masked region, `mask` masks a flagged one);
-    a masked region with no decision stays masked; a flagged region of a kept image needs one.
+    a masked region with no decision stays masked; a flagged region of a kept image needs one. Any that has none is
+    refused, so every plan returned has `undecided` 0. The count is still carried, so what is left flagged in the final
+    record is counted from the plans and not assumed.
     """
     plans: dict = {}
-    unresolved = 0
     for image in review["images"]:
         name = image["name"]
         decision = decisions.get(name, {"exclude": False, "regions": {}})
         excluded = decision["exclude"]
         masked: list = []
-        shown = added = 0
+        shown = added = undecided = 0
         for region in image["regions"]:
             action = decision["regions"].get(region["index"])
             if region["kind"] == "masked":
@@ -289,12 +291,13 @@ def resolve(review: dict, decisions: dict) -> dict:
                 masked.append(region["box"])
                 added += 1
             elif action is None and not excluded:
-                unresolved += 1
+                undecided += 1
         plans[name] = {
             "excluded": excluded, "masked": masked,
             "shown": 0 if excluded else shown, "added": 0 if excluded else added,
-            "changed": not excluded and (shown > 0 or added > 0),
+            "changed": not excluded and (shown > 0 or added > 0), "undecided": undecided,
         }
+    unresolved = sum(plan["undecided"] for plan in plans.values())
     if unresolved:
         raise WorkerError("mask_review_incomplete", f"{unresolved} flagged region(s) have no decision yet; every one needs a decision",
                           422, {"count": unresolved})
