@@ -739,29 +739,43 @@ export class ManagedRequesterBridge {
 
   /**
    * The review set this Node still holds, read back as its manifest, or null when anything the reviewed route needs is
-   * missing, unreadable, or not the set the recorded collect made: the review file, every file the backend is sent, every
-   * unmasked original (stage B rebuilds from them), and stage A's dataset (its record, its transforms and every image). A
-   * lost file makes the set again (contract 2.6); it never fails the attempt on its own.
+   * missing, unreadable, or not the set the recorded collect made (see missingReviewFiles). A lost file makes the set again
+   * (contract 2.6); it never fails the attempt on its own.
    */
   private async heldManifest(id: string, state: LocalState): Promise<ReviewManifest | null> {
     if (!state.maskReview) return null;
-    const base = this.root(id);
     let manifest: ReviewManifest;
     try {
-      manifest = validateReviewManifest(JSON.parse(await fs.readFile(path.join(base, 'review', 'review.json'), 'utf8')));
+      manifest = validateReviewManifest(JSON.parse(await fs.readFile(path.join(this.root(id), 'review', 'review.json'), 'utf8')));
     } catch {
       return null;
     }
     if (canonicalSha256(manifest) !== state.maskReview.manifestSha256) return null;
+    return (await this.missingReviewFiles(this.root(id), manifest)).length === 0 ? manifest : null;
+  }
+
+  /**
+   * The files the reviewed route needs from a review set under `base` that are not there, by their path relative to it: the
+   * review file, every file the backend is sent, every unmasked original (stage B rebuilds from them), and stage A's dataset
+   * (its transforms and every image). Stage A's record says whether the worker wrote a point cloud; when it did, stage B
+   * copies that file and transforms.json refers to it, so it is needed too. A record that cannot be read is missing.
+   */
+  private async missingReviewFiles(base: string, manifest: ReviewManifest): Promise<string[]> {
+    const dataset = path.join(base, 'stage-a', 'dataset');
     const needed = [
-      'stage-a/dataset/prepared.json', 'stage-a/dataset/transforms.json',
+      'review/review.json', 'stage-a/dataset/transforms.json',
       ...expectedReviewUploads(manifest).map(upload => `review/${upload.relative}`),
       ...manifest.images.flatMap(image => [`review/original/${image.name}.jpg`, `stage-a/dataset/images/${image.name}.jpg`]),
     ];
+    const missing: string[] = [];
     for (const relative of needed) {
-      if (!(await exists(path.join(base, relative)))) return null;
+      if (!(await exists(path.join(base, relative)))) missing.push(relative);
     }
-    return manifest;
+    let record: { sfm?: { sparsePointsInitialisation?: unknown } } | undefined;
+    try { record = JSON.parse(await fs.readFile(path.join(dataset, 'prepared.json'), 'utf8')); } catch { record = undefined; }
+    if (!record || typeof record !== 'object') missing.push('stage-a/dataset/prepared.json');
+    else if (record.sfm?.sparsePointsInitialisation === true && !(await exists(path.join(dataset, 'sparse_pc.ply')))) missing.push('stage-a/dataset/sparse_pc.ply');
+    return missing;
   }
 
   /**
@@ -777,7 +791,9 @@ export class ManagedRequesterBridge {
   /**
    * Stage A of the reviewed prepare: the worker makes the review set and the masked dataset (`collect`). The set moves to
    * `<root>/review/` and the dataset to `<root>/stage-a/dataset/`, and the review is recorded as `collected`. A flagged
-   * dataset is not a failure here (the artist decides on those images); a dataset whose masking did not run is, as today.
+   * dataset is not a failure here (the artist decides on those images); a dataset whose masking did not run is, as today. A
+   * set the worker wrote without a file its own manifest names is failed here too: a set made again would miss it again,
+   * and failing on the pass that reads the missing file would retry stage A on every pass.
    * Returns the set's manifest, or null when the attempt has been failed.
    */
   private async collectReviewSet(nodeId: string, attempt: ManagedReconstruction): Promise<ReviewManifest | null> {
@@ -816,6 +832,12 @@ export class ManagedRequesterBridge {
     await fs.rm(work, { recursive: true, force: true });
     await restrictTree(path.join(base, 'review'));
     await restrictTree(path.join(base, 'stage-a'));
+    const missing = await this.missingReviewFiles(base, manifest);
+    if (missing.length) {
+      this.deps.logger.warn({ code: 'managed_requester_review_set_incomplete', reconstructionId: id, missing: missing.length }, 'the worker did not write every file its review set names; the attempt ends');
+      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      return null;
+    }
     await this.writeState(id, { ...(await this.readState(id)), maskReview: { state: 'collected', manifestSha256: canonicalSha256(manifest) } });
     return manifest;
   }
