@@ -85,8 +85,10 @@ export const WORKER_TYPED_ERROR_CODES = new Set([
   'provider_face_review_required',
   'output_conversion_failed',
   // The mask review stages: a region count over the limit (the reviewed route names it `mask_review_too_large`), a
-  // decision that is missing, and an `apply.json` that does not match the set (422 each).
+  // decision that is missing, and an `apply.json` that does not match the set (422 each). Stage A also raises
+  // `mask_review_failed` (422) for an unmasked picture still over its byte limit at the lowest quality the worker tries.
   'mask_review_too_many_regions',
+  'mask_review_failed',
   'mask_review_incomplete',
   'mask_review_invalid',
   // Raised while the review set is written or recorded (500), and by a stage B record that does not match its set (422). The
