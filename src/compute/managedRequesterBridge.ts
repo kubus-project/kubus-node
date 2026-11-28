@@ -11,7 +11,7 @@ import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL, isOutputVerificationF
 import { verifyProviderCleanupAttestation, type ProviderCleanupPayload } from './providerCleanupAttestation.js';
 import type { PrivatePayloadTransport } from './privatePayloadTransport.js';
 import type { InputReleaseOutcome, RemoteComputeRuntime } from './remoteComputeRuntime.js';
-import { applyDocument, canonicalSha256, expectedReviewUploads, manifestHasTooManyRegions, validateReviewManifest, type ReviewManifest, type ReviewUpload } from './maskReview.js';
+import { applyDocument, canonicalSha256, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewSizeRefusal, validateReviewManifest, type ReviewManifest, type ReviewUpload } from './maskReview.js';
 
 /**
  * The Kubus-operated requester Node's side of the browser pilot.
@@ -232,13 +232,19 @@ function isReviewTerminal(error: unknown): boolean {
 }
 
 /**
- * The backend refused the review's content (a manifest or an image, 422): the same request would be refused again, so the
- * refusal is terminal. Any other error is returned as it is and stays retryable.
+ * A refusal from a review route that the same request would get again: any 4xx except the ones that can clear on their own
+ * (401 and 403 are authentication, 408 and 429 are timeouts and rate limits). That covers a 413 (a file or the set too large),
+ * a 404 (the review is gone), a 409 (a state or digest that does not match) and a 422 (content refused). It is terminal, so
+ * the attempt fails with its review files removed instead of every pass repeating the same request. Two refusals are not
+ * review refusals and are returned as they are: a cancel (advance answers it) and an attempt this Node no longer holds
+ * (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost; the sweep releases what is held). 5xx and network errors stay retryable.
  */
 function reviewRefusal(error: unknown): unknown {
-  return error instanceof KubusApiError && error.status === 422
-    ? Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode: bridgeCode(error) })
-    : error;
+  if (!(error instanceof KubusApiError)) return error;
+  const clearsOnItsOwn = error.status < 400 || error.status >= 500 || error.status === 401 || error.status === 403 || error.status === 408 || error.status === 429;
+  const backendCode = bridgeCode(error);
+  if (clearsOnItsOwn || backendCode === 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED' || backendCode === 'SPATIAL_RECONSTRUCTION_NOT_FOUND') return error;
+  return Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode, status: error.status });
 }
 
 /**
@@ -818,6 +824,15 @@ export class ManagedRequesterBridge {
       }
       if (reviewState === 'expired' || reviewState === 'closed') return this.releaseEndedReview(nodeId, attempt);
     }
+    // The backend refuses a set over its limits (section 3.1) with a 413, and would refuse the same set on every pass. The set is
+    // measured first, so an oversize one fails here, before anything is sent. The contract names no size code, so it is failed as
+    // `mask_review_failed` (ruling 6); the artist sees the generic failure, and the cause is in this Node's log.
+    const oversize = await this.reviewOversize(nodeId, id, manifest);
+    if (oversize) {
+      this.deps.logger.warn({ code: 'managed_requester_mask_review_oversize', reconstructionId: id, limit: oversize }, 'the mask review set is over a backend limit; nothing is sent');
+      await this.failReviewed(nodeId, attempt, 'mask_review_failed', [], {});
+      return false;
+    }
     // Not yet with the backend, or the backend has reset the review: the manifest goes up, then what it lacks, then `ready`.
     const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest })
       .catch(error => { throw reviewRefusal(error); });
@@ -841,6 +856,20 @@ export class ManagedRequesterBridge {
     }
     if (posted.state === 'expired' || posted.state === 'closed') return this.releaseEndedReview(nodeId, attempt);
     throw Object.assign(new Error('mask_review_state_unexpected'), { code: 'mask_review_state_unexpected' });
+  }
+
+  /**
+   * The first backend limit the review set would break (see reviewSizeRefusal), or null. Measured from this Node's files: the
+   * manifest request body as it is sent, and every file the uploads would send. A file that has gone counts as empty here; the
+   * upload then finds it missing and the set is made again (contract 2.6).
+   */
+  private async reviewOversize(nodeId: string, id: string, manifest: ReviewManifest): Promise<string | null> {
+    const manifestBodyBytes = Buffer.byteLength(JSON.stringify({ nodeId, manifest }));
+    const fileBytes: number[] = [];
+    for (const upload of expectedReviewUploads(manifest)) {
+      fileBytes.push(await fs.stat(path.join(this.root(id), 'review', upload.relative)).then(stat => stat.size, () => 0));
+    }
+    return reviewSizeRefusal(manifestBodyBytes, fileBytes);
   }
 
   /**
@@ -929,9 +958,10 @@ export class ManagedRequesterBridge {
       raw = JSON.parse(await fs.readFile(path.join(reviewDirectory, 'review.json'), 'utf8'));
       manifest = validateReviewManifest(raw);
     } catch {
-      // More regions in one image than the backend takes is the worker's own limit, and is named as such (contract 1.1), so the
-      // artist is told the right cause. Any other set that cannot be read is a masking that did not produce its review.
-      const code = manifestHasTooManyRegions(raw) ? 'mask_review_too_many_regions' : 'face_masking_failed';
+      // More regions in one image than the backend takes is the worker's own limit, and is named as such (contract 1.1). More images
+      // than the backend takes is named as an invalid set (the contract's code for it, ruling 6). Any other set that cannot be read
+      // or does not validate is a masking that did not produce its review, so the artist is told the attempt's masking failed.
+      const code = manifestHasTooManyRegions(raw) ? 'mask_review_too_many_regions' : manifestHasTooManyImages(raw) ? 'mask_review_invalid' : 'face_masking_failed';
       this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id, reason: code }, 'the worker did not write a readable review set; the attempt ends');
       await this.failReviewed(nodeId, attempt, code, outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return null;
@@ -992,7 +1022,7 @@ export class ManagedRequesterBridge {
         return true;
       } catch (error) {
         const missing = error instanceof KubusApiError ? (error.details as { missing?: unknown } | undefined)?.missing : undefined;
-        if (bridgeCode(error) !== 'SPATIAL_MASK_REVIEW_INCOMPLETE' || !Array.isArray(missing)) throw error;
+        if (bridgeCode(error) !== 'SPATIAL_MASK_REVIEW_INCOMPLETE' || !Array.isArray(missing)) throw reviewRefusal(error);
         // Still incomplete after the files it named were sent twice: the backend and this Node disagree about the set, which
         // no third try mends. The attempt is failed (a terminal code, see REVIEW_TERMINAL_CODES).
         if (round >= 2) throw Object.assign(new Error('mask_review_not_ready'), { code: 'mask_review_not_ready' });
@@ -1009,7 +1039,7 @@ export class ManagedRequesterBridge {
    */
   private async applyReview(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     const id = attempt.id;
-    const view = await this.deps.api.getMaskReview(id, nodeId);
+    const view = await this.deps.api.getMaskReview(id, nodeId).catch(error => { throw reviewRefusal(error); });
     if (view.state !== 'decided' && view.state !== 'applied') return false;
     const images = view.decisions && typeof view.decisions === 'object' ? (view.decisions as { images?: unknown }).images : undefined;
     if (!view.decisions || typeof view.decisionsSha256 !== 'string' || !images || typeof images !== 'object' || Array.isArray(images)) {
@@ -1077,7 +1107,8 @@ export class ManagedRequesterBridge {
     await this.removeReview(attempt.id);
     const record = await this.maskReviewRecord(path.join(this.root(attempt.id), 'capture', 'dataset'));
     if (!record || record.decisionsSha256 !== review.decisionsSha256) throw Object.assign(new Error('mask_review_record_mismatch'), { code: 'mask_review_record_mismatch' });
-    await this.deps.api.reconstructionCall(attempt.id, 'mask-review/applied', { nodeId, decisionsSha256: review.decisionsSha256, summary: record });
+    await this.deps.api.reconstructionCall(attempt.id, 'mask-review/applied', { nodeId, decisionsSha256: review.decisionsSha256, summary: record })
+      .catch(error => { throw reviewRefusal(error); });
     const current = await this.readState(attempt.id);
     await this.writeState(attempt.id, { ...current, maskReview: { ...(current.maskReview ?? review), state: 'applied' } });
   }
