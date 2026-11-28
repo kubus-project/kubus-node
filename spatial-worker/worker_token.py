@@ -4,8 +4,9 @@ The Node signs each request's token (`src/spatial/workerAuth.ts`, HMAC-SHA256 ov
 job id and type the token names what it is for:
 
 * `purpose` is the endpoint (`process` or `cancel`), so a header captured from one cannot drive the other;
-* a `process` token also carries the capture directory, the output directory, the input mode and which kinds of
-  image face masking was asked for, so it cannot be replayed with other paths or with masking switched off;
+* a `process` token also carries the capture directory, the output directory, the input mode, which kinds of image
+  face masking was asked for and the mask review request (`review`), so it cannot be replayed with other paths, with
+  masking switched off or with the review stage changed;
 * `nonce` is single use: the worker remembers every nonce it accepted until the token expires.
 
 Nothing here imports torch or FastAPI, so it is tested without them.
@@ -102,8 +103,10 @@ def verify_token(
 ) -> dict:
     """Returns the claims of an acceptable token; raises TokenError otherwise. A nonce is consumed only by a valid token.
 
-    A `process` token binds the mask review request too (`review`, see `review_request`): a token without a `maskReview`
-    claim is for a request without one, and a claim is for exactly that review.
+    A `process` token binds the mask review request too (the `review` claim, see `review_request`). The Node always sets
+    the claim on a `process` token, to "" for a request without a review, the same way it sets `mask`. A token whose claim
+    is missing is read as "", so a token without the claim verifies only for a request without a review; a claim that
+    differs from the request's value is `binding_review`.
     """
     if purpose not in PURPOSES:
         raise TokenError("purpose_unknown")
@@ -135,9 +138,9 @@ def verify_token(
             for key, wanted in bound.items():
                 if wanted is None or claims.get(key) != wanted:
                     raise TokenError(f"binding_{key}")
-            claimed_review = claims.get("maskReview")
+            claimed_review = claims.get("review")
             if (claimed_review if claimed_review is not None else "") != (review or ""):
-                raise TokenError("binding_maskReview")
+                raise TokenError("binding_review")
     except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
         raise TokenError("malformed")
     if not seen.remember(nonce, exp, now):
