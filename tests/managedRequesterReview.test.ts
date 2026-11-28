@@ -1055,7 +1055,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     try {
       await makeHarness().bridge.advance(nodeId, reviewAttempt());
       const second = makeHarness();
-      second.api.getMaskReview.mockResolvedValueOnce({ state: 'expired' });
+      second.api.getMaskReview.mockResolvedValueOnce({ state: 'expired', manifestSha256: 'a'.repeat(64) });
       vi.setSystemTime(Date.now() + 30 * 60_000);
       await second.bridge.sweep(nodeId);
       expect(await exists(path.join(root(), 'review'))).toBe(false);
