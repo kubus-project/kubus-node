@@ -1199,6 +1199,33 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('an applied call the backend refuses because the artist cancelled changes nothing, and the next pass carries out the cancel', async () => {
+    // The cancel arrives after the bridge's own check before the capture is kept, so `applied` is the first call that hears it. The
+    // backend refuses that call with the cancel-requested refusal and records nothing. The refusal is not a review failure: nothing is
+    // reported as failed, nothing matches, and the next claim (which carries the cancel) cancels the attempt and removes the capture.
+    const { bridge, api, captures, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    refuseRoute = { action: 'mask-review/applied', status: 409, code: 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED' };
+    await bridge.advance(nodeId, reviewAttempt());
+    refuseRoute = null;
+    expect(actions().filter(action => action === 'mask-review/applied')).toHaveLength(1);
+    expect(review.state).toBe('decided');
+    expect(failures).toEqual([]);
+    expect(actions()).not.toContain('failure');
+    expect(actions()).not.toContain('providers');
+    expect(actions()).not.toContain('compute-job');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(api.putMaskReviewImage).toHaveBeenCalledTimes(EXPECTED_UPLOADS.length);
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true, maskReview: { required: true, state: 'closed' } }));
+    expect(actions().filter(action => action === 'cancelled')).toHaveLength(1);
+    expect(failures).toEqual([]);
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    expect(captures.removeRemote).toHaveBeenCalled();
+  });
+
   test('a stage A run longer than the review window does not make its review set look abandoned when the pass ends', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
