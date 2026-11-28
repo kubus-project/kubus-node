@@ -366,9 +366,10 @@ export class ManagedRequesterBridge {
     try { state = await this.readState(id); } catch (error) {
       if ((error as { code?: string })?.code !== 'reconstruction_state_unreadable') throw error;
       // What it holds (pins, staged results) cannot be known: it is left for review, neither purged nor acknowledged.
-      // The raw sources are known and past retention, so they go regardless.
+      // The raw sources and the review files (the unmasked originals among them) are known and past retention, so they go regardless.
       this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: id }, 'attempt record cannot be read; not purged');
       await this.removeSources(id);
+      await this.removeReview(id);
       return false;
     }
     const outcome = await this.cleanupAttempt(id, state).catch(error => {
@@ -463,7 +464,12 @@ export class ManagedRequesterBridge {
     for (const id of await fs.readdir(base).catch(() => [] as string[])) {
       if (!UUID.test(id)) continue;
       const state = await this.readState(id).catch(() => null);
-      if (!state || state.requesterCleanup === 'complete') continue;
+      if (!state) {
+        // A record that cannot be read names nothing it holds, but its review files (the unmasked originals) go all the same.
+        await this.removeReview(id);
+        continue;
+      }
+      if (state.requesterCleanup === 'complete') continue;
       const finished = state.requesterCleanup !== undefined;
       const idle = state.lastAdvancedAt ? Date.now() - Date.parse(state.lastAdvancedAt) : 0;
       // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
@@ -516,6 +522,8 @@ export class ManagedRequesterBridge {
       // platform failure the operator may retry) instead of failing every claim until the lease lapses. The file stays.
       if ((error as { code?: string })?.code === 'reconstruction_state_unreadable') {
         this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: attempt.id }, 'attempt record cannot be read; the attempt is reported as failed');
+        // The review files go before the failure is reported, as on every other failure of the reviewed route (contract 2.7).
+        await this.removeReview(attempt.id);
         await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'requester_unavailable' });
         return;
       }
