@@ -217,9 +217,10 @@ const ACK_BATCH = 100;
  * The reviewed route's failures that no retry can fix: a decision or a record that cannot be reconciled with what was sent,
  * a local state that cannot be carried on, a backend that refuses the review's content or lists files it does not know, a
  * review the backend never reports ready, a set the backend refuses for its size (`mask_review_too_large`), and a picture the
- * backend refuses as larger than the worker's limit (`mask_review_unsupported`). The attempt fails with `mask_review_failed`,
- * or with the name it keeps (REVIEW_NAMED_TERMINAL_CODES), and its review files go, since they hold the unmasked originals.
- * The backend's failure route checks the format only, and the app and admin labels name these codes.
+ * backend refuses as larger than the worker's limit (`mask_review_unsupported`). The attempt fails, reported under the code that
+ * reportedReviewCode gives it (one of REVIEW_REPORTED_CODES, or `mask_review_failed`), and its review files go, since they hold the
+ * unmasked originals. The backend's failure route checks the format only, and the app and admin labels name the
+ * reported codes.
  * Anything else, a dropped connection or a busy backend, is left to the next pass, as before. A lost review file is not here: the
  * next pass makes the set again.
  */
@@ -229,10 +230,25 @@ const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_too_large', 'mask_review_unsupported',
 ]);
 /**
- * The terminal codes that a failed attempt keeps as its own name, rather than `mask_review_failed`: the artist is told the set is
- * too big, or that a picture is more than the backend takes, and not only that the review failed.
+ * The codes a failed mask review is reported under: the only review codes the backend, the app and the admin know. Any other
+ * internal reason is reported as `mask_review_failed` (see reportedReviewCode), and the reason goes to this Node's log.
+ * `mask_review_too_many_regions` is the worker's name for the region limit; the reviewed route names that `mask_review_too_large`.
+ * `mask_review_expired` is the backend's own, so this Node never reports it.
  */
-const REVIEW_NAMED_TERMINAL_CODES = new Set(['mask_review_too_large', 'mask_review_unsupported']);
+const REVIEW_REPORTED_CODES = new Set([
+  'mask_review_failed', 'mask_review_unsupported', 'mask_review_incomplete', 'mask_review_invalid',
+  'mask_review_too_many_regions', 'mask_review_too_large', 'face_masking_failed', 'face_review_required',
+]);
+
+/**
+ * The code a failed mask review is reported under: the reason itself when it is one of REVIEW_REPORTED_CODES, and `mask_review_failed`
+ * for every other internal reason (a refused call, a state or a decision that does not match, a record that cannot be reconciled with
+ * what was sent, and the like). The caller logs the reason. No failure call carries a free-text field for it: the failure route takes
+ * the code and the sanitised feedback counts, so the reason is not sent.
+ */
+export function reportedReviewCode(reason: string): string {
+  return REVIEW_REPORTED_CODES.has(reason) ? reason : 'mask_review_failed';
+}
 /**
  * The worker's typed codes that the reviewed route reports under another name. The worker keeps its own codes, so the local job
  * path is unchanged. A region count over the backend's 64 in one image is a set too large, and a set over that limit is named the
@@ -735,9 +751,11 @@ export class ManagedRequesterBridge {
       // platform failure the operator may retry) instead of failing every claim until the lease lapses. The file stays.
       if ((error as { code?: string })?.code === 'reconstruction_state_unreadable') {
         this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: attempt.id }, 'attempt record cannot be read; the attempt is reported as failed');
-        // The review files go before the failure is reported, as on every other failure of the reviewed route.
+        // The review files go before the failure is reported, as on every other failure of the reviewed route. The reviewed route
+        // reports only the codes the review names, so an unreadable record there is `mask_review_failed`.
         await this.removeReview(attempt.id);
-        await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'requester_unavailable' });
+        const code = attempt.maskReview?.required === true ? reportedReviewCode('reconstruction_state_unreadable') : 'requester_unavailable';
+        await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code });
         return;
       }
       // A reviewed attempt whose review cannot be carried on fails here, and its review files are removed with the rest of what
@@ -746,11 +764,10 @@ export class ManagedRequesterBridge {
       // by the next pass (see failReviewed).
       if (attempt.maskReview?.required === true && isReviewTerminal(error)) {
         const captureId = (await this.readState(attempt.id)).captureId;
-        // A set the backend refuses for its size, and a picture it refuses as past this worker's limit, keep their names; every other
-        // terminal review failure is `mask_review_failed`.
-        const reviewCode = (error as { code?: string }).code ?? '';
-        const reported = REVIEW_NAMED_TERMINAL_CODES.has(reviewCode) ? reviewCode : 'mask_review_failed';
-        this.deps.logger.warn({ code: 'managed_requester_mask_review_failed', reconstructionId: attempt.id, reason: (error as { code?: string }).code }, 'the mask review cannot be carried on; the attempt fails and its review files are removed');
+        // The reason is logged, and the report carries only a code the review names (reportedReviewCode).
+        const reason = (error as { code?: string }).code ?? 'mask_review_failed';
+        const reported = reportedReviewCode(reason);
+        this.deps.logger.warn({ code: 'managed_requester_mask_review_failed', reconstructionId: attempt.id, reason, reported }, 'the mask review cannot be carried on; the attempt fails and its review files are removed');
         await this.failReviewed(nodeId, attempt, reported, [], {}, captureId);
         return;
       }
