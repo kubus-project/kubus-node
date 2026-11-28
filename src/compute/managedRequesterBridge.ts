@@ -11,7 +11,7 @@ import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL, isOutputVerificationF
 import { verifyProviderCleanupAttestation, type ProviderCleanupPayload } from './providerCleanupAttestation.js';
 import type { PrivatePayloadTransport } from './privatePayloadTransport.js';
 import type { InputReleaseOutcome, RemoteComputeRuntime } from './remoteComputeRuntime.js';
-import { applyDocument, canonicalSha256, expectedReviewUploads, validateReviewManifest, type ReviewManifest, type ReviewUpload } from './maskReview.js';
+import { applyDocument, canonicalSha256, expectedReviewUploads, manifestHasTooManyRegions, validateReviewManifest, type ReviewManifest, type ReviewUpload } from './maskReview.js';
 
 /**
  * The Kubus-operated requester Node's side of the browser pilot.
@@ -816,11 +816,16 @@ export class ManagedRequesterBridge {
     }
     const reviewDirectory = path.join(work, 'review');
     let manifest: ReviewManifest;
+    let raw: unknown;
     try {
-      manifest = validateReviewManifest(JSON.parse(await fs.readFile(path.join(reviewDirectory, 'review.json'), 'utf8')));
+      raw = JSON.parse(await fs.readFile(path.join(reviewDirectory, 'review.json'), 'utf8'));
+      manifest = validateReviewManifest(raw);
     } catch {
-      this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id }, 'the worker did not write a readable review set; the attempt ends');
-      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      // More regions in one image than the backend takes is the worker's own limit, and is named as such (contract 1.1), so the
+      // artist is told the right cause. Any other set that cannot be read is a masking that did not produce its review.
+      const code = manifestHasTooManyRegions(raw) ? 'mask_review_too_many_regions' : 'face_masking_failed';
+      this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id, reason: code }, 'the worker did not write a readable review set; the attempt ends');
+      await this.failPrepared(nodeId, attempt, code, outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return null;
     }
     const base = this.root(id);
