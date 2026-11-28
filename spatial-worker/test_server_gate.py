@@ -382,6 +382,54 @@ class ServerGateTests(unittest.TestCase):
         self.assertFalse((output / "review").exists())
         self.assertTrue((output / "dataset" / "transforms.json").is_file())
 
+    def test_the_collect_and_the_reviewed_set_run_end_to_end_through_the_server(self):
+        """Stage A's collect, the Node's move of its sets, then stage B's reviewed_set, all through run_reconstruction.
+
+        The record stage B writes carries maskReview, the provider gate accepts it, and the gate still refuses stage A's
+        flagged record. The Node's move also leaves nothing for the sweep to remove.
+        """
+        import shutil
+        from unittest import mock
+
+        from source_set import read_prepared_record
+
+        root = pathlib.Path(self.temp.name) / "end_to_end"
+        clock = [1000.0]
+        holds = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100, clock=lambda: clock[0])
+        self.server_collect(root, holds)
+        output = root / "output"
+        stage_a = read_prepared_record(output / "dataset")
+        # The Node moves stage A's dataset and review set into the attempt, and writes the artist's decisions beside them.
+        attempt = root / "attempt"
+        attempt.mkdir()
+        shutil.move(str(output / "dataset"), str(attempt / "dataset"))
+        shutil.move(str(output / "review"), str(attempt / "review"))
+        decisions = {f"photo_{index:05d}": {"regions": {"1": "show"}} for index in range(30)}
+        (attempt / "apply.json").write_text(json.dumps({"schema": "kubus.mask-review-apply/1", "decisionsSha256": "a" * 64, "images": decisions}), encoding="utf-8")
+        request = self.request.model_copy(update={
+            "captureDirectory": str(attempt), "outputDirectory": str(root / "output_b"), "input": {"mode": "reviewed_set"},
+        })
+        patches = (
+            mock.patch.object(self.server, "SHARED_ROOT", root.resolve()),
+            mock.patch.object(self.server.torch.cuda, "is_available", return_value=True),
+            mock.patch.object(self.server, "REVIEW_HOLDS", holds),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        staged = self.server.run_reconstruction(request)
+        record = read_prepared_record(root / "output_b" / "dataset")
+        self.assertEqual(record["maskReview"]["schema"], "kubus.mask-review/1")
+        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 0, 0))
+        self.assertEqual(staged["prepared"]["maskReview"], record["maskReview"])
+        self.assertEqual(record["faceMasking"]["photos"]["needsLook"]["images"], 0)
+        self.server.require_no_face_review(record)
+        with self.assertRaises(self.server.WorkerError) as raised:
+            self.server.require_no_face_review(stage_a)
+        self.assertEqual(raised.exception.code, self.server.PROVIDER_FACE_REVIEW_CODE)
+        self.assertEqual(holds.sweep(), 0)
+        self.assertEqual(list((root / "holds").glob("*.json")), [])
+
     def test_a_collect_whose_hold_cannot_be_recorded_fails_and_leaves_no_review_set(self):
         from unittest import mock
 
