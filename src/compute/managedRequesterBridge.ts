@@ -166,9 +166,10 @@ const ACK_BATCH = 100;
 /**
  * The reviewed route's failures that no retry can fix: a decision or a record that cannot be reconciled with what was sent,
  * a local state that cannot be carried on, a backend that refuses the review's content or lists files it does not know, a
- * review the backend never reports ready. The attempt fails with `mask_review_failed` and its review files go (contract
- * 2.7). Anything else, a dropped connection or a busy backend, is left to the next pass, as before. A lost review file is
- * not here: the next pass makes the set again (contract 2.6).
+ * review the backend never reports ready. The attempt fails with `mask_review_failed` and its review files go: contract 2.7
+ * requires the files to go, but the code itself is not declared in contract 3.4 or 4.1 yet, so the backend's failure route
+ * and problem labels must take it before a release. Anything else, a dropped connection or a busy backend, is left to the
+ * next pass, as before. A lost review file is not here: the next pass makes the set again (contract 2.6).
  */
 const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_capture_unreviewed', 'mask_review_decisions_missing', 'mask_review_decisions_mismatch', 'mask_review_not_ready',
