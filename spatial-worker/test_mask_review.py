@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -261,6 +262,17 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         ss.prepare_source_set(FakeColmap(), capture, work, self.progress, masker=FlaggingMasker([MASKED], [FLAGGED]), convert=fake_convert(first_n(10_000)))
         self.assertFalse((work / "review").exists())
 
+    @unittest.skipUnless(os.name == "posix", "file modes are a POSIX matter")
+    def test_the_review_set_and_its_unmasked_photographs_are_the_worker_users_alone(self):
+        work, _ = self.collect()
+        review = work / "review"
+        for directory in (review, *(review / folder for folder in mr.REVIEW_FOLDERS)):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
+        files = [path for path in review.rglob("*") if path.is_file()]
+        self.assertIn(review / "original" / "photo_00000.jpg", files)
+        for path in files:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+
 
 class StageBAppliesTheDecisions(MaskReviewCase):
     def shown_flagged_everywhere(self, names, **extra):
@@ -280,8 +292,9 @@ class StageBAppliesTheDecisions(MaskReviewCase):
             self.assertEqual((out / "dataset" / "images" / f"{name}.jpg").read_bytes(), (work / "dataset" / "images" / f"{name}.jpg").read_bytes())
         for file in ("transforms.json", "sparse_pc.ply"):
             self.assertEqual((out / "dataset" / file).read_bytes(), (work / "dataset" / file).read_bytes())
+        # Every flagged region is shown, and a region the artist keeps visible is a shown region whatever its kind.
         self.assertEqual(applied["maskReview"], {"schema": "kubus.mask-review/1", "decisionsSha256": "a" * 64, "reviewedImages": 30,
-                                                 "shownRegions": 0, "addedMasks": 0, "excludedImages": 0})
+                                                 "shownRegions": 30, "addedMasks": 0, "excludedImages": 0})
         self.assertEqual(applied["sfm"], stage_a["sfm"])
         self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
         self.assertEqual(applied["faceMasking"]["photos"]["regions"], 30)
@@ -308,7 +321,8 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         self.assertNotEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
         self.assertTrue(inside(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
-        self.assertEqual(applied["maskReview"]["shownRegions"], 1)
+        # photo_00003's masked region and its flagged region, and the flagged region of each of the other 29 images.
+        self.assertEqual(applied["maskReview"]["shownRegions"], 31)
         self.assertEqual(applied["faceMasking"]["photos"]["regions"], 29)
         self.assertEqual(applied["faceMasking"]["photos"]["imagesWithRegions"], 29)
 
@@ -319,7 +333,8 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))
         self.assertTrue(is_flat(rebuilt[fy0:fy1, fx0:fx1]))
         self.assertEqual(applied["maskReview"]["addedMasks"], 1)
-        self.assertEqual(applied["maskReview"]["shownRegions"], 0)
+        # The flagged regions of the other 29 images are shown; this image's flagged region is masked, not shown.
+        self.assertEqual(applied["maskReview"]["shownRegions"], 29)
 
     def test_an_excluded_image_is_not_written_and_the_poses_are_solved_without_it(self):
         work, _ = self.collect()
@@ -454,6 +469,18 @@ class StageBForClips(MaskReviewCase):
         self.assertEqual(applied["maskReview"]["addedMasks"], 1)
         self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
 
+    @unittest.skipUnless(os.name == "posix", "file modes are a POSIX matter")
+    def test_the_frames_and_their_crops_of_the_review_set_are_the_worker_users_alone(self):
+        work = self.collect_clip("clip_modes")
+        review = work / "review"
+        self.assertTrue(list((review / "original").glob("video_*.jpg")))
+        for directory in (review, *(review / folder for folder in mr.REVIEW_FOLDERS)):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
+        files = [path for path in review.rglob("*") if path.is_file()]
+        self.assertTrue(any(path.parent.name == "crop" for path in files))
+        for path in files:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+
 
 class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
     """Stage B refuses a review set that does not hold what stage A's record says was flagged."""
@@ -567,6 +594,87 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
                 with self.assertRaises(vp.WorkerError) as raised:
                     self.apply(work, self.decide_shown())
                 self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+    def test_a_masked_box_moved_onto_a_face_stage_a_left_unmasked_is_refused_before_anything_is_written(self):
+        work, _ = self.collect()
+        path = work / "review" / "review.json"
+        review = json.loads(path.read_text(encoding="utf-8"))
+        image = next(image for image in review["images"] if image["name"] == "photo_00003")
+        masked = next(region for region in image["regions"] if region["kind"] == "masked")
+        flagged = next(region for region in image["regions"] if region["kind"] == "flagged")
+        masked["box"] = flagged["box"]  # the masked box now names the face stage A left unmasked
+        path.write_text(json.dumps(review, sort_keys=True), encoding="utf-8")
+        # The artist shows that region: stage B would rebuild photo_00003 from its original, unmasking that face.
+        decisions = {**self.decide_shown(), "photo_00003": {"regions": {"0": "show", "1": "show"}}}
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, decisions)
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+        self.assertFalse((self.root / "out_b" / "dataset").exists())
+
+    def gradient_capture(self):
+        """Grey photographs that brighten across the frame, so the fills of neighbouring regions differ in level.
+
+        Grey, because is_flat reads the spread of all three channels together: a flat coloured fill is not flat by that measure.
+        """
+        capture = self.root / "gradient"
+        (capture / "photos").mkdir(parents=True)
+        ramp = np.linspace(0, 255, 640, dtype=np.uint8)[None, :].repeat(480, 0)
+        for index in range(30):
+            Image.fromarray(np.stack([ramp, ramp, ramp], axis=2)).save(capture / "photos" / f"IMG_{index + 1}.jpg", quality=95)
+        return capture
+
+    def test_overlapping_fills_are_each_checked_on_the_pixels_only_their_own_box_covers(self):
+        overlap = (150, 150, 260, 260)  # overlaps MASKED: the later fill shows where the two meet
+        names = [f"photo_{index:05d}" for index in range(30)]
+        work, _ = self.collect(capture=self.gradient_capture(), masker=FlaggingMasker([MASKED, overlap], [FLAGGED]))
+        decisions = {name: {"regions": {"2": "show"}} for name in names}
+        decisions["photo_00000"] = {"regions": {"0": "show", "2": "show"}}  # MASKED lifted; the overlapping fill stays
+        applied, out, runner = self.apply(work, decisions)
+        self.assertTrue(runner.calls)  # photo_00000 was rebuilt, and the run went on past the check
+        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 59)  # 29 images with two fills, and one with the second
+        x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(overlap, 640, 480), 640, 480), 640, 480)
+        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
+        self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
+
+
+class FillsAreFlat(MaskReviewCase):
+    """The check stage B makes before it rebuilds an image: each masked box must lie on a flat fill in stage A's copy."""
+
+    def copy_with(self, fills, base=None):
+        """Stage A's copy of a 200 x 200 image: `base` (or flat grey), then each (box, colour) filled in order; JPEG q95."""
+        pixels = np.full((200, 200, 3), 200, dtype=np.uint8) if base is None else base.copy()
+        for (x0, y0, x1, y1), colour in fills:
+            pixels[y0:y1, x0:x1] = colour
+        path = self.root / "copy.jpg"
+        Image.fromarray(pixels).save(path, "JPEG", quality=95)
+        return path
+
+    @staticmethod
+    def fractions(boxes):
+        return [mr.box_fraction(box, 200, 200) for box in boxes]
+
+    def test_a_box_on_its_own_flat_fill_passes(self):
+        box = (40, 40, 140, 140)
+        path = self.copy_with([(box, (40, 90, 160))])
+        self.assertTrue(mr.fills_are_flat(path, self.fractions([box]), 200, 200))
+
+    def test_a_box_that_a_later_fill_overlaps_is_checked_on_the_pixels_only_it_owns(self):
+        # The second fill is filled after the first and shows where the two meet: a box-wide check would see two colours.
+        first, second = (20, 20, 120, 120), (80, 80, 180, 180)
+        path = self.copy_with([(first, (40, 40, 40)), (second, (210, 210, 210))])
+        self.assertTrue(mr.fills_are_flat(path, self.fractions([first, second]), 200, 200))
+
+    def test_a_box_over_unfilled_texture_is_not_flat_whatever_the_other_boxes_are(self):
+        texture = np.random.default_rng(5).integers(0, 256, (200, 200, 3), dtype=np.uint8)
+        on_texture = (40, 40, 140, 140)
+        self.assertFalse(mr.fills_are_flat(self.copy_with([], base=texture), self.fractions([on_texture]), 200, 200))
+        on_fill = (0, 0, 30, 30)
+        path = self.copy_with([(on_fill, (40, 40, 40))], base=texture)
+        self.assertFalse(mr.fills_are_flat(path, self.fractions([on_fill, on_texture]), 200, 200))
+
+    def test_a_copy_of_another_size_is_not_the_image_the_review_names(self):
+        path = self.copy_with([])
+        self.assertFalse(mr.fills_are_flat(path, [mr.box_fraction((40, 40, 140, 140), 100, 100)], 100, 100))
 
 
 class NamesAreWhole(MaskReviewCase):
@@ -686,6 +794,53 @@ class ReviewHoldsSweep(MaskReviewCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("KUBUS_SPATIAL_REVIEW_HOLD_SECONDS", None)
             self.assertEqual(mr.review_hold_seconds(), float(mr.REVIEW_HOLD_SECONDS))
+
+    def test_a_collect_that_dies_is_swept_by_the_next_process_and_never_by_one_still_running(self):
+        review = self.shared / "job" / "output" / "review"
+        (review / "original").mkdir(parents=True)
+        (review / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+        self.holds.begin(self.JOB, review)  # the collect runs in this process: its set is not due, whatever the clock says
+        self.clock[0] += 10_000
+        self.assertEqual(self.holds.sweep(), 0)
+        self.assertTrue((review / "original" / "photo_00000.jpg").is_file())
+        # The process dies here, having written no hold. The next process removes the set at once: nothing runs it any more.
+        restarted = mr.ReviewHolds(self.root / "holds", containment=self.shared, hold_seconds=100, clock=lambda: self.clock[0])
+        self.assertEqual(restarted.sweep(), 1)
+        self.assertFalse(review.exists())
+        self.assertEqual(self.records(), [])
+
+    def test_a_collect_that_fails_is_discarded_with_its_set_and_its_record(self):
+        review = self.review_set()
+        self.holds.begin(self.JOB, review)
+        self.holds.discard(self.JOB, review)
+        self.assertFalse(review.exists())
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.holds.sweep(), 0)
+
+    def test_a_discarded_set_that_cannot_be_removed_keeps_its_record_until_the_next_sweep_removes_it(self):
+        review = self.review_set()
+        self.holds.begin(self.JOB, review)
+        with mock.patch.object(mr.shutil, "rmtree"):
+            self.holds.discard(self.JOB, review)
+        self.assertTrue(review.exists())
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.holds.sweep(), 1)
+        self.assertFalse(review.exists())
+        self.assertEqual(self.records(), [])
+
+    def test_a_collect_is_recorded_only_for_a_job_id_and_a_set_inside_the_shared_runtime(self):
+        review = self.review_set()
+        with self.assertRaises(ValueError):
+            self.holds.begin("../escape", review)
+        outside = self.root / "elsewhere" / "review"
+        outside.mkdir(parents=True)
+        (outside / "review.json").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            self.holds.begin(self.JOB, outside)
+        self.holds.discard(self.JOB, outside)  # a set outside the shared runtime is never removed, not even by a discard
+        self.assertTrue((outside / "review.json").is_file())
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.holds.sweep(), 0)
 
 
 class TokenBindsTheReview(unittest.TestCase):

@@ -28,6 +28,7 @@ from face_mask import needs_look, summarise
 from mask_review import (
     ReviewCollector,
     copy_original,
+    fills_are_flat,
     read_apply,
     read_review,
     region_fractions,
@@ -173,50 +174,52 @@ def prepare_source_set(
         inputs.append(entry)
         staging = work / f"clip_{index:02d}"
         shutil.rmtree(staging, ignore_errors=True)
-        seconds: list = []
         try:
-            names, _info, _selection = select_video_frames(
-                runner, capture, work, progress, destination=staging, prefix=f"clip{index:02d}",
-                seconds=seconds, masking_requested=mask, video=clip,
-            )
-        except WorkerError as error:
-            if error.code == "raw_frames_not_removed":
-                raise
-            entry["reason"] = error.code
-            shutil.rmtree(staging, ignore_errors=True)
-            continue
-        first = len(video_names)  # the dataset numbers of this clip's frames, in order
-        if review is not None:
-            # The unmasked frames are kept for the review before masking rewrites them in place.
-            for position, name in enumerate(names):
-                copy_original(staging / name, review.root / "original" / f"video_{first + position:05d}.jpg")
-        if mask:
-            progress("masking_faces", {"images": len(names)})
-            regions = mask_frame_sequence(masker, staging, names, review=(clip_review := []))
-        else:
-            regions, clip_review = None, []
-        clip_names = []
-        for position, name in enumerate(names):
-            target = f"video_{len(video_names):05d}.jpg"
-            shutil.move(str(staging / name), str(images / target))
-            video_names.append(target)
-            clip_names.append(target)
-            video_seconds.append(seconds[position] if position < len(seconds) else None)
-            if regions is not None:
-                video_regions.append(regions[position])
-                video_review.append(clip_review[position] if position < len(clip_review) else None)
+            seconds: list = []
+            try:
+                names, _info, _selection = select_video_frames(
+                    runner, capture, work, progress, destination=staging, prefix=f"clip{index:02d}",
+                    seconds=seconds, masking_requested=mask, video=clip,
+                )
+            except WorkerError as error:
+                if error.code == "raw_frames_not_removed":
+                    raise
+                entry["reason"] = error.code
+                continue
+            first = len(video_names)  # the dataset numbers of this clip's frames, in order
             if review is not None:
-                frame_review = clip_review[position] if position < len(clip_review) else {}
-                width, height = _image_size(images / target)
-                frame_regions = region_fractions(frame_review.get("filled", []), frame_review.get("flagged", []), width, height)
-                review.add(pathlib.Path(target).stem, input_path=entry["input"], kind="frame", width=width, height=height,
-                           regions=frame_regions, seconds=video_seconds[-1])
-                write_derivatives(review.root, pathlib.Path(target).stem, images / target, review.root / "original" / target, frame_regions)
-        shutil.rmtree(staging, ignore_errors=True)
-        entry["names"] = clip_names
-        if clip_names:
-            # Each clip is one camera; frames of different clips may come from different phones or zoom levels.
-            groups.append((clip_names, True))
+                # The unmasked frames are kept for the review before masking rewrites them in place.
+                for position, name in enumerate(names):
+                    copy_original(staging / name, review.root / "original" / f"video_{first + position:05d}.jpg")
+            if mask:
+                progress("masking_faces", {"images": len(names)})
+                regions = mask_frame_sequence(masker, staging, names, review=(clip_review := []))
+            else:
+                regions, clip_review = None, []
+            clip_names = []
+            for position, name in enumerate(names):
+                target = f"video_{len(video_names):05d}.jpg"
+                shutil.move(str(staging / name), str(images / target))
+                video_names.append(target)
+                clip_names.append(target)
+                video_seconds.append(seconds[position] if position < len(seconds) else None)
+                if regions is not None:
+                    video_regions.append(regions[position])
+                    video_review.append(clip_review[position] if position < len(clip_review) else None)
+                if review is not None:
+                    frame_review = clip_review[position] if position < len(clip_review) else {}
+                    width, height = _image_size(images / target)
+                    frame_regions = region_fractions(frame_review.get("filled", []), frame_review.get("flagged", []), width, height)
+                    review.add(pathlib.Path(target).stem, input_path=entry["input"], kind="frame", width=width, height=height,
+                               regions=frame_regions, seconds=video_seconds[-1])
+                    write_derivatives(review.root, pathlib.Path(target).stem, images / target, review.root / "original" / target, frame_regions)
+            entry["names"] = clip_names
+            if clip_names:
+                # Each clip is one camera; frames of different clips may come from different phones or zoom levels.
+                groups.append((clip_names, True))
+        finally:
+            # Frames the masker has not finished with are unmasked pixels: they never outlive their clip, however the clip ended.
+            shutil.rmtree(staging, ignore_errors=True)
 
     submitted = len(photo_names) + len(video_names)
     if submitted == 0:
@@ -380,6 +383,19 @@ def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
     return out
 
 
+def _check_fills(source: pathlib.Path, image: dict) -> None:
+    """A rebuilt image's masked boxes must lie on the fills stage A wrote, in stage A's copy of the image.
+
+    Stage B fills each of these boxes from the unmasked original. A box the review moved, or edited, onto a region stage A
+    never filled would have that region written unmasked, so the run is refused before anything is written.
+    """
+    if not source.is_file():
+        raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
+    masked = [region["box"] for region in image["regions"] if region["kind"] == "masked"]
+    if masked and not fills_are_flat(source, masked, image["width"], image["height"]):
+        raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} does not hold the mask fills its review names", 422)
+
+
 def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
     """Stage B (`reviewed_set`): the artist's decisions applied to stage A's dataset, from the review set's originals.
 
@@ -402,11 +418,15 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     kept = [image for image in review["images"] if not plans[image["name"]]["excluded"]]
     if not kept:
         raise WorkerError("mask_review_invalid", "Every image was left out; at least one must stay", 422)
+    source_images = capture / "dataset" / "images"
+    # Every image that will be rebuilt is checked before anything is written, so a refusal leaves no output behind.
+    for image in kept:
+        if plans[image["name"]]["changed"]:
+            _check_fills(source_images / f"{image['name']}.jpg", image)
     dataset = work / "dataset"
     images = dataset / "images"
     shutil.rmtree(dataset, ignore_errors=True)
     images.mkdir(parents=True)
-    source_images = capture / "dataset" / "images"
     changed = sum(1 for image in kept if plans[image["name"]]["changed"])
     left_out = sum(1 for image in review["images"] if plans[image["name"]]["excluded"])
     progress("applying_mask_review", {"images": len(kept), "changed": changed, "leftOut": left_out})

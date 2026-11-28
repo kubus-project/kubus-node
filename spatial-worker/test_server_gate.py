@@ -420,7 +420,8 @@ class ServerGateTests(unittest.TestCase):
         staged = self.server.run_reconstruction(request)
         record = read_prepared_record(root / "output_b" / "dataset")
         self.assertEqual(record["maskReview"]["schema"], "kubus.mask-review/1")
-        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 0, 0))
+        # Every flagged region is shown; a region the artist keeps visible counts as shown whatever its kind.
+        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 30, 0))
         self.assertEqual(staged["prepared"]["maskReview"], record["maskReview"])
         self.assertEqual(record["faceMasking"]["photos"]["needsLook"]["images"], 0)
         self.server.require_no_face_review(record)
@@ -442,6 +443,110 @@ class ServerGateTests(unittest.TestCase):
                 self.server_collect(root, holds)
         self.assertEqual(raised.exception.code, "review_hold_failed")
         self.assertFalse((root / "output" / "review").exists())
+
+    def run_source_set(self, root, holds, prepare):
+        """The collect request through run_reconstruction, with the stage A function and the holds the test chooses."""
+        from unittest import mock
+
+        request = self.request.model_copy(update={
+            "captureDirectory": str(root / "capture"), "outputDirectory": str(root / "output"),
+            "input": {"mode": "source_set", "maskReview": "collect", "maskFaces": {"photos": True}},
+        })
+        patches = (
+            mock.patch.object(self.server, "SHARED_ROOT", root.resolve()),
+            mock.patch.object(self.server.torch.cuda, "is_available", return_value=True),
+            mock.patch.object(self.server, "prepare_source_set", prepare),
+            mock.patch.object(self.server, "REVIEW_HOLDS", holds),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return self.server.run_reconstruction(request)
+
+    def test_a_collect_is_recorded_before_its_first_unmasked_write_and_discarded_when_it_does_not_finish(self):
+        from video_pipeline import WorkerError
+
+        root = pathlib.Path(self.temp.name) / "recorded"
+        holds = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100)
+        seen = {}
+
+        def prepare(runner, capture, work, progress, mask=True, review_dir=None):
+            # The record is already there when the first unmasked original is written.
+            seen["record"] = json.loads((root / "holds" / f"{JOB}.json").read_text(encoding="utf-8"))
+            (review_dir / "original").mkdir(parents=True)
+            (review_dir / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+            raise WorkerError("sfm_failed", "pose solving failed", 422)
+
+        with self.assertRaises(WorkerError):
+            self.run_source_set(root, holds, prepare)
+        self.assertEqual(seen["record"]["state"], "collecting")
+        self.assertFalse((root / "output" / "review").exists())
+        self.assertEqual(list((root / "holds").glob("*.json")), [])
+
+    def test_a_collect_whose_record_cannot_be_begun_writes_nothing_unmasked(self):
+        from unittest import mock
+
+        from video_pipeline import WorkerError
+
+        root = pathlib.Path(self.temp.name) / "unbegun"
+        holds = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100)
+        prepare = mock.Mock(side_effect=AssertionError("a collect wrote its set without its record"))
+        with mock.patch.object(holds, "begin", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(WorkerError) as raised:
+                self.run_source_set(root, holds, prepare)
+        self.assertEqual(raised.exception.code, "review_hold_failed")
+        prepare.assert_not_called()
+        self.assertFalse((root / "output" / "review").exists())
+
+    def test_a_worker_that_dies_mid_collect_leaves_a_set_the_next_worker_removes(self):
+        from unittest import mock
+
+        root = pathlib.Path(self.temp.name) / "dies"
+        holds = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100)
+        review = root / "output" / "review"
+        with mock.patch.object(self.server, "REVIEW_HOLDS", holds):
+            self.server.begin_review_hold(JOB, review)
+        (review / "original").mkdir(parents=True)
+        (review / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+        # The process is killed here: nothing discards the set and no hold is written. The next worker starts with a sweep.
+        next_worker = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100)
+        self.assertEqual(next_worker.sweep(), 1)
+        self.assertFalse(review.exists())
+        self.assertEqual(list((root / "holds").glob("*.json")), [])
+
+    def test_a_clip_whose_masking_fails_leaves_no_unmasked_frame_under_the_output(self):
+        from unittest import mock
+
+        import face_mask as fm
+        import source_set as ss
+        from test_mask_review import CLIP, FLAGGED, MASKED, FlaggingMasker
+        from test_photo_pipeline import FakeColmap, fake_convert, first_n
+        from test_video_pipeline import FakeTools, probe_json
+
+        root = pathlib.Path(self.temp.name) / "clip"
+        capture, output = root / "capture", root / "output"
+        (capture / "videos").mkdir(parents=True)
+        (capture / "videos" / "clip_00.mp4").write_bytes(CLIP)
+        tools = FakeTools(probe=probe_json(duration=10.0), frames=[(1000 + index, 0) for index in range(120)])
+        colmap = FakeColmap()
+
+        def runner(command, timeout):
+            return tools(command, timeout) if command[0] in ("ffprobe", "ffmpeg") else colmap(command, timeout)
+
+        real_prepare = ss.prepare_source_set
+
+        def prepare(_runner, capture_dir, work, progress, mask=True, review_dir=None):
+            return real_prepare(runner, capture_dir, work, progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
+                                convert=fake_convert(first_n(10_000)), mask=mask, review_dir=review_dir)
+
+        progress = lambda stage, detail: None
+        # The masker refuses the clip after its frames are written unmasked to the staging folder.
+        with mock.patch.object(self.server, "prepare_source_set", prepare), \
+                mock.patch.object(fm, "mask_frame_sequence", side_effect=fm.FaceMaskingError("an exclude box covers 90% of the image")):
+            with self.assertRaises(fm.FaceMaskingError):
+                self.server.prepare_only(runner, capture, output, progress, mask=True, review_dir=output / "review")
+        self.assertEqual(list(output.rglob("*.jpg")), [])
+        self.assertFalse((output / "clip_00").exists())
 
 
 if __name__ == "__main__":

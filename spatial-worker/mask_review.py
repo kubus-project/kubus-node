@@ -30,6 +30,7 @@ import os
 import pathlib
 import re
 import shutil
+import threading
 import time
 from typing import Any, Callable
 
@@ -54,6 +55,14 @@ IMAGE_NAME = re.compile(r"^(photo|video)_[0-9]{5}\Z")
 SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
 INDEX = re.compile(r"^(0|[1-9][0-9]{0,3})\Z")
 HOLD_NAME = re.compile(r"^[0-9A-Za-z-]{1,64}\Z")
+# The review set holds unmasked photographs: its folders are the worker user's alone (0700) and so are its files (0600).
+PRIVATE_DIRECTORY = 0o700
+PRIVATE_FILE = 0o600
+# A box of stage A's dataset copy is one flat fill when its pixels deviate from their median by this much on average, per
+# channel, in levels. Measured on the host with q95 JPEGs: a fill, its JPEG ringing included, measures 3 at most at every
+# size tried (12 to 260 px, random placements, edge-rich neighbours); textured original content measures about 64. The
+# tolerance sits far from both, so a legitimate review is never refused and a box on a face is.
+FILL_MEAN_DEVIATION = 8.0
 
 
 def _invalid(message: str) -> WorkerError:
@@ -123,8 +132,9 @@ class ReviewCollector:
     def __init__(self, root: pathlib.Path):
         self.root = root
         self.images: list = []
-        for folder in REVIEW_FOLDERS:
-            (root / folder).mkdir(parents=True, exist_ok=True)
+        for directory in (root, *(root / folder for folder in REVIEW_FOLDERS)):
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, PRIVATE_DIRECTORY)  # made before any unmasked file is written into it
 
     def add(self, name: str, *, input_path: str, kind: str, width: int, height: int, regions: list, seconds: float | None = None) -> None:
         entry: dict = {"name": name, "input": input_path, "kind": kind, "width": int(width), "height": int(height),
@@ -142,6 +152,7 @@ class ReviewCollector:
         }
         temporary = self.root / "review.json.tmp"
         temporary.write_text(json.dumps(document, sort_keys=True), encoding="utf-8")
+        os.chmod(temporary, PRIVATE_FILE)
         os.replace(temporary, self.root / "review.json")
 
 
@@ -154,6 +165,12 @@ def _resized(image: Any, long_side: int) -> Any:
     return image.resize((max(1, round(image.size[0] * factor)), max(1, round(image.size[1] * factor))), Image.LANCZOS)
 
 
+def _save_private(image: Any, target: pathlib.Path, quality: int, **options: Any) -> None:
+    """A review JPEG, readable by the worker's user only: thumb-original and crops hold unmasked pixels as well."""
+    image.save(target, "JPEG", quality=quality, **options)
+    os.chmod(target, PRIVATE_FILE)
+
+
 def copy_original(source: pathlib.Path, target: pathlib.Path) -> None:
     """A frame's unmasked pixels for the review: decoded as they are, JPEG quality 95, the source's EXIF kept."""
     from PIL import Image
@@ -161,7 +178,7 @@ def copy_original(source: pathlib.Path, target: pathlib.Path) -> None:
     with Image.open(source) as opened:
         exif = opened.info.get("exif")
         image = opened.convert("RGB")
-    image.save(target, "JPEG", quality=95, **({"exif": exif} if exif else {}))
+    _save_private(image, target, 95, **({"exif": exif} if exif else {}))
 
 
 def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, original_path: pathlib.Path, regions: list) -> None:
@@ -176,9 +193,9 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
         # Stage A wrote both files in the same run, so this is a worker fault, not something the artist did.
         raise WorkerError("prepared_dataset_invalid", "The review original does not match its dataset image", 500)
     width, height = original.size
-    _resized(masked, THUMB_LONG_SIDE).save(root / "thumb" / f"{name}.jpg", "JPEG", quality=80)
+    _save_private(_resized(masked, THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", 80)
     if regions:
-        _resized(original, THUMB_LONG_SIDE).save(root / "thumb-original" / f"{name}.jpg", "JPEG", quality=80)
+        _save_private(_resized(original, THUMB_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", 80)
     for region in regions:
         x0, y0, x1, y1 = pixel_box(region["box"], width, height)
         margin_x, margin_y = (x1 - x0) * CROP_MARGIN, (y1 - y0) * CROP_MARGIN
@@ -186,10 +203,10 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
             max(0, math.floor(x0 - margin_x)), max(0, math.floor(y0 - margin_y)),
             min(width, math.ceil(x1 + margin_x)), min(height, math.ceil(y1 + margin_y)),
         ))
-        _resized(crop, CROP_LONG_SIDE).save(root / "crop" / f"{name}.{region['index']}.jpg", "JPEG", quality=85)
+        _save_private(_resized(crop, CROP_LONG_SIDE), root / "crop" / f"{name}.{region['index']}.jpg", 85)
 
 
-# ---- the review sets a finished collect holds on this host until the Node takes them ------------------------------
+# ---- the review sets a collect keeps on this host until the Node takes them -------------------------------------
 
 REVIEW_HOLD_SECONDS = 6 * 60 * 60
 
@@ -209,14 +226,18 @@ def review_hold_seconds() -> float:
 
 
 class ReviewHolds:
-    """One record per finished collect (the review set it left and when), swept until the Node has taken the set or the hold ran out.
+    """One record per collect (its review set and its state), swept until the Node has taken the set or it is due to go.
 
-    A collect keeps its review set in the job's output directory until the Node moves it to the attempt (contract section 2,
-    step 3). A Node that dies, or loses its local state, in between would leave the unmasked originals on this host, and
-    nothing else on the worker removes them; the sweep does. A set the Node already moved is only forgotten. A set whose
-    review.json is no longer the one recorded (a later collect into the same directory) is only forgotten too, so it is never
-    removed. Only a directory named review under `containment` is ever removed. A Node that comes back after the sweep finds
-    the set gone and collects again: the fail-closed outcome.
+    A collect records itself before its first unmasked write (`begin`, state `collecting`), and once it has finished, the
+    digest of its review.json (`hold`, state `collected`). The Node takes the set from there (contract section 2, step 3).
+    A worker that dies in between, or a Node that dies after the hold, would leave the unmasked originals on this host, and
+    nothing else on the worker removes them; the sweep does.
+
+    What the sweep removes: a `collecting` set whose collect is not running in this process (a worker that died left it
+    behind, so the first sweep after a restart takes every one), and a `collected` set once its hold has run out. A
+    `collected` set the Node already moved, or whose review.json is no longer the recorded one (a later collect into the
+    same directory), is only forgotten. Only a directory named review under `containment` is ever removed. A Node that
+    comes back after the sweep finds the set gone and collects again: the fail-closed outcome.
     """
 
     def __init__(self, root: pathlib.Path, containment: pathlib.Path, hold_seconds: float, clock: Callable[[], float] = time.time):
@@ -224,52 +245,115 @@ class ReviewHolds:
         self.containment = pathlib.Path(containment).resolve()
         self.hold_seconds = float(hold_seconds)
         self.clock = clock
+        # Requests and the sweeper run on different threads; every record and every removal happens under this lock.
+        self._lock = threading.Lock()
+        self._collecting: set = set()
 
-    def hold(self, job_id: str, review: pathlib.Path) -> None:
-        """Records the review set of a finished collect. Raises OSError or ValueError when it cannot be recorded."""
-        if HOLD_NAME.match(job_id) is None:
-            raise ValueError("invalid job id")
-        digest = hashlib.sha256((review / "review.json").read_bytes()).hexdigest()
-        record = {"review": str(review), "manifestSha256": digest, "since": self.clock()}
+    def _inside(self, review: pathlib.Path) -> bool:
+        return review.name == "review" and self.containment in review.resolve().parents
+
+    def _write(self, job_id: str, record: dict) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         temporary = self.root / f"{job_id}.json.tmp"
         temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.root / f"{job_id}.json")
 
-    def sweep(self) -> int:
-        """Forgets the records whose set is gone or is not the one recorded, and removes the sets held past the hold.
+    def begin(self, job_id: str, review: pathlib.Path) -> None:
+        """Records a collect before it writes its review set. Raises OSError or ValueError when it cannot be recorded."""
+        review = pathlib.Path(review)
+        if HOLD_NAME.match(job_id) is None:
+            raise ValueError("invalid job id")
+        if not self._inside(review):
+            raise ValueError("a review set outside the shared runtime is never recorded")
+        with self._lock:
+            self._collecting.add(job_id)
+            try:
+                self._write(job_id, {"review": str(review), "state": "collecting", "since": self.clock()})
+            except (OSError, ValueError):
+                self._collecting.discard(job_id)
+                raise
 
-        Returns how many sets were removed. A set that cannot be removed keeps its record, so the next sweep tries again.
+    def hold(self, job_id: str, review: pathlib.Path) -> None:
+        """Records the review set of a finished collect. Raises OSError or ValueError when it cannot be recorded."""
+        if HOLD_NAME.match(job_id) is None:
+            raise ValueError("invalid job id")
+        review = pathlib.Path(review)
+        with self._lock:
+            digest = hashlib.sha256((review / "review.json").read_bytes()).hexdigest()
+            self._write(job_id, {"review": str(review), "state": "collected", "manifestSha256": digest, "since": self.clock()})
+            self._collecting.discard(job_id)
+
+    def discard(self, job_id: str, review: pathlib.Path) -> None:
+        """A collect that did not finish: its set is removed now, and so is its record once the set is gone.
+
+        A set that cannot be removed keeps its record, which is no longer collecting, so the next sweep removes it.
+        """
+        if HOLD_NAME.match(job_id) is None:
+            raise ValueError("invalid job id")
+        review = pathlib.Path(review)
+        with self._lock:
+            self._collecting.discard(job_id)
+            if not self._inside(review):  # only a review set in the shared runtime is ever removed, as in the sweep
+                log.warning("an unfinished collect's set outside the shared runtime is not removed")
+                return
+            shutil.rmtree(review, ignore_errors=True)
+            if review.exists():
+                log.warning("could not remove an unfinished mask review set; the next sweep removes it")
+                return
+            try:
+                (self.root / f"{job_id}.json").unlink(missing_ok=True)
+            except OSError:
+                log.warning("could not forget an unfinished collect's record; the next sweep forgets it")
+
+    def sweep(self) -> int:
+        """Removes the sets that are due, and forgets the records that name nothing to remove. Returns how many sets were removed.
+
+        A set that cannot be removed keeps its record, so the next sweep tries again.
         """
         if not self.root.is_dir():
             return 0
         removed = 0
-        now = self.clock()
-        for record_path in sorted(self.root.glob("*.json")):
-            try:
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                review = pathlib.Path(record["review"])
-                digest, since = record["manifestSha256"], float(record["since"])
-            except (OSError, ValueError, KeyError, TypeError):
-                record_path.unlink(missing_ok=True)  # a record that cannot be read names nothing to remove
-                continue
-            if review.name != "review" or self.containment not in review.resolve().parents:
-                log.warning("forgetting a mask review hold that names a path outside the shared runtime")
-                record_path.unlink(missing_ok=True)
-                continue
-            if _digest(review / "review.json") != digest:  # moved away, or a different set now
-                record_path.unlink(missing_ok=True)
-                continue
-            if now - since < self.hold_seconds:
-                continue
-            shutil.rmtree(review, ignore_errors=True)
-            if review.exists():
-                log.warning("could not remove a held mask review set; it stays recorded for the next sweep")
-                continue
-            log.info("removed a mask review set the Node did not take")
-            record_path.unlink(missing_ok=True)
-            removed += 1
+        with self._lock:
+            now = self.clock()
+            for record_path in sorted(self.root.glob("*.json")):
+                removed += self._sweep_record(record_path, now)
         return removed
+
+    def _sweep_record(self, record_path: pathlib.Path, now: float) -> int:
+        job_id = record_path.stem
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            review = pathlib.Path(record["review"])
+            state, since = record["state"], float(record["since"])
+            digest = record["manifestSha256"] if state == "collected" else None
+        except (OSError, ValueError, KeyError, TypeError):
+            record_path.unlink(missing_ok=True)  # a record that cannot be read names nothing to remove
+            return 0
+        if not self._inside(review):
+            log.warning("forgetting a mask review record that names a path outside the shared runtime")
+            record_path.unlink(missing_ok=True)
+            return 0
+        if state == "collecting":
+            if job_id in self._collecting:
+                return 0  # still running in this process
+            return self._remove(record_path, review)  # not running here: the worker that ran it died
+        if state != "collected" or _digest(review / "review.json") != digest:  # moved away, or a different set now
+            record_path.unlink(missing_ok=True)
+            return 0
+        if now - since < self.hold_seconds:
+            return 0
+        return self._remove(record_path, review)
+
+    def _remove(self, record_path: pathlib.Path, review: pathlib.Path) -> int:
+        existed = review.exists()
+        shutil.rmtree(review, ignore_errors=True)
+        if review.exists():
+            log.warning("could not remove a mask review set; it stays recorded for the next sweep")
+            return 0
+        record_path.unlink(missing_ok=True)
+        if existed:
+            log.info("removed a mask review set the Node did not take")
+        return 1 if existed else 0
 
 
 def _digest(path: pathlib.Path) -> str:
@@ -368,44 +452,39 @@ def read_apply(path: pathlib.Path, review: dict) -> tuple:
     return digest, decisions
 
 
-def resolve(review: dict, decisions: dict) -> dict:
-    """Per image: whether it is left out, the boxes that stay masked, whether its masking changed, and how many of its
-    flagged regions have no decision.
+def fills_are_flat(source: pathlib.Path, boxes: list, width: int, height: int) -> bool:
+    """Whether stage A's dataset copy holds a flat fill inside each box: the masker filled every masked region with one colour.
 
-    The final action of a region: an explicit decision wins (`show` lifts a masked region, `mask` masks a flagged one);
-    a masked region with no decision stays masked; a flagged region of a kept image needs one. Any that has none is
-    refused, so every plan returned has `undecided` 0. The count is still carried, so what is left flagged in the final
-    record is counted from the plans and not assumed.
+    A box is measured on the pixels no other box covers, because where two fills overlap the later one shows, and its
+    colour is not this box's. Each box is also taken a pixel inside its edge: a box is rounded outwards to whole pixels, so
+    its outermost pixel may be an unfilled pixel of the original. A box every pixel of which another box covers is left to
+    that box. False means the copy holds something other than the fill there, for instance a face the masker left unmasked:
+    a review that moved a box onto it must not rebuild the image around it.
     """
-    plans: dict = {}
-    for image in review["images"]:
-        name = image["name"]
-        decision = decisions.get(name, {"exclude": False, "regions": {}})
-        excluded = decision["exclude"]
-        masked: list = []
-        shown = added = undecided = 0
-        for region in image["regions"]:
-            action = decision["regions"].get(region["index"])
-            if region["kind"] == "masked":
-                if action == "show":
-                    shown += 1
-                else:
-                    masked.append(region["box"])
-            elif action == "mask":
-                masked.append(region["box"])
-                added += 1
-            elif action is None and not excluded:
-                undecided += 1
-        plans[name] = {
-            "excluded": excluded, "masked": masked,
-            "shown": 0 if excluded else shown, "added": 0 if excluded else added,
-            "changed": not excluded and (shown > 0 or added > 0), "undecided": undecided,
-        }
-    unresolved = sum(plan["undecided"] for plan in plans.values())
-    if unresolved:
-        raise WorkerError("mask_review_incomplete", f"{unresolved} flagged region(s) have no decision yet; every one needs a decision",
-                          422, {"count": unresolved})
-    return plans
+    import numpy as np
+    from PIL import Image
+
+    inside: list = []
+    for box in boxes:
+        x0, y0, x1, y1 = pixel_box(box, width, height)
+        if x1 - x0 > 2 and y1 - y0 > 2:
+            x0, y0, x1, y1 = x0 + 1, y0 + 1, x1 - 1, y1 - 1
+        inside.append((x0, y0, x1, y1))
+    cover = np.zeros((height, width), dtype=np.int32)
+    for x0, y0, x1, y1 in inside:
+        cover[y0:y1, x0:x1] += 1
+    with Image.open(source) as opened:
+        if opened.size != (width, height):
+            return False
+        pixels = np.asarray(opened.convert("RGB")).astype(np.int16)
+    for x0, y0, x1, y1 in inside:
+        owned = pixels[y0:y1, x0:x1][cover[y0:y1, x0:x1] == 1]
+        if owned.size == 0:
+            continue
+        median = np.median(owned, axis=0)
+        if float(np.abs(owned - median).mean()) > FILL_MEAN_DEVIATION:
+            return False
+    return True
 
 
 def rebuild_masked(original_path: pathlib.Path, source_path: pathlib.Path, target: pathlib.Path, boxes: list, width: int, height: int) -> None:
@@ -423,6 +502,53 @@ def rebuild_masked(original_path: pathlib.Path, source_path: pathlib.Path, targe
         raise _invalid("a review original does not match the size the review recorded")
     filled = fill_regions(np.asarray(original), [pixel_box(box, width, height) for box in boxes])
     Image.fromarray(filled).save(target, "JPEG", quality=95, **({"exif": exif} if exif else {}))
+
+
+def resolve(review: dict, decisions: dict) -> dict:
+    """Per image: whether it is left out, the boxes that stay masked, how many regions the artist shows, whether its
+    masking changed, and how many of its flagged regions have no decision.
+
+    The final action of a region: an explicit decision wins (`show` lifts a masked region or keeps a flagged one as it is,
+    `mask` masks a flagged one); a masked region with no decision stays masked; a flagged region of a kept image needs one.
+    Any that has none is refused, so every plan returned has `undecided` 0. The count is still carried, so what is left
+    flagged in the final record is counted from the plans and not assumed.
+
+    `shown` counts every region the artist shows, of either kind: a region the artist decided to leave visible is a decision
+    too, and the summary's `shownRegions` reports it. Only a masked region shown changes the image (`lifted`), and so only
+    that, with a flagged region masked, makes the image `changed` and rebuilt.
+    """
+    plans: dict = {}
+    for image in review["images"]:
+        name = image["name"]
+        decision = decisions.get(name, {"exclude": False, "regions": {}})
+        excluded = decision["exclude"]
+        masked: list = []
+        shown = lifted = added = undecided = 0
+        for region in image["regions"]:
+            action = decision["regions"].get(region["index"])
+            if region["kind"] == "masked":
+                if action == "show":
+                    shown += 1
+                    lifted += 1
+                else:
+                    masked.append(region["box"])
+            elif action == "mask":
+                masked.append(region["box"])
+                added += 1
+            elif action == "show":
+                shown += 1
+            elif action is None and not excluded:
+                undecided += 1
+        plans[name] = {
+            "excluded": excluded, "masked": masked,
+            "shown": 0 if excluded else shown, "added": 0 if excluded else added,
+            "changed": not excluded and (lifted > 0 or added > 0), "undecided": undecided,
+        }
+    unresolved = sum(plan["undecided"] for plan in plans.values())
+    if unresolved:
+        raise WorkerError("mask_review_incomplete", f"{unresolved} flagged region(s) have no decision yet; every one needs a decision",
+                          422, {"count": unresolved})
+    return plans
 
 
 def summary(decisions_sha256: str, review: dict, plans: dict) -> dict:
