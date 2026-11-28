@@ -174,6 +174,24 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertEqual(masking_provenance(result["masking"])["photos"]["needsLook"]["images"], 30)
         self.assertGreater(flagged_images({"faceMasking": masking_provenance(result["masking"])}), 0)
 
+    def test_the_review_thumbnail_blurs_the_flagged_region_as_well_as_the_masked_one(self):
+        # The thumbnail is the "Blurred" view: every region is blurred there, whatever the artist decides about the flagged one.
+        # The dataset copy leaves the flagged face clear, so the thumbnail must not be that copy there.
+        work, _ = self.collect()
+        mx0, my0, mx1, my1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
+        fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
+        thumb = np.asarray(Image.open(work / "review" / "thumb" / "photo_00000.jpg").convert("RGB"))
+        dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
+        original = np.asarray(Image.open(work / "review" / "original" / "photo_00000.jpg").convert("RGB"))
+        self.assertTrue(inside(dataset[fy0:fy1, fx0:fx1]))  # the face is clear in the dataset copy
+        self.assertTrue(inside(original[fy0:fy1, fx0:fx1]))  # and in the original
+        self.assertTrue(is_flat(thumb[my0:my1, mx0:mx1]))  # the masked region, as before
+        self.assertTrue(is_flat(thumb[fy0:fy1, fx0:fx1]))  # the flagged region, now blurred too
+        fill = np.median(original[fy0:fy1, fx0:fx1].reshape(-1, 3), axis=0)  # the flat fill stage B would use for that box
+        inner = np.median(thumb[fy0 + MARGIN:fy1 - MARGIN, fx0 + MARGIN:fx1 - MARGIN].reshape(-1, 3), axis=0)
+        self.assertLess(float(np.abs(inner - fill).max()), 8)
+        self.assertEqual(thumb.shape, dataset.shape)
+
     def test_frames_of_a_clip_are_listed_with_their_seconds_and_keep_their_originals(self):
         capture = self.root / "capture"
         (capture / "videos").mkdir(parents=True)
