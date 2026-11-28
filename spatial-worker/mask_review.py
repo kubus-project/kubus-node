@@ -48,9 +48,11 @@ SUMMARY_SCHEMA = "kubus.mask-review/1"
 MAX_REGIONS_PER_IMAGE = 64
 THUMB_LONG_SIDE = 1024
 THUMB_QUALITY = 80
-# The unmasked pictures are as small as the artist's decision allows. The backend refuses an original over
-# 320 px on the long side, a crop over 256 px, and any body over 64 KiB, so a picture kept larger would be refused on upload.
-# A picture already smaller than its limit is never enlarged.
+# The unmasked pictures are as small as the artist's decision allows. The backend refuses an original over 320 px on the
+# long side, a crop over 256 px, and any body over 64 KiB. The worker keeps the sizes and the qualities, not the body: the
+# encoder decides the body, and dense content at 320 px comes within a few per cent of the cap (about 63.5 KiB for saturated
+# per-channel noise at quality 70, pinned by test_mask_review.py), so nothing here stops a denser picture from being refused.
+# The Node reports that refusal as mask_review_unsupported. A picture already smaller than its limit is never enlarged.
 ORIGINAL_LONG_SIDE = 320
 ORIGINAL_QUALITY = 70
 CROP_LONG_SIDE = 256
