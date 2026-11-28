@@ -41,6 +41,10 @@ const FIXTURE_FILES: Record<string, string> = {
   'review/thumb-original/photo_00000.jpg': 'thumb, unmasked source',
   'review/crop/photo_00000.0.jpg': 'crop, unmasked',
 };
+/** The review set's files as stage A writes them; `missingCrop` leaves out the one crop the manifest names. */
+function reviewFiles(): Record<string, string> {
+  return worker.missingCrop ? Object.fromEntries(Object.entries(FIXTURE_FILES).filter(([relative]) => relative !== 'review/crop/photo_00000.0.jpg')) : FIXTURE_FILES;
+}
 const manifestFixture = () => ({
   schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/14',
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
@@ -60,7 +64,7 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean };
 /** The progress stage at which the backend reports a cancel, or null for never. */
 let cancelOnStage: string | null;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
@@ -219,7 +223,7 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
   if (!input.review || input.review.kind === 'collect') {
     // An unverifiable record is one the face gate cannot read the masking result from (no `faceMasking`).
     await writeTree(dataset, { 'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}', 'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA) });
-    await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifestFixture()), ...FIXTURE_FILES });
+    await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifestFixture()), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   }
   run.seen = await listTree(input.captureDirectory);
@@ -246,7 +250,7 @@ beforeEach(async () => {
   refuseManifest = false;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false };
   cancelOnStage = null;
   runs = [];
 });
@@ -652,6 +656,20 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(failures).toEqual(['face_masking_failed']);
     expect(actions()).not.toContain('mask-review');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
+  });
+
+  test('a fresh set that lacks a crop its manifest names fails before anything is sent, and stage A is not run again on each pass', async () => {
+    const { bridge } = makeHarness();
+    worker.missingCrop = true;
+    // The pass resolves: a rethrow here would be retried on every pass, each one a full stage A run with the review on disk.
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs).toHaveLength(1);
+    expect(failures).toEqual(['face_masking_failed']);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
   test('a purge removes the review set and its stage directories with the attempt', async () => {
