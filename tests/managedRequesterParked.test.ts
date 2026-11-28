@@ -296,6 +296,52 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     expect(calls.some(call => call.action === 'cleanup')).toBe(false);
   });
 
+  test.each<[string, unknown]>([
+    ['an untyped 404 (a route this backend does not serve, or a proxy in front of it)', new KubusApiError('Cannot GET', 404, undefined)],
+    ['a 500', new KubusApiError('busy', 500, { success: false })],
+  ])('a decision read that answers %s is no answer: the pass throws, nothing is failed, released or reported, and the next pass applies the decision', async (_label, refusal) => {
+    // Ruling 30: only the typed answers say anything about the review. The decision read is the one place a Node acts on a decided review,
+    // so an answer that is not typed cannot end the attempt: the set stays, the decision is read again on the next pass.
+    const { api, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    review(A).state = 'decided';
+    Object.assign(review(A), { decisions: DECISIONS, decisionsSha256: canonicalSha256(DECISIONS) });
+    api.getMaskReview.mockRejectedValueOnce(refusal);
+    claims.push(A);
+    await expect(bridge.tick()).rejects.toBe(refusal);
+    expect(failures).toEqual([]);
+    expect(actionsFor(A)).not.toContain('cleanup');
+    expect(actionsFor(A)).not.toContain('failure');
+    expect(await exists(path.join(root(A), 'review', 'review.json'))).toBe(true);
+    expect(await readRecord(A)).toMatchObject({ maskReview: { state: 'awaiting' } });
+    expect(review(A).state).toBe('decided');
+    claims.push(A);
+    await bridge.tick();
+    expect(review(A).state).toBe('applied');
+    expect(actionsFor(A)).toContain('mask-review/applied');
+    expect(failures).toEqual([]);
+  });
+
+  test('a decision read the backend answers with a typed not-found fails the attempt as a refused review, and removes the set', async () => {
+    // The attempt is still this Node's preparing attempt, so the not-found cannot be released (the claim would hand it back on every pass):
+    // it is the review's own failure, reported under the code the review names.
+    const { api, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    review(A).state = 'decided';
+    Object.assign(review(A), { decisions: DECISIONS, decisionsSha256: canonicalSha256(DECISIONS) });
+    api.getMaskReview.mockRejectedValueOnce(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_FOUND' }));
+    claims.push(A);
+    await bridge.tick();
+    expect(failures).toEqual([{ id: A, code: 'mask_review_failed' }]);
+    expect(await exists(path.join(root(A), 'review'))).toBe(false);
+    expect(await exists(path.join(root(A), 'stage-a'))).toBe(false);
+    expect(actionsFor(A)).not.toContain('mask-review/applied');
+  });
+
   test('a restarted Node with A parked and B mid-run keeps A parked, and stops B\'s recorded run before B runs again', async () => {
     const { api, prepare, cancelPrepare, bridgeWith } = harness();
     claims.push(A);
