@@ -1051,7 +1051,9 @@ export class ManagedRequesterBridge {
     if (!view.decisions || typeof view.decisionsSha256 !== 'string' || !images || typeof images !== 'object' || Array.isArray(images)) {
       throw Object.assign(new Error('mask_review_decisions_missing'), { code: 'mask_review_decisions_missing' });
     }
-    // The digest is over the decisions exactly as received: a copy that differs in any content is never applied.
+    // The digest is over the decisions exactly as received: a copy that differs in any content is never applied. An excluded image
+    // arrives as `{ exclude: true }` alone (contract section 1.2), and that is what is hashed and forwarded; the worker reads
+    // `exclude` first, so the shorter form needs no regions to be applied.
     if (canonicalSha256(view.decisions) !== view.decisionsSha256) {
       throw Object.assign(new Error('mask_review_decisions_mismatch'), { code: 'mask_review_decisions_mismatch' });
     }
