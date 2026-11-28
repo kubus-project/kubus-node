@@ -452,6 +452,35 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
             self.apply(work, decisions)
         self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
 
+    def test_a_masked_region_dropped_from_the_review_is_refused_even_when_a_flag_takes_its_place(self):
+        """The flags still match stage A's record, so only the masked count shows that the face is gone. Without that
+        check the image is rebuilt from its original with the flagged box alone, and the face is written unmasked."""
+        work, _ = self.collect()
+
+        def drop_the_face_and_renumber(review):
+            image = next(image for image in review["images"] if image["name"] == "photo_00000")
+            flagged = [region for region in image["regions"] if region["kind"] == "flagged"]
+            image["regions"] = [{"index": 0, "kind": "flagged", "box": region["box"]} for region in flagged]
+
+        self.change_json(work / "review" / "review.json", drop_the_face_and_renumber)
+        decisions = {**self.decide_shown(skip=["photo_00000"]), "photo_00000": {"regions": {"0": "mask"}}}
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, decisions)
+        self.assertEqual((raised.exception.code, raised.exception.status), ("prepared_dataset_invalid", 422))
+        self.assertFalse((self.root / "out_b" / "dataset").exists())
+
+    def test_a_masked_region_added_to_the_review_is_refused(self):
+        work, _ = self.collect()
+
+        def add_a_masked_region(review):
+            image = next(image for image in review["images"] if image["name"] == "photo_00001")
+            image["regions"].append({"index": len(image["regions"]), "kind": "masked", "box": [0.5, 0.5, 0.6, 0.6]})
+
+        self.change_json(work / "review" / "review.json", add_a_masked_region)
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, self.decide_shown())
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
     def test_a_cut_list_is_checked_on_its_totals(self):
         capture = self.capture(30)
         work, _ = self.collect(capture=capture)
