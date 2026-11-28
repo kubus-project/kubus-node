@@ -154,6 +154,12 @@ const ATTESTATION_RETRY_MAX_MS = 30 * 60_000;
 const ATTESTATION_GIVE_UP_MS = 48 * 60 * 60_000;
 export const DEFAULT_LEASE_RENEW_MS = 4 * 60_000;
 const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
+/**
+ * The idle time after which an attempt holding a review set is swept, instead of the six hours above. The backend expires a
+ * review and fails the attempt, and never hands a failed attempt to this Node, so nothing else releases the review's unmasked
+ * originals. This Node stamps an attempt it advances at most every five minutes, so one still claimed never looks this idle.
+ */
+const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 30 * 60_000;
 const STAMP_EVERY_MS = 5 * 60_000;
 const SWEEP_EVERY_MS = 60_000;
 const ACK_BATCH = 100;
@@ -424,19 +430,24 @@ export class ManagedRequesterBridge {
   /**
    * Cleans up attempts that need it without anything claiming them: a finished attempt whose cleanup was reported as
    * pending or failed (retried, and reported again once it changes), and one that was never finished but that this Node
-   * has not advanced for hours. The backend fails such an attempt once its lease lapses and never hands it out again,
-   * so nothing else would remove its staged plaintext result or release its pins before retention.
+   * has not advanced for hours (for half an hour when it holds a review set, see DEFAULT_REVIEW_ABANDONED_AFTER_MS). The
+   * backend fails such an attempt once its lease lapses and never hands it out again, so nothing else would remove its
+   * staged plaintext result or release its pins before retention.
    */
   async sweep(nodeId: string): Promise<void> {
     const base = path.join(this.deps.dataRoot, 'private', 'reconstructions');
     const abandonedAfter = this.deps.abandonedAfterMs ?? DEFAULT_ABANDONED_AFTER_MS;
+    // The review window never outlasts the general one, so a shortened general window shortens this one too.
+    const reviewAbandonedAfter = Math.min(abandonedAfter, DEFAULT_REVIEW_ABANDONED_AFTER_MS);
     for (const id of await fs.readdir(base).catch(() => [] as string[])) {
       if (!UUID.test(id)) continue;
       const state = await this.readState(id).catch(() => null);
       if (!state || state.requesterCleanup === 'complete') continue;
       const finished = state.requesterCleanup !== undefined;
       const idle = state.lastAdvancedAt ? Date.now() - Date.parse(state.lastAdvancedAt) : 0;
-      if (!finished && !(idle > abandonedAfter)) continue;
+      // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
+      const holdsReview = state.maskReview !== undefined && state.maskReview.state !== 'applied';
+      if (!finished && !(idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter))) continue;
       const outcome = await this.cleanupAttempt(id, state);
       if (outcome === state.requesterCleanup) continue;
       await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
@@ -482,6 +493,11 @@ export class ManagedRequesterBridge {
         return;
       }
       throw error;
+    } finally {
+      // A reviewed pass can run for hours (stage A solves poses). The sweep runs before the next claim, so it must read when this
+      // pass ended, not when it began, or a review set made just now would look abandoned. stamp() is throttled, so a short
+      // pass that is still in the window writes nothing.
+      if (attempt.maskReview?.required === true) await this.stamp(attempt.id).catch(() => undefined);
     }
   }
 
