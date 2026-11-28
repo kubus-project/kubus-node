@@ -253,17 +253,25 @@ def require_no_face_review(record: dict) -> None:
 def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, mask: bool, review_dir: pathlib.Path | None = None) -> dict[str, Any]:
     """The managed requester's stage: a masked, posed dataset and per-input feedback, without training.
 
-    With `review_dir` (`maskReview: "collect"`) the unmasked review set goes there, beside the dataset and never into it."""
-    prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
-    masked = masking_provenance(prepared["masking"])
-    require_review_files(output, masked)
-    dataset = prepared["dataset"]
-    # COLMAP's database and binary model are not needed to train and would only enlarge what leaves this Node.
-    shutil.rmtree(dataset / "colmap", ignore_errors=True)
-    record = {"workerVersion": WORKER_VERSION, "sfm": prepared["sfm"], "inputs": prepared["inputs"], "faceMasking": masked}
-    write_prepared_record(dataset, record)
-    progress("prepared", {"views": prepared["sfm"].get("registeredViews")})
-    return {"prepared": {"path": str(dataset.relative_to(output)), **record}}
+    With `review_dir` (`maskReview: "collect"`) the unmasked review set goes there, beside the dataset and never into it.
+    It is kept only by a run that finishes, where the Node then takes it. A run that fails, or is cancelled, removes it here:
+    the unmasked originals must not stay on this host because the Node's cleanup did not reach this directory."""
+    finished = False
+    try:
+        prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
+        masked = masking_provenance(prepared["masking"])
+        require_review_files(output, masked)
+        dataset = prepared["dataset"]
+        # COLMAP's database and binary model are not needed to train and would only enlarge what leaves this Node.
+        shutil.rmtree(dataset / "colmap", ignore_errors=True)
+        record = {"workerVersion": WORKER_VERSION, "sfm": prepared["sfm"], "inputs": prepared["inputs"], "faceMasking": masked}
+        write_prepared_record(dataset, record)
+        progress("prepared", {"views": prepared["sfm"].get("registeredViews")})
+        finished = True
+        return {"prepared": {"path": str(dataset.relative_to(output)), **record}}
+    finally:
+        if review_dir is not None and not finished:
+            shutil.rmtree(review_dir, ignore_errors=True)
 
 
 def run_reconstruction(request: ProcessRequest):
