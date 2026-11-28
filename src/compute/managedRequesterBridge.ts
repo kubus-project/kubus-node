@@ -719,6 +719,8 @@ export class ManagedRequesterBridge {
       // A cancel that stops the uploads or `ready` leaves the state as it is: the next pass cancels the attempt.
       if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.missing)))) return false;
       await this.setMaskReviewState(id, 'uploaded');
+      // A cancel that arrived during the last upload is seen before `ready` is called, as one that arrived between uploads.
+      if (attempt.cancelRequested) return false;
       if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest)))) return false;
       await this.setMaskReviewState(id, 'awaiting');
       return false;

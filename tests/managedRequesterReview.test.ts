@@ -437,6 +437,26 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('a cancel that arrives during the last upload stops the pass before ready is called', async () => {
+    const { bridge, api } = makeHarness();
+    const claimed = reviewAttempt();
+    const realPut = api.putMaskReviewImage.getMockImplementation()!;
+    let sent = 0;
+    api.putMaskReviewImage.mockImplementation(async (id: string, kind: string, name: string, bytes: Buffer) => {
+      sent += 1;
+      if (sent === EXPECTED_UPLOADS.length) claimed.cancelRequested = true;
+      return realPut(id, kind, name, bytes);
+    });
+    await bridge.advance(nodeId, claimed);
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(review.state).toBe('collecting');
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
   test('a cancel that arrives between two uploads stops them before ready, and the next pass cancels the attempt', async () => {
     const { bridge, api } = makeHarness();
     const claimed = reviewAttempt();
