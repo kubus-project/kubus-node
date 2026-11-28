@@ -275,9 +275,10 @@ def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, 
     """The managed requester's stage: a masked, posed dataset and per-input feedback, without training.
 
     With `review_dir` (`maskReview: "collect"`) the unmasked review set goes there, beside the dataset and never into it.
-    It is kept only by a run that finishes, where the Node then takes it; run_reconstruction records that set so the sweep
-    (mask_review.ReviewHolds) removes it if the Node never does. A run that fails, or is cancelled, removes it here:
-    the unmasked originals must not stay on this host because the Node's cleanup did not reach this directory."""
+    It is kept only by a run that finishes, where the Node then takes it. run_reconstruction records the collect before
+    this runs (`begin_review_hold`), so a worker that dies here leaves a record the sweep (mask_review.ReviewHolds) acts on.
+    A run that fails, or is cancelled, removes the set here: the unmasked originals must not stay on this host because
+    the Node's cleanup did not reach this directory."""
     finished = False
     try:
         prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
@@ -296,15 +297,27 @@ def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, 
             shutil.rmtree(review_dir, ignore_errors=True)
 
 
+def begin_review_hold(job_id: str, review_dir: pathlib.Path) -> None:
+    """Records a collect before its first unmasked write, so a worker that dies mid-collect leaves a record for the sweep.
+
+    A collect that cannot be recorded writes nothing: the run stops here, before any unmasked pixel reaches the host.
+    """
+    try:
+        REVIEW_HOLDS.begin(job_id, review_dir)
+    except (OSError, ValueError) as error:
+        shutil.rmtree(review_dir, ignore_errors=True)
+        raise WorkerError("review_hold_failed", "The mask review set could not be recorded for the Node; the run stops", 500) from error
+
+
 def hold_review_set(job_id: str, review_dir: pathlib.Path) -> None:
     """Records a finished collect's review set, so the sweep removes it if the Node never takes it.
 
-    A set that cannot be recorded goes now: an unmasked set this worker cannot account for must not stay on the host.
+    A set that cannot be recorded goes now, with its record: an unmasked set this worker cannot account for must not stay on the host.
     """
     try:
         REVIEW_HOLDS.hold(job_id, review_dir)
     except (OSError, ValueError) as error:
-        shutil.rmtree(review_dir, ignore_errors=True)
+        REVIEW_HOLDS.discard(job_id, review_dir)
         raise WorkerError("review_hold_failed", "The mask review set could not be recorded for the Node; the run stops", 500) from error
 
 
@@ -334,10 +347,17 @@ def run_reconstruction(request: ProcessRequest):
         collecting = review_value == "collect"
         if collecting and not (mask_photos or mask_video):
             raise WorkerError("mask_review_invalid", "A mask review needs face masking of the photos or the video", 422)
-        result = prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video,
-                              review_dir=output / "review" if collecting else None)
-        if collecting:
-            hold_review_set(request.jobId, output / "review")
+        review_dir = output / "review" if collecting else None
+        if review_dir is not None:
+            begin_review_hold(request.jobId, review_dir)  # recorded before the first unmasked write
+        try:
+            result = prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video, review_dir=review_dir)
+        except BaseException:
+            if review_dir is not None:
+                REVIEW_HOLDS.discard(request.jobId, review_dir)
+            raise
+        if review_dir is not None:
+            hold_review_set(request.jobId, review_dir)
         return result
     if mode == "reviewed_set":
         applied = apply_reviewed_set(runner, capture, output, progress)

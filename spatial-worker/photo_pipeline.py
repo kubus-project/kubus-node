@@ -25,6 +25,7 @@ Every external tool runs through the injected `runner(command, timeout)` so the
 job's cancellation machinery owns the processes and tests can substitute fakes.
 """
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -156,6 +157,7 @@ def prepare_photo(
         # The same downscale as the masked copy, applied to the unmasked upright pixels.
         try:
             (unmasked.resize(size, Image.LANCZOS) if size is not None else unmasked).save(original, "JPEG", quality=95, exif=exif_bytes)
+            os.chmod(original, 0o600)  # the unmasked photograph is the worker user's alone, as the review set's folder is
         except OSError as error:
             # A full disk is not an unreadable photo: the caller must stop, not drop the photo. The partial copy goes first.
             original.unlink(missing_ok=True)
