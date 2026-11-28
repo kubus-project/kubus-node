@@ -192,7 +192,7 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
   const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> => runWorker(input));
   const cancelPrepare = vi.fn(async () => undefined);
   const bridge = new ManagedRequesterBridge({ api: api as never, nodeId: () => nodeId, dataRoot, prepare, cancelPrepare, captures: captures as never, transport: transport as never, remote: remote as never, logger, ...extra });
-  return { bridge, api, captures, transport, remote, prepare };
+  return { bridge, api, captures, transport, remote, prepare, cancelPrepare };
 }
 
 async function writeTree(root: string, files: Record<string, string>): Promise<void> {
@@ -250,6 +250,13 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
 }
 
 const root = () => path.join(dataRoot, 'private', 'reconstructions', reconstructionId);
+const readRecord = async () => JSON.parse(await fs.readFile(path.join(root(), 'state.json'), 'utf8')) as Record<string, unknown>;
+/** Adds to the attempt's local record, as an earlier process that stopped in the middle of a run would have left it. */
+async function leaveRecord(patch: Record<string, unknown>): Promise<void> {
+  const current = await readRecord().catch(() => ({ excludedProviders: [] }) as Record<string, unknown>);
+  await fs.mkdir(root(), { recursive: true });
+  await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify({ ...current, ...patch }));
+}
 const actions = () => calls.map(call => call.action);
 
 beforeEach(async () => {
@@ -609,6 +616,46 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
     expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+  });
+
+  test('a restart that finds a stage A run it never saw end stops that run before stage A runs again', async () => {
+    await leaveRecord({ prepareJobId: 'orphaned-stage-a-run' });
+    const { bridge, prepare, cancelPrepare } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(cancelPrepare).toHaveBeenCalledWith('orphaned-stage-a-run');
+    expect(cancelPrepare.mock.invocationCallOrder[0]).toBeLessThan(prepare.mock.invocationCallOrder[0]!);
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+    expect(review.state).toBe('awaiting');
+    expect(await readRecord()).not.toHaveProperty('prepareJobId');
+  });
+
+  test('a restart that finds a stage B run it never saw end stops that run before the decisions are applied again', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    await leaveRecord({ prepareJobId: 'orphaned-stage-b-run' });
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(second.cancelPrepare).toHaveBeenCalledWith('orphaned-stage-b-run');
+    expect(second.cancelPrepare.mock.invocationCallOrder[0]).toBeLessThan(second.prepare.mock.invocationCallOrder[0]!);
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
+    expect(review.state).toBe('applied');
+  });
+
+  test('a cancel of an orphaned run that is not confirmed starts nothing, and the next pass cancels it and then runs', async () => {
+    await leaveRecord({ prepareJobId: 'orphaned-run-not-confirmed' });
+    const first = makeHarness();
+    first.cancelPrepare.mockRejectedValueOnce(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
+    await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('worker_quiescence_unverified');
+    // Nothing is started over a run that may still be writing into the work directory, and the run's id is kept for the next pass.
+    expect(runs).toHaveLength(0);
+    expect(await readRecord()).toHaveProperty('prepareJobId', 'orphaned-run-not-confirmed');
+    expect(failures).toEqual([]);
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(second.cancelPrepare).toHaveBeenCalledWith('orphaned-run-not-confirmed');
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+    expect(review.state).toBe('awaiting');
   });
 
   test('a sweep leaves an attempt nobody advances alone until it has been idle past the abandonment window', async () => {
