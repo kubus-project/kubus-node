@@ -48,10 +48,11 @@ CROP_MARGIN = 0.2
 REVIEW_FOLDERS = ("original", "thumb", "thumb-original", "crop")
 KINDS = ("masked", "flagged")
 ACTIONS = ("mask", "show")
-IMAGE_NAME = re.compile(r"^(photo|video)_[0-9]{5}$")
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
-INDEX = re.compile(r"^(0|[1-9][0-9]{0,3})$")
-# The hold's record names are matched whole: \Z, not $, which also matches before a trailing newline.
+# Names, indexes and digests are matched whole: \Z, not $, which also matches before a trailing newline (such a
+# name would split in two in the COLMAP image list).
+IMAGE_NAME = re.compile(r"^(photo|video)_[0-9]{5}\Z")
+SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
+INDEX = re.compile(r"^(0|[1-9][0-9]{0,3})\Z")
 HOLD_NAME = re.compile(r"^[0-9A-Za-z-]{1,64}\Z")
 
 
@@ -172,7 +173,8 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
     with Image.open(original_path) as opened:
         original = opened.convert("RGB")
     if masked.size != original.size:
-        raise WorkerError("mask_review_invalid", "the review original does not match its dataset image", 500)
+        # Stage A wrote both files in the same run, so this is a worker fault, not something the artist did.
+        raise WorkerError("prepared_dataset_invalid", "The review original does not match its dataset image", 500)
     width, height = original.size
     _resized(masked, THUMB_LONG_SIDE).save(root / "thumb" / f"{name}.jpg", "JPEG", quality=80)
     if regions:
@@ -328,7 +330,11 @@ def read_review(root: pathlib.Path) -> dict:
 
 
 def read_apply(path: pathlib.Path, review: dict) -> tuple:
-    """The artist's decisions (`apply.json`), checked against the review: returns (decisionsSha256, decisions by image)."""
+    """The artist's decisions (`apply.json`), checked against the review: returns (decisionsSha256, decisions by image).
+
+    The digest is checked for its form only. The Node verifies it against the canonical decisions it received (contract
+    section 2, step 5); the worker never sees those, only the reduced `images` object, so it carries the digest as given.
+    """
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
