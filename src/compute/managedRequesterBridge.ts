@@ -166,10 +166,16 @@ const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
  * review set (the unmasked originals, and the stage B input made from them) must survive a restart inside that hour: a shorter
  * window would run stage A again on a resumed attempt, or leave a decided one with nothing to apply. Two hours covers that hour
  * and the lease it lapsed with. Once the backend has given the attempt up, nothing else releases the originals, so they go
- * then. This Node stamps an attempt it advances at most every five minutes, so one still claimed never looks this idle.
+ * then. This Node stamps an attempt it advances at most every five minutes, and a step that runs for hours renews a heartbeat
+ * (see withLease), so one still claimed never looks this idle, however long its pass is.
  */
 const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 2 * 60 * 60_000;
 const STAMP_EVERY_MS = 5 * 60_000;
+/**
+ * The file a step's lease renewals write the time into (see withLease). It is kept apart from the record because the record is
+ * written by the step itself while it runs, and the sweep reads it to tell a long step that is alive from one that has died.
+ */
+const HEARTBEAT = 'heartbeat';
 const SWEEP_EVERY_MS = 60_000;
 const ACK_BATCH = 100;
 /**
@@ -489,7 +495,7 @@ export class ManagedRequesterBridge {
       }
       if (state.requesterCleanup === 'complete') continue;
       const finished = state.requesterCleanup !== undefined;
-      const idle = state.lastAdvancedAt ? Date.now() - Date.parse(state.lastAdvancedAt) : 0;
+      const idle = await this.idleMs(id, state);
       // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
       const holdsReview = await this.holdsUnappliedReview(id, state);
       if (!finished && !(idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter))) continue;
@@ -640,10 +646,16 @@ export class ManagedRequesterBridge {
    * Keeps the attempt's lease while a long step runs. The worker can take over an hour to pose a set, and the backend
    * fails an attempt whose lease lapses, so the step reports progress on an interval for as long as it runs. A report
    * that fails is logged, never fatal; one that carries a cancel sets it on the attempt for the caller to act on.
+   *
+   * Every renewal also writes the heartbeat (see beat). The record cannot carry it: the step writes the record while it
+   * runs, and the sweep would otherwise read the pass's start as the last sign of life of a pass that runs for hours.
    */
   private async withLease<T>(nodeId: string, attempt: ManagedReconstruction, stage: string, work: () => Promise<T>): Promise<T> {
     let busy = false;
+    let beating: Promise<void> = Promise.resolve();
     const timer = setInterval(() => {
+      // Beats queue up in order, and a report that is still waiting for the backend does not hold them back.
+      beating = beating.then(() => this.beat(attempt.id));
       if (busy) return;
       busy = true;
       this.progress(nodeId, attempt, 'preparing', stage)
@@ -651,7 +663,40 @@ export class ManagedRequesterBridge {
         .finally(() => { busy = false; });
     }, this.deps.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS);
     timer.unref();
-    try { return await work(); } finally { clearInterval(timer); }
+    try { return await work(); } finally {
+      clearInterval(timer);
+      // A beat still being written is finished before the step returns, so nothing writes into the attempt's directory after
+      // the caller has started to remove it.
+      await beating;
+    }
+  }
+
+  /**
+   * Writes the heartbeat: the time of this renewal. A file of its own, written without reading the record, so it cannot undo a
+   * record the step has just written (the worker run's id, for one). A heartbeat that cannot be written leaves the older one.
+   */
+  private async beat(id: string): Promise<void> {
+    try {
+      await fs.writeFile(path.join(this.root(id), HEARTBEAT), new Date().toISOString(), { mode: 0o600 });
+    } catch {
+      // The older heartbeat (or none) stands; the next renewal tries again.
+    }
+  }
+
+  /** The time of the attempt's last heartbeat, or undefined when there is none or it cannot be read. */
+  private async heartbeatAt(id: string): Promise<number | undefined> {
+    const text = await fs.readFile(path.join(this.root(id), HEARTBEAT), 'utf8').catch(() => '');
+    const at = Date.parse(text);
+    return Number.isFinite(at) ? at : undefined;
+  }
+
+  /**
+   * How long this Node has gone without a sign from the attempt: the later of the last stamp and the last heartbeat. Zero when
+   * neither has ever been written, so an attempt with no record of its advance is not swept as abandoned.
+   */
+  private async idleMs(id: string, state: LocalState): Promise<number> {
+    const stamps = [state.lastAdvancedAt ? Date.parse(state.lastAdvancedAt) : NaN, (await this.heartbeatAt(id)) ?? NaN].filter(Number.isFinite);
+    return stamps.length ? Date.now() - Math.max(...stamps) : 0;
   }
 
   /**

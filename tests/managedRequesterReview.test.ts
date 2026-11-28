@@ -295,6 +295,15 @@ async function untilProgressed(stage: string): Promise<void> {
   throw new Error(`no progress report for ${stage}`);
 }
 
+/** Waits until a lease renewal has written the attempt's heartbeat at `atLeast` or later. Gives up after a while, so the test reports what it sees. */
+async function untilHeartbeatAt(atLeast: number): Promise<void> {
+  for (let tries = 0; tries < 300; tries += 1) {
+    const written = await fs.readFile(path.join(root(), 'heartbeat'), 'utf8').then(text => Date.parse(text), () => NaN);
+    if (written >= atLeast) return;
+    await new Promise(resolve => setTimeout(resolve, 1));
+  }
+}
+
 beforeEach(async () => {
   dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-mask-review-'));
   sources = new Map([[PHOTO_ID, photo], [CLIP_ID, clip]]);
@@ -946,9 +955,10 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const { bridge, prepare } = makeHarness();
-      // Stage A takes forty minutes. The sweep that comes next must read the end of the pass, not the start of it.
+      // Stage A takes two hours and five minutes, longer than the review window. The sweep that comes next must read the end of
+      // the pass, not the start of it: the start stamp alone would look abandoned by then.
       prepare.mockImplementationOnce(async input => {
-        vi.setSystemTime(Date.now() + 40 * 60_000);
+        vi.setSystemTime(Date.now() + 125 * 60_000);
         return runWorker(input);
       });
       await bridge.advance(nodeId, reviewAttempt());
@@ -956,6 +966,37 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
       await bridge.sweep(nodeId);
       expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
       expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a reviewed pass that dies two and a half hours in keeps its review set through the sweep after the restart', async () => {
+    // A pass writes its record when it starts and when it ends, and a process that dies in the middle of a long run never writes
+    // the end. Its lease renewals still leave a heartbeat, and the sweep reads that, so a restart ten minutes later keeps the set.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const started = Date.now();
+      const first = makeHarness({ leaseRenewMs: 1 });
+      first.prepare.mockImplementationOnce(async input => {
+        vi.setSystemTime(started + 150 * 60_000);
+        await untilHeartbeatAt(started + 150 * 60_000);
+        await runWorker(input);
+        throw new Error('worker_lost');
+      });
+      await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('worker_lost');
+      // The pass-end stamp is taken back: the process that died in the run never wrote it.
+      await leaveRecord({ lastAdvancedAt: new Date(started).toISOString() });
+      vi.setSystemTime(started + 160 * 60_000);
+      const second = makeHarness();
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'prepare-1', 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+      // Two hours after the last renewal the set is released, as for any attempt nobody advances.
+      vi.setSystemTime(started + 150 * 60_000 + 121 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'prepare-1'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
     } finally {
       vi.useRealTimers();
     }
