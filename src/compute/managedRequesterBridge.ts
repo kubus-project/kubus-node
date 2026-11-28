@@ -39,6 +39,9 @@ export type PrepareOutcome =
  */
 export type ReviewPrepare = { kind: 'collect' } | { kind: 'apply' };
 
+/** The backend's answer to a manifest post: the state it holds, the digest it names the set by, and the files it lacks. */
+interface PostedReview { state: string; manifestSha256: string; missing?: Array<{ kind: string; name: string }> }
+
 export interface ManagedRequesterDeps {
   api: Pick<KubusApiClient, 'claimReconstruction' | 'reconstructionRetention' | 'ackReconstructionRetention' | 'readReconstructionChunk' | 'reconstructionCall' | 'getReconstructionComputeJob' | 'appendReconstructionCandidate' | 'getMaskReview' | 'putMaskReviewImage'>;
   nodeId: () => string | undefined;
@@ -140,11 +143,13 @@ interface LocalState {
   sourcesPurged?: boolean;
   /**
    * Where the attempt's mask review stands on this Node, so every step resumes after a restart. `collected`: the review set
-   * is held here; `uploaded`: every image the backend lacks is stored, `ready` not yet called; `awaiting`: the artist is
-   * deciding, or the decisions are being applied (`decisionsSha256` is set from the moment they are applied); `applied`:
-   * the backend has been told. `manifestSha256` is the digest of the manifest as it was posted.
+   * is held here; `uploaded`: every image the backend lacks is stored, `ready` not yet called; `awaiting`: `ready` has been
+   * answered, so the attempt is parked with the backend while the artist decides (see isParked), or the decisions are being
+   * applied (`decisionsSha256` is set from the moment they are applied); `applied`: the backend has been told. `manifestSha256`
+   * is this Node's own digest of the manifest it holds, for resume only. `backendManifestSha256` is the digest the backend
+   * returned for the set it holds, which every image upload names (ruling 20); the two digests are never compared.
    */
-  maskReview?: { state: 'collected' | 'uploaded' | 'awaiting' | 'applied'; manifestSha256: string; decisionsSha256?: string };
+  maskReview?: { state: 'collected' | 'uploaded' | 'awaiting' | 'applied'; manifestSha256: string; backendManifestSha256?: string; decisionsSha256?: string };
   /**
    * A reviewed attempt that failed on this Node, kept until the backend has accepted the failure report. The review files were
    * removed before the report was sent, so a report the backend refuses is sent again by each pass, and nothing is run again.
@@ -168,7 +173,8 @@ const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
  * and the lease it lapsed with. Once the backend has given the attempt up, the sweep asks it about the review (see
  * REVIEW_CHECK_AFTER_MS) and releases the set when it is refused; this window is what holds the set while the backend cannot be
  * asked. This Node stamps an attempt it advances at most every five minutes, and a step that runs for hours renews a heartbeat
- * (see withLease), so one still claimed never looks this idle, however long its pass is.
+ * (see withLease), so one still claimed never looks this idle, however long its pass is. A parked review (see isParked) is not held to
+ * this window at all: the artist may take days, and the backend, not the clock, ends it.
  */
 const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 2 * 60 * 60_000;
 /**
@@ -179,6 +185,16 @@ const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 2 * 60 * 60_000;
 const REVIEW_CHECK_AFTER_MS = 15 * 60_000;
 /** The least time between two questions to the backend about one attempt's review. */
 const REVIEW_CHECK_EVERY_MS = 5 * 60_000;
+/**
+ * The least time between two questions about a parked review (see isParked). A parked attempt is not renewed or polled through a
+ * claim, so this question is the only thing that ends it locally before the backend's review expiry (contract section 8, ruling 18).
+ */
+const PARKED_REVIEW_CHECK_EVERY_MS = 10 * 60_000;
+/**
+ * How many times one pass may post the manifest again after the backend has superseded the set (ruling 20). The third supersession
+ * leaves the set to the next tick, so a set that keeps changing under this Node cannot hold a pass for ever.
+ */
+const MAX_SUPERSESSIONS_PER_PASS = 3;
 /**
  * The refusals from a review route that say the attempt is no longer one this Node holds preparing: the backend has failed or
  * cancelled it (its state is no longer preparing), or it no longer has this Node's claim on it. The review is then nothing this
@@ -196,14 +212,16 @@ const ACK_BATCH = 100;
 /**
  * The reviewed route's failures that no retry can fix: a decision or a record that cannot be reconciled with what was sent,
  * a local state that cannot be carried on, a backend that refuses the review's content or lists files it does not know, a
- * review the backend never reports ready. The attempt fails with `mask_review_failed` and its review files go: contract 2.7
- * requires the files to go, but the code itself is not declared in contract 3.4 or 4.1 yet, so the backend's failure route
- * and problem labels must take it before a release. Anything else, a dropped connection or a busy backend, is left to the
- * next pass, as before. A lost review file is not here: the next pass makes the set again (contract 2.6).
+ * review the backend never reports ready, and a set the backend refuses for its size (`mask_review_too_large`, ruling 17). The
+ * attempt fails with `mask_review_failed` (or `mask_review_too_large` for the size) and its review files go: contract 2.7
+ * requires the files to go. The backend's failure route checks the format only, and the app and admin labels name these codes.
+ * Anything else, a dropped connection or a busy backend, is left to the next pass, as before. A lost review file is not here: the
+ * next pass makes the set again (contract 2.6).
  */
 const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_capture_unreviewed', 'mask_review_decisions_missing', 'mask_review_decisions_mismatch', 'mask_review_not_ready',
   'mask_review_record_mismatch', 'mask_review_refused', 'mask_review_missing_unknown', 'mask_review_state_missing', 'mask_review_state_unexpected',
+  'mask_review_too_large',
 ]);
 /**
  * The worker's typed codes that only the review stages raise and that contract section 7 (ruling 6) does not name: a review set
@@ -265,13 +283,22 @@ function isReviewTerminal(error: unknown): boolean {
  * the attempt fails with its review files removed instead of every pass repeating the same request. Two refusals are not
  * review refusals and are returned as they are: a cancel (advance answers it) and an attempt this Node no longer holds
  * (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost; the sweep releases what is held). 5xx and network errors stay retryable.
+ *
+ * A 413 is named `mask_review_too_large` (contract section 8, ruling 17), so the artist is told the set is too big rather than
+ * that the review failed. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
  */
 function reviewRefusal(error: unknown): unknown {
   if (!(error instanceof KubusApiError)) return error;
   const clearsOnItsOwn = error.status < 400 || error.status >= 500 || error.status === 401 || error.status === 403 || error.status === 408 || error.status === 429;
   const backendCode = bridgeCode(error);
   if (clearsOnItsOwn || backendCode === 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED' || backendCode === 'SPATIAL_RECONSTRUCTION_NOT_FOUND') return error;
+  if (error.status === 413) return Object.assign(new Error('mask_review_too_large'), { code: 'mask_review_too_large', backendCode, status: 413 });
   return Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode, status: error.status });
+}
+
+/** True for the backend's answer that a review set was superseded (ruling 20): the upload names a digest the backend no longer holds. */
+function isReviewSuperseded(error: unknown): boolean {
+  return error instanceof KubusApiError && error.status === 409 && bridgeCode(error) === 'SPATIAL_MASK_REVIEW_SET_SUPERSEDED';
 }
 
 /**
@@ -328,8 +355,6 @@ export class ManagedRequesterBridge {
   private lastSweepAt = 0;
   /** Per attempt: when the daily-cap warning was last given and how many refusals have followed it quietly. */
   private readonly capWarned = new Map<string, { at: number; quiet: number }>();
-  /** Per attempt: when the lease was last renewed while the artist decides (at most every lease-renewal interval). */
-  private readonly reviewRenewedAt = new Map<string, number>();
   /** Per attempt: when the backend was last asked about a review this Node holds for it (see sweep). */
   private readonly reviewCheckedAt = new Map<string, number>();
 
@@ -461,6 +486,21 @@ export class ManagedRequesterBridge {
   }
 
   /**
+   * Stops the recorded run of every other attempt before this attempt starts a worker run (contract section 8, ruling 18). Attempts are
+   * claimed in any order, so a run another attempt's record still names is one an earlier pass or process started and never saw end:
+   * the worker is one process, and a second run beside it is not allowed. A record that cannot be read names no run and is skipped
+   * (ruling 25). When a run cannot be confirmed stopped this throws, and this attempt's run does not start.
+   */
+  private async stopOtherRuns(id: string): Promise<void> {
+    const base = path.join(this.deps.dataRoot, 'private', 'reconstructions');
+    for (const other of await fs.readdir(base).catch(() => [] as string[])) {
+      if (!UUID.test(other) || other === id) continue;
+      const state = await this.readState(other).catch(() => null);
+      if (state?.prepareJobId) await this.stopInheritedRun(other);
+    }
+  }
+
+  /**
    * Releases what an attempt still holds on this Node, whether or not it can ever be claimed again: every input pin it
    * owns (the retry list, job-held inputs and a stored descriptor), the decrypted provider results staged for it, its
    * prepared capture and its work files. The source copies and the record stay (retention removes them). Reports
@@ -497,6 +537,9 @@ export class ManagedRequesterBridge {
    * holding a review set is released sooner when the backend refuses the review (see reviewEndedOnBackend). The backend fails
    * such an attempt once its lease lapses and never hands it out again, so nothing else would remove its staged plaintext
    * result or release its pins before retention.
+   *
+   * A parked review (see isParked) is not swept on any window: the artist may take days to decide, and the backend holds the
+   * attempt for that long. Only the backend's answer about the review ends it (ruling 18), asked every ten minutes.
    */
   async sweep(nodeId: string): Promise<void> {
     const base = path.join(this.deps.dataRoot, 'private', 'reconstructions');
@@ -513,39 +556,62 @@ export class ManagedRequesterBridge {
       }
       if (state.requesterCleanup === 'complete') continue;
       const finished = state.requesterCleanup !== undefined;
+      if (!finished && this.isParked(state)) {
+        if (await this.reviewEndedOnBackend(nodeId, id, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
+        continue;
+      }
       const idle = await this.idleMs(id, state);
       // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
       const holdsReview = await this.holdsUnappliedReview(id, state);
       const abandoned = idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter);
       // The backend fails an attempt whose lease lapsed and never hands it back, so the set this Node holds for it is not left to the
       // window alone: once the attempt has gone unadvanced for a while, the backend is asked about the review, and a refusal releases it.
-      const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id);
+      const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id, REVIEW_CHECK_EVERY_MS);
       if (!finished && !abandoned && !ended) continue;
-      this.reviewCheckedAt.delete(id);
-      const outcome = await this.cleanupAttempt(id, state);
-      if (outcome === state.requesterCleanup) continue;
-      await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
-      await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: outcome })
-        .catch(error => this.deps.logger.warn({ code: 'managed_requester_cleanup_report_failed', error: String((error as Error).message) }, 'requester cleanup could not be reported'));
-      // Retention already acknowledged this attempt and nothing lists it again: with its last pin released, the record goes.
-      if (outcome === 'complete' && state.sourcesPurged) await fs.rm(this.root(id), { recursive: true, force: true });
+      await this.sweepRelease(nodeId, id, state);
     }
   }
 
   /**
-   * Asks the backend whether the review this Node holds for an attempt has ended: the attempt is no longer one this Node holds
-   * preparing (a refusal that says so, see ENDED_ATTEMPT_REFUSALS), or the review itself reads expired or closed. The question is
-   * asked at most once per REVIEW_CHECK_EVERY_MS. Any other answer, a refusal that can clear, or no answer at all, is not an end:
-   * the set is kept and the question is asked again later.
+   * Releases an attempt the sweep found finished, abandoned or ended: its cleanup is run and reported when it changed, and the record
+   * goes once retention has acknowledged the attempt and its last pin is released.
    */
-  private async reviewEndedOnBackend(nodeId: string, id: string): Promise<boolean> {
+  private async sweepRelease(nodeId: string, id: string, state: LocalState): Promise<void> {
+    this.reviewCheckedAt.delete(id);
+    const outcome = await this.cleanupAttempt(id, state);
+    if (outcome === state.requesterCleanup) return;
+    await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
+    await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: outcome })
+      .catch(error => this.deps.logger.warn({ code: 'managed_requester_cleanup_report_failed', error: String((error as Error).message) }, 'requester cleanup could not be reported'));
+    // Retention already acknowledged this attempt and nothing lists it again: with its last pin released, the record goes.
+    if (outcome === 'complete' && state.sourcesPurged) await fs.rm(this.root(id), { recursive: true, force: true });
+  }
+
+  /**
+   * True when the review is parked: `ready` has been answered (the record says `awaiting`) and no decision has been applied here.
+   * The attempt is then not claimable (its lease is NULL on the backend, ruling 18), so nothing renews it and the sweep does not
+   * time it out; its set stays until the backend says the review has ended.
+   */
+  private isParked(state: LocalState): boolean {
+    return state.maskReview?.state === 'awaiting' && state.maskReview.decisionsSha256 === undefined;
+  }
+
+  /**
+   * Asks the backend whether the review this Node holds for an attempt has ended: the attempt is no longer one this Node holds
+   * preparing (a refusal that says so, see ENDED_ATTEMPT_REFUSALS), the review reads expired or closed, or the review is not found
+   * (a 404). The question is asked at most once per `every` milliseconds (REVIEW_CHECK_EVERY_MS, or PARKED_REVIEW_CHECK_EVERY_MS for a
+   * parked review). Any other answer, a refusal that can clear, or no answer at all, is not an end: the set is kept and the
+   * question is asked again later.
+   */
+  private async reviewEndedOnBackend(nodeId: string, id: string, every: number): Promise<boolean> {
     const last = this.reviewCheckedAt.get(id);
-    if (last !== undefined && Date.now() - last < REVIEW_CHECK_EVERY_MS) return false;
+    if (last !== undefined && Date.now() - last < every) return false;
     this.reviewCheckedAt.set(id, Date.now());
     try {
       const view = await this.deps.api.getMaskReview(id, nodeId);
       return view.state === 'expired' || view.state === 'closed';
     } catch (error) {
+      if (error instanceof KubusApiError && error.status === 404) return true;
       const code = bridgeCode(error);
       return code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code);
     }
@@ -570,6 +636,10 @@ export class ManagedRequesterBridge {
     try {
       await this.stamp(attempt.id);
       await this.reopen(attempt.id);
+      // A cancel the artist asked for is carried out first, even when the review reads `closed`: the backend shows `closed` from the
+      // moment a cancel is requested (contract section 8, ruling 19), and an attempt released without its `cancelled` report would
+      // stay cancel-requested on the backend.
+      if (attempt.cancelRequested) return await this.cancel(nodeId, attempt);
       // A review the backend has closed belongs to an attempt that has ended (contract section 7, ruling 9). Nothing is collected,
       // uploaded or applied for it, and nothing is cancelled on the backend either: the attempt is released and the cleanup
       // reported, as for an expired review. Only a preparing attempt holds a review set, so the other states are left alone.
@@ -578,7 +648,6 @@ export class ManagedRequesterBridge {
         await this.releaseEndedReview(nodeId, attempt);
         return;
       }
-      if (attempt.cancelRequested) return await this.cancel(nodeId, attempt);
       if (attempt.state === 'preparing') {
         const prepared = await this.prepare(nodeId, attempt);
         if (!prepared) return;
@@ -608,8 +677,10 @@ export class ManagedRequesterBridge {
       // by the next pass (see failReviewed).
       if (attempt.maskReview?.required === true && isReviewTerminal(error)) {
         const captureId = (await this.readState(attempt.id)).captureId;
+        // A set the backend refuses for its size is named as such (ruling 17); every other terminal review failure is `mask_review_failed`.
+        const reported = (error as { code?: string }).code === 'mask_review_too_large' ? 'mask_review_too_large' : 'mask_review_failed';
         this.deps.logger.warn({ code: 'managed_requester_mask_review_failed', reconstructionId: attempt.id, reason: (error as { code?: string }).code }, 'the mask review cannot be carried on; the attempt fails and its review files are removed');
-        await this.failReviewed(nodeId, attempt, 'mask_review_failed', [], {}, captureId);
+        await this.failReviewed(nodeId, attempt, reported, [], {}, captureId);
         return;
       }
       throw error;
@@ -647,7 +718,9 @@ export class ManagedRequesterBridge {
       throw error;
     }
     // A record that cannot be read is never treated as a new attempt: it names the prepared capture and the unused input
-    // pin, and starting over would orphan both. The file is left in place for review.
+    // pin, and starting over would orphan both. The file is left in place for review. Its run id is unknown, so a worker run an
+    // earlier process left may write review files again after a removal; every later purge removes them again, and the attempt root
+    // goes at retention. That residual is accepted (contract section 8, ruling 25), not fixed.
     try { return JSON.parse(raw) as LocalState; } catch {
       throw Object.assign(new Error('reconstruction_state_unreadable'), { code: 'reconstruction_state_unreadable' });
     }
@@ -849,6 +922,8 @@ export class ManagedRequesterBridge {
     const work = path.join(this.root(attempt.id), `prepare-${attempt.attempt}`);
     await fs.rm(work, { recursive: true, force: true });
     await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    // A run another attempt's record still names is stopped first (see stopOtherRuns).
+    await this.stopOtherRuns(attempt.id);
     // Each run has its own worker job id: the worker refuses a second run of an id that is still active, and a run that
     // outlived its Node is found again through this record.
     const prepareJobId = crypto.randomUUID();
@@ -921,49 +996,89 @@ export class ManagedRequesterBridge {
     // A cancel that arrived while stage A ran is left to the next pass, which cancels the attempt: nothing is decided,
     // applied or offered for an attempt the artist has cancelled.
     if (attempt.cancelRequested) return false;
+    // A review the backend has already decided, applied, expired or closed is answered from its own state, not from the claim's view
+    // of it: the decision is applied here, and an ended review is released.
     const reviewState = attempt.maskReview?.state ?? null;
-    if (state.maskReview!.state === 'awaiting') {
-      if (reviewState === 'decided' || reviewState === 'applied') return this.applyReview(nodeId, attempt);
-      if (reviewState === 'awaiting') {
-        await this.renewWhileAwaiting(nodeId, attempt);
-        return false;
-      }
-      if (reviewState === 'expired' || reviewState === 'closed') return this.releaseEndedReview(nodeId, attempt);
+    if (state.maskReview!.state === 'awaiting' && (reviewState === 'decided' || reviewState === 'applied')) {
+      return this.applyReview(nodeId, attempt);
     }
+    if (state.maskReview!.state === 'awaiting' && (reviewState === 'expired' || reviewState === 'closed')) return this.releaseEndedReview(nodeId, attempt);
     // The first call that puts this set with the backend is made only for an attempt the artist has not cancelled. The flag above was
     // last refreshed by stage A's own reports, so a cancel the backend took after the last of them is asked for here (cancelRequestedNow).
     if (await this.cancelRequestedNow(nodeId, attempt)) return false;
     // The backend refuses a set over its limits (section 3.1) with a 413, and would refuse the same set on every pass. The set is
-    // measured first, so an oversize one fails here, before anything is sent. The contract names no size code, so it is failed as
-    // `mask_review_failed` (ruling 6); the artist sees the generic failure, and the cause is in this Node's log.
+    // measured first, so an oversize one fails here, before anything is sent. It is named `mask_review_too_large` (ruling 17).
     const oversize = await this.reviewOversize(nodeId, id, manifest);
     if (oversize) {
       this.deps.logger.warn({ code: 'managed_requester_mask_review_oversize', reconstructionId: id, limit: oversize }, 'the mask review set is over a backend limit; nothing is sent');
-      await this.failReviewed(nodeId, attempt, 'mask_review_failed', [], {});
+      await this.failReviewed(nodeId, attempt, 'mask_review_too_large', [], {});
       return false;
     }
-    // Not yet with the backend, or the backend has reset the review: the manifest goes up, then what it lacks, then `ready`.
-    const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest })
+    return this.offerReview(nodeId, attempt, manifest);
+  }
+
+  /**
+   * Puts the manifest with the backend and brings the review to `awaiting`, which parks the attempt (ruling 18). The manifest is posted
+   * (the backend answers with the state it holds and the digest it names the set by), what it lacks is uploaded, and `ready` is called.
+   * The answer to the post decides the rest. A set the backend supersedes while it is uploaded (409 SPATIAL_MASK_REVIEW_SET_SUPERSEDED,
+   * ruling 20) is posted again, which is never a failure of the attempt: at most MAX_SUPERSESSIONS_PER_PASS times in one pass; the
+   * next tick carries on after that. Returns false when the pass ends without the attempt being decided or applied.
+   */
+  private async offerReview(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<boolean> {
+    const id = attempt.id;
+    let posted = await this.postManifest(nodeId, attempt, manifest);
+    let supersessions = 0;
+    for (;;) {
+      try {
+        if (posted.state === 'collecting') {
+          // A cancel that stops the uploads or `ready` leaves the state as it is: the next pass cancels the attempt.
+          if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.manifestSha256, posted.missing)))) return false;
+          await this.setMaskReviewState(id, 'uploaded');
+          // A cancel that arrived during the uploads is seen by the check before `ready` (markReviewReady), as one between two uploads is.
+          if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest, posted.manifestSha256)))) return false;
+          await this.setMaskReviewState(id, 'awaiting');
+          return false;
+        }
+        if (posted.state === 'awaiting') {
+          // Already with the artist, but this pass holds the claim (the backend hands a parked attempt back only when it was unparked):
+          // `ready` is idempotent and parks it again, so the attempt is not left on a lease that lapses.
+          if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest, posted.manifestSha256)))) return false;
+          await this.setMaskReviewState(id, 'awaiting');
+          return false;
+        }
+        if (posted.state === 'decided' || posted.state === 'applied') {
+          await this.setMaskReviewState(id, 'awaiting');
+          return this.applyReview(nodeId, attempt);
+        }
+        if (posted.state === 'expired' || posted.state === 'closed') return this.releaseEndedReview(nodeId, attempt);
+        throw Object.assign(new Error('mask_review_state_unexpected'), { code: 'mask_review_state_unexpected' });
+      } catch (error) {
+        if (!isReviewSuperseded(error)) throw error;
+        supersessions += 1;
+        if (supersessions >= MAX_SUPERSESSIONS_PER_PASS) {
+          this.deps.logger.warn({ code: 'managed_requester_mask_review_superseded', reconstructionId: id, supersessions }, 'the backend keeps superseding the review set; the next pass posts it again');
+          return false;
+        }
+        this.deps.logger.debug({ code: 'managed_requester_mask_review_superseded', reconstructionId: id, supersessions }, 'the backend superseded the review set; the manifest is posted again');
+        posted = await this.postManifest(nodeId, attempt, manifest);
+      }
+    }
+  }
+
+  /**
+   * Posts the manifest. The answer names the digest the backend holds the set by, which is kept on this Node (`backendManifestSha256`)
+   * and sent with every image (ruling 20). A post is idempotent for the same manifest: the backend answers with the state it holds.
+   */
+  private async postManifest(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<PostedReview> {
+    const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }>; manifestSha256?: unknown }>(attempt.id, 'mask-review', { nodeId, manifest })
       .catch(error => { throw reviewRefusal(error); });
-    if (posted.state === 'collecting') {
-      // A cancel that stops the uploads or `ready` leaves the state as it is: the next pass cancels the attempt.
-      if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.missing)))) return false;
-      await this.setMaskReviewState(id, 'uploaded');
-      // A cancel that arrived during the uploads is seen by the check before `ready` (markReviewReady), as one between two uploads is.
-      if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest)))) return false;
-      await this.setMaskReviewState(id, 'awaiting');
-      return false;
+    if (typeof posted?.manifestSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(posted.manifestSha256)) {
+      throw Object.assign(new Error('mask_review_state_unexpected'), { code: 'mask_review_state_unexpected' });
     }
-    if (posted.state === 'awaiting') {
-      await this.setMaskReviewState(id, 'awaiting');
-      return false;
-    }
-    if (posted.state === 'decided' || posted.state === 'applied') {
-      await this.setMaskReviewState(id, 'awaiting');
-      return this.applyReview(nodeId, attempt);
-    }
-    if (posted.state === 'expired' || posted.state === 'closed') return this.releaseEndedReview(nodeId, attempt);
-    throw Object.assign(new Error('mask_review_state_unexpected'), { code: 'mask_review_state_unexpected' });
+    const current = await this.readState(attempt.id);
+    if (!current.maskReview) throw Object.assign(new Error('mask_review_state_missing'), { code: 'mask_review_state_missing' });
+    await this.writeState(attempt.id, { ...current, maskReview: { ...current.maskReview, backendManifestSha256: posted.manifestSha256 } });
+    return { state: posted.state, manifestSha256: posted.manifestSha256, missing: posted.missing };
   }
 
   /**
@@ -1066,10 +1181,10 @@ export class ManagedRequesterBridge {
       raw = JSON.parse(await fs.readFile(path.join(reviewDirectory, 'review.json'), 'utf8'));
       manifest = validateReviewManifest(raw);
     } catch {
-      // More regions in one image than the backend takes is the worker's own limit, and is named as such (contract 1.1). More images
-      // than the backend takes is named as an invalid set (the contract's code for it, ruling 6). Any other set that cannot be read
-      // or does not validate is a masking that did not produce its review, so the artist is told the attempt's masking failed.
-      const code = manifestHasTooManyRegions(raw) ? 'mask_review_too_many_regions' : manifestHasTooManyImages(raw) ? 'mask_review_invalid' : 'face_masking_failed';
+      // A set over a backend limit that this Node measures (more images than the backend takes, or more regions in one image) is named
+      // `mask_review_too_large` (ruling 17). The worker refuses its own region limit before this point, with its own code. Any other
+      // set that cannot be read or does not validate is a masking that did not produce its review, so the artist is told that.
+      const code = manifestHasTooManyRegions(raw) || manifestHasTooManyImages(raw) ? 'mask_review_too_large' : 'face_masking_failed';
       this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id, reason: code }, 'the worker did not write a readable review set; the attempt ends');
       await this.failReviewed(nodeId, attempt, code, outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return null;
@@ -1095,9 +1210,10 @@ export class ManagedRequesterBridge {
 
   /**
    * Uploads the review set's files the backend lacks: all of them when it did not say, otherwise the `{ kind, name }` it
-   * listed. The unmasked originals (`review/original/`) are never among them.
+   * listed. The unmasked originals (`review/original/`) are never among them. Every upload names the set by the digest the
+   * backend returned for it (`reviewSet`, ruling 20); a superseded answer is thrown to offerReview, which posts the manifest again.
    */
-  private async uploadReviewImages(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, missing?: Array<{ kind: string; name: string }>): Promise<boolean> {
+  private async uploadReviewImages(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, reviewSet: string, missing?: Array<{ kind: string; name: string }>): Promise<boolean> {
     const expected = expectedReviewUploads(manifest);
     let uploads: ReviewUpload[] = expected;
     if (missing) {
@@ -1116,7 +1232,8 @@ export class ManagedRequesterBridge {
       const bytes = await fs.readFile(path.join(this.root(attempt.id), 'review', upload.relative)).catch(() => {
         throw Object.assign(new Error('mask_review_file_missing'), { code: 'mask_review_file_missing' });
       });
-      await this.deps.api.putMaskReviewImage(attempt.id, upload.kind, upload.name, bytes, nodeId).catch(error => { throw reviewRefusal(error); });
+      await this.deps.api.putMaskReviewImage(attempt.id, upload.kind, upload.name, bytes, nodeId, reviewSet)
+        .catch(error => { throw isReviewSuperseded(error) ? error : reviewRefusal(error); });
     }
     return true;
   }
@@ -1125,7 +1242,7 @@ export class ManagedRequesterBridge {
    * Calls `ready`. A backend that still lacks images refuses with the ones it lacks: they are sent and `ready` is tried
    * again, twice at most; a set still incomplete after that fails the attempt (`mask_review_not_ready`) rather than looping.
    */
-  private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<boolean> {
+  private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, reviewSet: string): Promise<boolean> {
     for (let round = 0; ; round += 1) {
       // `ready` is what offers the set to the artist, so it is not called for an attempt the artist has cancelled since the last
       // report (see cancelRequestedNow). The uploads before a retry are stopped by their own check.
@@ -1139,7 +1256,7 @@ export class ManagedRequesterBridge {
         // Still incomplete after the files it named were sent twice: the backend and this Node disagree about the set, which
         // no third try mends. The attempt is failed (a terminal code, see REVIEW_TERMINAL_CODES).
         if (round >= 2) throw Object.assign(new Error('mask_review_not_ready'), { code: 'mask_review_not_ready' });
-        if (!(await this.uploadReviewImages(nodeId, attempt, manifest, missing as Array<{ kind: string; name: string }>))) return false;
+        if (!(await this.uploadReviewImages(nodeId, attempt, manifest, reviewSet, missing as Array<{ kind: string; name: string }>))) return false;
       }
     }
   }
@@ -1261,21 +1378,11 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * While the artist decides, the lease is renewed (at most once per lease-renewal interval) and nothing else happens: the
-   * decision is picked up from the attempt's own view on a later pass.
-   */
-  private async renewWhileAwaiting(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
-    const last = this.reviewRenewedAt.get(attempt.id);
-    if (last !== undefined && Date.now() - last < (this.deps.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS)) return;
-    await this.progress(nodeId, attempt, 'preparing', 'awaiting_mask_review');
-    this.reviewRenewedAt.set(attempt.id, Date.now());
-  }
-
-  /**
    * One worker prepare run, under its own job id: the id is recorded before the run starts (so a restarted Node can stop it)
    * and forgotten once the run has answered. The lease is renewed for the whole run.
    */
   private async runPrepare(nodeId: string, attempt: ManagedReconstruction, stage: string, run: (jobId: string) => Promise<PrepareOutcome>): Promise<PrepareOutcome> {
+    await this.stopOtherRuns(attempt.id);
     const jobId = crypto.randomUUID();
     await this.writeState(attempt.id, { ...(await this.readState(attempt.id)), prepareJobId: jobId });
     const outcome = await this.withLease(nodeId, attempt, stage, () => run(jobId));
@@ -1765,7 +1872,6 @@ export class ManagedRequesterBridge {
    * more views and cancelled.
    */
   private async finish(nodeId: string, id: string, captureId: string | undefined, job?: RemoteComputeJob): Promise<void> {
-    this.reviewRenewedAt.delete(id);
     this.reviewCheckedAt.delete(id);
     let outcome: CleanupOutcome = 'complete';
     try {

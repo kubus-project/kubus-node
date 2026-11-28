@@ -102,6 +102,11 @@ let readyRefusals: number;
 let refuseManifest: boolean;
 /** How many failure reports the backend refuses (422, as for a code its failure route does not take) before it accepts one. */
 let refuseFailures: number;
+/**
+ * How many of the next image uploads find the set superseded (ruling 20): the backend then holds another set, which a PUT that names
+ * this one refuses with 409 SPATIAL_MASK_REVIEW_SET_SUPERSEDED, and the images it held are gone until the manifest is posted again.
+ */
+let supersessions: number;
 
 function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
   return {
@@ -143,7 +148,7 @@ function reviewRoute(action: string, body: Record<string, unknown>): unknown {
       // A different digest in any state resets the review to collecting (and forgets the images and decisions).
       review = { state: 'collecting', digest, manifest: body.manifest, images: new Map() };
     }
-    return { state: review.state, missing: missingUploads() };
+    return { state: review.state, missing: missingUploads(), manifestSha256: review.digest };
   }
   if (action === 'mask-review/ready') {
     if (review.state === 'awaiting') return { state: 'awaiting' };
@@ -186,9 +191,15 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
       state: review.state ?? 'none', manifestSha256: review.digest ?? undefined,
       ...(review.state === 'decided' || review.state === 'applied' ? { decisions: review.decisions, decisionsSha256: review.decisionsSha256 } : {}),
     })),
-    putMaskReviewImage: vi.fn(async (_id: string, kind: string, name: string, bytes: Buffer) => {
+    putMaskReviewImage: vi.fn(async (_id: string, kind: string, name: string, bytes: Buffer, _nodeId: string, reviewSet: string) => {
       putCount += 1;
       if (failPutAt === putCount) { failPutAt = null; throw new Error('connection reset'); }
+      if (supersessions > 0) {
+        // Another set takes the review's place: the images of this one are gone, and the set named here is no longer held.
+        supersessions -= 1;
+        review = { state: 'collecting', digest: 'f'.repeat(64), manifest: undefined, images: new Map() };
+      }
+      if (reviewSet !== review.digest) throw new KubusApiError('superseded', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_SET_SUPERSEDED' });
       if (review.state !== 'collecting') throw new KubusApiError('state', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_COLLECTING' });
       puts.push({ kind, name, bytes: Buffer.from(bytes) });
       review.images.set(`${kind}/${name}`, Buffer.from(bytes));
@@ -309,6 +320,16 @@ async function untilHeartbeatAt(atLeast: number): Promise<void> {
   }
 }
 
+/**
+ * Stage A runs, the set is uploaded, and `ready` is refused with a server error: the set is held here and the review is NOT parked.
+ * The sweep's window rules then apply to it, as they did before parking existed. Used by the tests of an unparked hold.
+ */
+async function holdUnparked(bridge: ManagedRequesterBridge): Promise<void> {
+  refuseRoute = { action: 'mask-review/ready', status: 500, code: 'SPATIAL_MASK_REVIEW_BUSY' };
+  await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('refused');
+  refuseRoute = null;
+}
+
 beforeEach(async () => {
   dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-mask-review-'));
   sources = new Map([[PHOTO_ID, photo], [CLIP_ID, clip]]);
@@ -321,6 +342,7 @@ beforeEach(async () => {
   readyRefusals = 0;
   refuseManifest = false;
   refuseFailures = 0;
+  supersessions = 0;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
   worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false, sharedRecord: false };
@@ -432,28 +454,38 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
   });
 
-  test('while the artist decides, each pass renews the lease only once in four minutes and does nothing else', async () => {
-    const { bridge, prepare } = makeHarness();
-    await bridge.advance(nodeId, reviewAttempt());
-    const before = prepare.mock.calls.length;
-    await bridge.advance(nodeId, reviewAttempt());
-    await bridge.advance(nodeId, reviewAttempt());
-    await bridge.advance(nodeId, reviewAttempt());
-    expect(calls.filter(call => call.action === 'progress' && call.body.stage === 'awaiting_mask_review')).toHaveLength(1);
-    expect(prepare.mock.calls.length).toBe(before);
-    expect(calls.filter(call => call.action === 'mask-review')).toHaveLength(1);
-  });
-
-  test('while the artist decides, the passes inside the renewal window make no backend call at all', async () => {
-    const { bridge } = makeHarness();
-    await bridge.advance(nodeId, reviewAttempt());
-    // The first pass that waits renews the lease once (see the test above); the passes after it, inside the window, ask nothing,
-    // so the cancel checks added before the review is first sent do not run while the artist decides.
+  test('once ready answers awaiting the attempt is parked: nothing renews its lease or reports a stage while the artist decides', async () => {
+    // Contract section 8, ruling 18: the Node records the answer and moves on. No lease renewal is sent for a waiting attempt, and
+    // no stage A or B run starts; the sweep between claims asks the backend, and only that (the next test).
+    const { bridge, prepare, api } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     const before = calls.length;
-    await bridge.advance(nodeId, reviewAttempt());
-    await bridge.advance(nodeId, reviewAttempt());
+    await bridge.sweep(nodeId);
+    await bridge.sweep(nodeId);
     expect(calls.length).toBe(before);
+    expect(calls.some(call => call.action === 'progress' && call.body.stage === 'awaiting_mask_review')).toBe(false);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(api.getMaskReview).toHaveBeenCalledTimes(1);
+  });
+
+  test('a parked review is asked about at most every ten minutes, and the sweeps in between ask nothing', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { bridge, api } = makeHarness();
+      await bridge.advance(nodeId, reviewAttempt());
+      await bridge.sweep(nodeId);
+      expect(api.getMaskReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 9 * 60_000);
+      await bridge.sweep(nodeId);
+      expect(api.getMaskReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 60_000);
+      await bridge.sweep(nodeId);
+      expect(api.getMaskReview).toHaveBeenCalledTimes(2);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('a cancel while awaiting removes the review set and the stage directories, and the cleanup is reported complete', async () => {
@@ -549,10 +581,10 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const claimed = reviewAttempt();
     const realPut = api.putMaskReviewImage.getMockImplementation()!;
     let sent = 0;
-    api.putMaskReviewImage.mockImplementation(async (id: string, kind: string, name: string, bytes: Buffer) => {
+    api.putMaskReviewImage.mockImplementation(async (id: string, kind: string, name: string, bytes: Buffer, nodeId: string, reviewSet: string) => {
       sent += 1;
       if (sent === EXPECTED_UPLOADS.length) claimed.cancelRequested = true;
-      return realPut(id, kind, name, bytes);
+      return realPut(id, kind, name, bytes, nodeId, reviewSet);
     });
     await bridge.advance(nodeId, claimed);
     expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
@@ -568,10 +600,10 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const { bridge, api } = makeHarness();
     const claimed = reviewAttempt();
     const realPut = api.putMaskReviewImage.getMockImplementation()!;
-    api.putMaskReviewImage.mockImplementationOnce(async (id: string, kind: string, name: string, bytes: Buffer) => {
+    api.putMaskReviewImage.mockImplementationOnce(async (id: string, kind: string, name: string, bytes: Buffer, nodeId: string, reviewSet: string) => {
       // The artist cancels while the first image is sent; the pass holds this same attempt object.
       claimed.cancelRequested = true;
-      return realPut(id, kind, name, bytes);
+      return realPut(id, kind, name, bytes, nodeId, reviewSet);
     });
     await bridge.advance(nodeId, claimed);
     expect(puts).toHaveLength(1);
@@ -591,10 +623,10 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const { bridge, api } = makeHarness();
     const realPut = api.putMaskReviewImage.getMockImplementation()!;
     let sent = 0;
-    api.putMaskReviewImage.mockImplementation(async (id: string, kind: string, name: string, bytes: Buffer) => {
+    api.putMaskReviewImage.mockImplementation(async (id: string, kind: string, name: string, bytes: Buffer, nodeId: string, reviewSet: string) => {
       sent += 1;
       if (sent === EXPECTED_UPLOADS.length) cancelNow = true;
-      return realPut(id, kind, name, bytes);
+      return realPut(id, kind, name, bytes, nodeId, reviewSet);
     });
     await bridge.advance(nodeId, reviewAttempt());
     expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
@@ -730,12 +762,13 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('a closed review on an attempt the artist cancelled is not cancelled on the backend a second time', async () => {
-    // Defensive, as the test above: the claim does not carry a closed review today.
+  test('a cancel the artist requested reads closed on the backend (ruling 19), and is still carried out: cancelled once, the review removed', async () => {
+    // Ruling 19 makes the review `closed` from the moment a cancel is requested, while the attempt is still preparing. The cancel is
+    // carried out first, so the backend hears `cancelled` (an attempt released without it stays cancel-requested).
     await makeHarness().bridge.advance(nodeId, reviewAttempt());
     calls.length = 0;
     await makeHarness().bridge.advance(nodeId, reviewAttempt({ cancelRequested: true, maskReview: { required: true, state: 'closed' } }));
-    expect(actions()).not.toContain('cancelled');
+    expect(actions().filter(action => action === 'cancelled')).toHaveLength(1);
     expect(actions()).not.toContain('compute-job/cancel');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
@@ -755,13 +788,13 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test.each<[string, 'put' | 'ready' | 'applied', number, string]>([
-    ['an image the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_IMAGE_TOO_LARGE'],
-    ['the review set the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_TOO_LARGE'],
-    ['an image of a review the backend no longer has (404)', 'put', 404, 'SPATIAL_MASK_REVIEW_NOT_FOUND'],
-    ['a ready call the backend refuses in its state (409)', 'ready', 409, 'SPATIAL_MASK_REVIEW_STATE_INVALID'],
-    ['an applied call the backend refuses for its digest (409)', 'applied', 409, 'SPATIAL_MASK_REVIEW_DECISIONS_MISMATCH'],
-  ])('%s fails the attempt once, and its review files are removed without a second request', async (_label, route, status, code) => {
+  test.each<[string, 'put' | 'ready' | 'applied', number, string, string]>([
+    ['an image the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_IMAGE_TOO_LARGE', 'mask_review_too_large'],
+    ['the review set the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_TOO_LARGE', 'mask_review_too_large'],
+    ['an image of a review the backend no longer has (404)', 'put', 404, 'SPATIAL_MASK_REVIEW_NOT_FOUND', 'mask_review_failed'],
+    ['a ready call the backend refuses in its state (409)', 'ready', 409, 'SPATIAL_MASK_REVIEW_STATE_INVALID', 'mask_review_failed'],
+    ['an applied call the backend refuses for its digest (409)', 'applied', 409, 'SPATIAL_MASK_REVIEW_DECISIONS_MISMATCH', 'mask_review_failed'],
+  ])('%s fails the attempt once as %s, and its review files are removed without a second request', async (_label, route, status, code, reported) => {
     const { bridge, api } = makeHarness();
     if (route === 'put') api.putMaskReviewImage.mockRejectedValueOnce(new KubusApiError('refused', status, { success: false, code }));
     else refuseRoute = { action: route === 'ready' ? 'mask-review/ready' : 'mask-review/applied', status, code };
@@ -773,7 +806,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const sent = route === 'put' ? 'mask-review' : route === 'ready' ? 'mask-review/ready' : 'mask-review/applied';
     if (route === 'put') expect(api.putMaskReviewImage).toHaveBeenCalledTimes(1);
     else expect(actions().filter(action => action === sent)).toHaveLength(1);
-    expect(failures).toEqual(['mask_review_failed']);
+    expect(failures).toEqual([reported]);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
@@ -784,7 +817,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const { bridge } = makeHarness();
     refuseRoute = { action: 'mask-review', status: 413, code: 'SPATIAL_MASK_REVIEW_MANIFEST_TOO_LARGE' };
     await bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['mask_review_failed']);
+    expect(failures).toEqual(['mask_review_too_large']);
     expect(actions().filter(action => action === 'mask-review')).toHaveLength(1);
     expect(puts).toHaveLength(0);
     expect(actions()).not.toContain('mask-review/ready');
@@ -800,11 +833,11 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'review'))).toBe(true);
   });
 
-  test('a review set with an image over the backend limit of 1 MiB is refused before anything is sent', async () => {
+  test('a review set with an image over the backend limit of 1 MiB is refused before anything is sent, as too large', async () => {
     const { bridge } = makeHarness();
     worker.oversizeThumb = true;
     await bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['mask_review_failed']);
+    expect(failures).toEqual(['mask_review_too_large']);
     expect(actions()).not.toContain('mask-review');
     expect(puts).toHaveLength(0);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -812,21 +845,21 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('a manifest whose request body is over the backend limit of 2 MiB is refused before anything is sent', async () => {
+  test('a manifest whose request body is over the backend limit of 2 MiB is refused before anything is sent, as too large', async () => {
     const { bridge } = makeHarness();
     worker.oversizeManifest = true;
     await bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['mask_review_failed']);
+    expect(failures).toEqual(['mask_review_too_large']);
     expect(actions()).not.toContain('mask-review');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('a manifest with more than 1,200 images is named as an invalid set, and nothing is sent', async () => {
+  test('a manifest with more than 1,200 images is named as too large, and nothing is sent', async () => {
     const { bridge } = makeHarness();
     worker.manyImages = true;
     await bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['mask_review_invalid']);
+    expect(failures).toEqual(['mask_review_too_large']);
     expect(actions()).not.toContain('mask-review');
     expect(puts).toHaveLength(0);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -907,9 +940,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(review.state).toBe('awaiting');
   });
 
-  test('a sweep leaves an attempt nobody advances alone until it has been idle past the abandonment window', async () => {
+  test('a sweep leaves an unparked attempt nobody advances alone until it has been idle past the abandonment window', async () => {
     const first = makeHarness();
-    await first.bridge.advance(nodeId, reviewAttempt());
+    await holdUnparked(first.bridge);
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const second = makeHarness();
@@ -926,13 +959,14 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('an attempt holding a review set that nobody advances is swept after two hours, not after six hours', async () => {
+  test('an unparked attempt holding a review set that nobody advances is swept after two hours, not after six hours', async () => {
     // The backend fails an attempt an hour after its lease lapses and never hands it out again, so the sweep is what releases
-    // the unmasked originals. The window is that hour plus the lease, not the six hours of an ordinary attempt.
+    // the unmasked originals. The window is that hour plus the lease, not the six hours of an ordinary attempt. (A parked review is
+    // not on this window at all: see the parked tests.)
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const first = makeHarness();
-      await first.bridge.advance(nodeId, reviewAttempt());
+      await holdUnparked(first.bridge);
       const second = makeHarness();
       vi.setSystemTime(Date.now() + 119 * 60_000);
       await second.bridge.sweep(nodeId);
@@ -954,16 +988,17 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const first = makeHarness();
-      await first.bridge.advance(nodeId, reviewAttempt());
+      await holdUnparked(first.bridge);
       vi.setSystemTime(Date.now() + 35 * 60_000);
       const second = makeHarness();
       second.api.claimReconstruction.mockResolvedValueOnce(reviewAttempt());
       await second.bridge.tick();
       expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
       expect(calls.some(call => call.action === 'cleanup')).toBe(false);
-      // Resumed at the review that is waiting, not made again: stage A ran once, and the lease was renewed.
+      // Resumed at the review that is held, not made again: stage A ran once, and the set is offered (ready) and parked.
       expect(runs).toHaveLength(1);
-      expect(calls.some(call => call.action === 'progress' && call.body.stage === 'awaiting_mask_review')).toBe(true);
+      expect(calls.some(call => call.action === 'mask-review/ready')).toBe(true);
+      expect(review.state).toBe('awaiting');
     } finally {
       vi.useRealTimers();
     }
@@ -1106,7 +1141,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
       const second = makeHarness();
       await second.bridge.advance(nodeId, reviewAttempt());
       expect((await readRecord()).requesterCleanup).toBeUndefined();
-      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      // The set is parked again (ready answers awaiting). The backend then ends the review, and the sweep reads the record as live.
+      second.api.getMaskReview.mockResolvedValueOnce({ state: 'expired', manifestSha256: 'a'.repeat(64) });
+      vi.setSystemTime(Date.now() + 10 * 60_000);
       await second.bridge.sweep(nodeId);
       expect(await exists(path.join(root(), 'review'))).toBe(false);
       expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
@@ -1152,10 +1189,10 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('a sweep the backend answers with the review still open keeps the set, and asks again no more often than every five minutes', async () => {
+  test('an unparked hold the backend answers with the review still open keeps the set, and is asked again no more often than every five minutes', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      await holdUnparked(makeHarness().bridge);
       const second = makeHarness();
       vi.setSystemTime(Date.now() + 30 * 60_000);
       await second.bridge.sweep(nodeId);
@@ -1164,6 +1201,27 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
       await second.bridge.sweep(nodeId);
       expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
       vi.setSystemTime(Date.now() + 5 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(2);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a sweep the backend answers with the parked review still open keeps the set, and asks again no more often than every ten minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 9 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 60_000);
       await second.bridge.sweep(nodeId);
       expect(second.api.getMaskReview).toHaveBeenCalledTimes(2);
       expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
@@ -1192,10 +1250,10 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('a sweep does not ask the backend about an attempt this Node advanced a few minutes ago', async () => {
+  test('a sweep does not ask the backend about an unparked attempt this Node advanced a few minutes ago', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      await holdUnparked(makeHarness().bridge);
       const second = makeHarness();
       vi.setSystemTime(Date.now() + 10 * 60_000);
       await second.bridge.sweep(nodeId);
@@ -1262,11 +1320,13 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'review'))).toBe(false);
   });
 
-  test('a set with more than 64 regions in one image fails as too many regions, not as masking that did not run, and nothing is sent', async () => {
+  test('a set with more than 64 regions in one image is named as too large, not as masking that did not run, and nothing is sent', async () => {
+    // The worker refuses its own region limit with its own code (see the worker's tests). A set the Node measures over the backend's
+    // limit, here one the worker let through, is named as too large (contract section 8, ruling 17).
     const { bridge } = makeHarness();
     worker.manyRegions = true;
     await bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['mask_review_too_many_regions']);
+    expect(failures).toEqual(['mask_review_too_large']);
     expect(actions()).not.toContain('mask-review');
     expect(puts).toHaveLength(0);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -1297,9 +1357,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId]);
   });
 
-  test('a sweep of an attempt nobody advances removes the review files and reports the cleanup complete', async () => {
+  test('a sweep of an unparked attempt nobody advances removes the review files and reports the cleanup complete', async () => {
     const first = makeHarness();
-    await first.bridge.advance(nodeId, reviewAttempt());
+    await holdUnparked(first.bridge);
     const second = makeHarness({ abandonedAfterMs: -1 });
     await second.bridge.sweep(nodeId);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -1537,6 +1597,68 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 });
 
+describe('mask review: the set the backend names (contract section 8, ruling 20)', () => {
+  test('every image is sent naming the digest the backend returned when the set was posted', async () => {
+    const { bridge, api } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(api.putMaskReviewImage).toHaveBeenCalledTimes(EXPECTED_UPLOADS.length);
+    const named = api.putMaskReviewImage.mock.calls.map(call => call[5]);
+    expect(review.digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(new Set(named)).toEqual(new Set([review.digest]));
+  });
+
+  test('a superseded set is posted again, what it lacks is sent, and nothing fails', async () => {
+    supersessions = 1;
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    // The first upload found another set in place; the manifest was posted a second time and the whole set went up under it.
+    expect(actions().filter(action => action === 'mask-review')).toHaveLength(2);
+    expect(failures).toEqual([]);
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+    expect(review.state).toBe('awaiting');
+    expect(runs).toHaveLength(1);
+  });
+
+  test('a set superseded twice in one pass is posted three times and still reaches awaiting in that pass', async () => {
+    supersessions = 2;
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(actions().filter(action => action === 'mask-review')).toHaveLength(3);
+    expect(failures).toEqual([]);
+    expect(review.state).toBe('awaiting');
+  });
+
+  test('the third supersession in one pass leaves the set to the next tick, which posts it again and parks it', async () => {
+    supersessions = 3;
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    // The post, then two posts after a supersession each: the third supersession ends the pass without another post.
+    expect(actions().filter(action => action === 'mask-review')).toHaveLength(3);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(review.state).toBe('collecting');
+    expect(failures).toEqual([]);
+    expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('awaiting');
+    expect(failures).toEqual([]);
+    expect(runs).toHaveLength(1);
+  });
+
+  test('a claim that hands back a review the backend already holds as awaiting parks it again, with ready and no upload or run', async () => {
+    await makeHarness().bridge.advance(nodeId, reviewAttempt());
+    const uploaded = puts.length;
+    calls.length = 0;
+    const { bridge, api, prepare } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(prepare).not.toHaveBeenCalled();
+    expect(api.putMaskReviewImage).not.toHaveBeenCalled();
+    expect(puts).toHaveLength(uploaded);
+    expect(actions()).toEqual(expect.arrayContaining(['mask-review', 'mask-review/ready']));
+    expect(actions()).not.toContain('failure');
+    expect(review.state).toBe('awaiting');
+  });
+});
+
 describe('mask review: the requester side of the worker', () => {
   const health = (extra: Record<string, unknown> = {}) => ({ status: 'ready', inputModes: ['source_set', 'reviewed_set'], faceMasking: true, workerInstanceId: 'w1', maskReview: 1, ...extra });
   const masking = { photos: true, video: true };
@@ -1644,10 +1766,13 @@ describe('mask review: the backend calls', () => {
       return new Response(JSON.stringify({ success: true, data: { state: 'decided', decisionsSha256: 'a'.repeat(64) } }));
     }) as typeof fetch);
     const bytes = Buffer.from('crop bytes');
-    await expect(api.putMaskReviewImage(reconstructionId, 'crop', 'photo_00000.0', bytes, nodeId)).resolves.toEqual({ state: 'collecting' });
+    const reviewSet = 'e'.repeat(64);
+    await expect(api.putMaskReviewImage(reconstructionId, 'crop', 'photo_00000.0', bytes, nodeId, reviewSet)).resolves.toEqual({ state: 'collecting' });
     expect(seen[0]!.url).toBe(`http://backend/api/spatial/reconstruction-bridge/${reconstructionId}/mask-review/images/crop/photo_00000.0?nodeId=${nodeId}`);
     expect(seen[0]!.method).toBe('PUT');
     expect(seen[0]!.headers['X-Kubus-Sha256']).toBe(sha(bytes));
+    // The set the image belongs to is named on every upload (contract section 8, ruling 20).
+    expect(seen[0]!.headers['X-Kubus-Review-Set']).toBe(reviewSet);
     expect(seen[0]!.headers['Content-Type']).toBe('application/octet-stream');
     expect(Buffer.from(seen[0]!.body!).equals(bytes)).toBe(true);
     await expect(api.getMaskReview(reconstructionId, nodeId)).resolves.toMatchObject({ state: 'decided' });
