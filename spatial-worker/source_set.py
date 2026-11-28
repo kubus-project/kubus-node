@@ -143,6 +143,8 @@ def prepare_source_set(
             except FaceMaskingError:
                 (images / name).unlink(missing_ok=True)
                 raise
+            except WorkerError:
+                raise  # a review copy that could not be written: the photo was fine, so it is not counted as unreadable
             except Exception:  # decoder errors come in many types
                 (images / name).unlink(missing_ok=True)
                 entry["reason"] = "unreadable"
