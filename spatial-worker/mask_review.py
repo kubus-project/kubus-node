@@ -5,7 +5,7 @@ the job's output directory:
 
     review/review.json                 the manifest: every image, its input file, its size and its regions
     review/original/<name>.jpg         every image, unmasked, upright, sRGB, at the dataset's size (never leaves the Node)
-    review/thumb/<name>.jpg            every image as it will be sent: the masked copy, long side 1024
+    review/thumb/<name>.jpg            every image with every region blurred (the "Blurred" view), long side 1024
     review/thumb-original/<name>.jpg   the images with regions, unmasked, long side 1024
     review/crop/<name>.<index>.jpg     one per region: the unmasked region with a margin, long side 512
 
@@ -190,6 +190,27 @@ def copy_original(source: pathlib.Path, target: pathlib.Path) -> None:
     _save_private(image, target, 95, **({"exif": exif} if exif else {}))
 
 
+def _blurred(masked: Any, original: Any, flagged: list) -> Any:
+    """The dataset copy with every flagged region filled as well.
+
+    Stage A fills the masked regions and leaves a flagged one clear for a look, so the copy still shows that face. The
+    review's thumbnail is the "Blurred" view, and it must blur every region whatever the artist decides about the flagged
+    one, so each flagged box is filled here from the unmasked original with the flat fill stage B uses for a box it masks.
+    """
+    if not flagged:
+        return masked
+    import numpy as np
+    from PIL import Image
+
+    from face_mask import fill_regions
+
+    filled = fill_regions(np.asarray(original), flagged)
+    out = np.asarray(masked).copy()
+    for x0, y0, x1, y1 in flagged:
+        out[y0:y1, x0:x1] = filled[y0:y1, x0:x1]
+    return Image.fromarray(out)
+
+
 def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, original_path: pathlib.Path, regions: list) -> None:
     """The thumbnails and crops of one image, from its masked dataset copy and its unmasked review original."""
     from PIL import Image
@@ -202,7 +223,8 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, 
         # Stage A wrote both files in the same run, so this is a worker fault, not something the artist did.
         raise WorkerError("prepared_dataset_invalid", "The review original does not match its dataset image", 500)
     width, height = original.size
-    _save_private(_resized(masked, THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", 80)
+    flagged = [pixel_box(region["box"], width, height) for region in regions if region["kind"] == "flagged"]
+    _save_private(_resized(_blurred(masked, original, flagged), THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", 80)
     if regions:
         _save_private(_resized(original, THUMB_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", 80)
     for region in regions:
