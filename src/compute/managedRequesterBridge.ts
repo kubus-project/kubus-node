@@ -281,8 +281,10 @@ function isReviewTerminal(error: unknown): boolean {
  * (401 and 403 are authentication, 408 and 429 are timeouts and rate limits). That covers a 413 (a file or the set too large),
  * a 404 (the review is gone), a 409 (a state or digest that does not match) and a 422 (content refused). It is terminal, so
  * the attempt fails with its review files removed instead of every pass repeating the same request. Two refusals are not
- * review refusals and are returned as they are: a cancel (advance answers it) and an attempt this Node no longer holds
- * (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost; the sweep releases what is held). 5xx and network errors stay retryable.
+ * review refusals and are returned as they are: a cancel (advance answers it) and the ended-attempt refusals (ENDED_ATTEMPT_REFUSALS):
+ * the attempt is no longer preparing (`SPATIAL_RECONSTRUCTION_STATE_INVALID`, the backend has failed or cancelled it) or this Node no
+ * longer holds it (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost). Neither is a failure of the review, so no failure is
+ * reported and nothing is stored as one; the sweep releases what is held (see reviewEndedOnBackend). 5xx and network errors stay retryable.
  *
  * A 413 is named `mask_review_too_large` (contract section 8, ruling 17), so the artist is told the set is too big rather than
  * that the review failed. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
@@ -291,7 +293,7 @@ function reviewRefusal(error: unknown): unknown {
   if (!(error instanceof KubusApiError)) return error;
   const clearsOnItsOwn = error.status < 400 || error.status >= 500 || error.status === 401 || error.status === 403 || error.status === 408 || error.status === 429;
   const backendCode = bridgeCode(error);
-  if (clearsOnItsOwn || backendCode === 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED' || backendCode === 'SPATIAL_RECONSTRUCTION_NOT_FOUND') return error;
+  if (clearsOnItsOwn || backendCode === 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED' || (backendCode !== undefined && ENDED_ATTEMPT_REFUSALS.has(backendCode))) return error;
   if (error.status === 413) return Object.assign(new Error('mask_review_too_large'), { code: 'mask_review_too_large', backendCode, status: 413 });
   return Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode, status: error.status });
 }

@@ -833,6 +833,47 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'review'))).toBe(true);
   });
 
+  test.each<[string, 'put' | 'ready' | 'applied']>([
+    ['an image upload', 'put'],
+    ['a ready call', 'ready'],
+    ['an applied call', 'applied'],
+  ])('%s that the backend refuses because it has ended the attempt (SPATIAL_RECONSTRUCTION_STATE_INVALID) is not a review refusal: nothing is reported or stored as failed, and the sweep releases the set once the backend says it ended', async (_label, route) => {
+    // The backend's state rule for a review write (its attempt is no longer preparing) is an ended attempt, not a failure of the review. Such a
+    // refusal is passed through as the ended-attempt refusal it is, so the attempt is not reported as `mask_review_refused` and no failure is kept.
+    // The review files stay for the sweep, which asks the backend (see the sweep's ended check), and the sweep releases them.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const ended = { success: false, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' };
+      const { bridge, api } = makeHarness();
+      if (route === 'put') api.putMaskReviewImage.mockRejectedValueOnce(new KubusApiError('ended', 409, ended));
+      else if (route === 'ready') refuseRoute = { action: 'mask-review/ready', status: 409, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' };
+      else {
+        await bridge.advance(nodeId, reviewAttempt());
+        decide(decisionsFixture());
+        refuseRoute = { action: 'mask-review/applied', status: 409, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' };
+      }
+      // The refusal reaches the caller as the backend gave it (a 409 with the ended-attempt code), not as a review refusal.
+      await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toMatchObject({ status: 409, details: { code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' } });
+      refuseRoute = null;
+      expect(failures).toEqual([]);
+      expect(actions()).not.toContain('failure');
+      expect((await readRecord()).reviewFailure).toBeUndefined();
+      expect(await exists(path.join(root(), 'review'))).toBe(route !== 'applied');
+      // The backend's review reads closed for the ended attempt: the sweep, asked once, releases what this Node holds.
+      const second = makeHarness();
+      second.api.getMaskReview.mockResolvedValueOnce({ state: 'closed', manifestSha256: 'a'.repeat(64) });
+      vi.setSystemTime(Date.now() + 20 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+      expect(failures).toEqual([]);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a review set with an image over the backend limit of 1 MiB is refused before anything is sent, as too large', async () => {
     const { bridge } = makeHarness();
     worker.oversizeThumb = true;
