@@ -276,6 +276,41 @@ class ServerGateTests(unittest.TestCase):
         self.assertEqual(result["provenance"]["photos"]["maskedReview"][0], {"weakExcluded": 0, "largeBelowCertain": 1})
         self.assertEqual(result["provenance"]["faceMasking"]["photos"]["needsLook"]["images"], 30)
 
+    def test_a_collect_that_does_not_finish_leaves_no_unmasked_review_set(self):
+        from unittest import mock
+
+        import source_set as ss
+        import video_pipeline as vp
+        from test_mask_review import FLAGGED, MASKED, FlaggingMasker
+        from test_photo_pipeline import FakeColmap, fake_convert, first_n, write_jpeg
+
+        root = pathlib.Path(self.temp.name) / "collect"
+        capture, output = root / "capture", root / "output"
+        (capture / "photos").mkdir(parents=True)
+        for index in range(30):
+            write_jpeg(capture / "photos" / f"IMG_{index + 1}.jpg", seed=index)
+        real_prepare = ss.prepare_source_set
+
+        def collecting(colmap):
+            # The real stage A with the fake masker and the fake COLMAP, so the detector's weights are not needed.
+            def prepare(runner, capture_dir, work, progress, mask=True, review_dir=None):
+                return real_prepare(colmap, capture_dir, work, progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
+                                    convert=fake_convert(first_n(10_000)), mask=mask, review_dir=review_dir)
+            return prepare
+
+        progress = lambda stage, detail: None
+        # Pose solving fails after every unmasked original is written: the review set must not stay on this host.
+        with mock.patch.object(self.server, "prepare_source_set", collecting(FakeColmap(fail_stage="exhaustive_matcher"))):
+            with self.assertRaises(vp.WorkerError) as raised:
+                self.server.prepare_only(None, capture, output, progress, mask=True, review_dir=output / "review")
+        self.assertEqual(raised.exception.code, "sfm_failed")
+        self.assertFalse((output / "review").exists())
+        # A finished collect keeps its review set for the Node to take.
+        with mock.patch.object(self.server, "prepare_source_set", collecting(FakeColmap())):
+            self.server.prepare_only(None, capture, output, progress, mask=True, review_dir=output / "review")
+        self.assertTrue((output / "review" / "review.json").is_file())
+        self.assertTrue((output / "review" / "original" / "photo_00000.jpg").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
