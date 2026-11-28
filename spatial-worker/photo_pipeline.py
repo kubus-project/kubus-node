@@ -92,11 +92,20 @@ def _text(value: Any) -> str:
     return str(value).strip().strip("\x00")[:60] if value is not None else ""
 
 
-def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int = PHOTO_MAX_LONG_SIDE, masker: FaceMasker | None = None) -> dict:
+def prepare_photo(
+    source: pathlib.Path,
+    target: pathlib.Path,
+    max_long_side: int = PHOTO_MAX_LONG_SIDE,
+    masker: FaceMasker | None = None,
+    original: pathlib.Path | None = None,
+) -> dict:
     """Decode `source`, bake its EXIF orientation, mask faces when asked to, downscale, and write a clean JPEG to `target`.
 
     Masking runs on the full-resolution upright pixels, before the downscale, so no unmasked pixel is ever
     written to the job's image folder. A masking failure is an error, never a skipped image.
+
+    With `original` (the mask review's private copy, never the dataset) the unmasked pixels are written there, at the
+    same size as `target` (the same downscale, the same EXIF) and JPEG quality 95.
     """
     from PIL import Image, ImageOps  # present in the worker image; imported lazily so the module imports anywhere
 
@@ -115,6 +124,7 @@ def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int
         image, _ = to_srgb(upright.convert("RGB"), icc)  # a Display P3 photo is read as sRGB by everything downstream
     regions = 0
     review: dict = {}
+    unmasked = image  # kept (never written to the dataset) for the review's original, when one is asked for
     if masker is not None:
         import numpy as np
 
@@ -125,8 +135,9 @@ def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int
         image = Image.fromarray(masked)
     width, height = image.size
     factor = min(1.0, max_long_side / max(width, height))
-    if factor < 1.0:
-        image = image.resize((max(1, round(width * factor)), max(1, round(height * factor))), Image.LANCZOS)
+    size = (max(1, round(width * factor)), max(1, round(height * factor))) if factor < 1.0 else None
+    if size is not None:
+        image = image.resize(size, Image.LANCZOS)
     clean = Image.Exif()
     if make:
         clean[TAG_MAKE] = make
@@ -139,7 +150,11 @@ def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int
         prior[TAG_FOCAL_LENGTH_35] = int(focal35)
     if prior:
         clean[TAG_EXIF_IFD] = prior  # assigned whole: Pillow drops a sub-IFD edited in place
-    image.save(target, "JPEG", quality=95, exif=clean.tobytes())
+    exif_bytes = clean.tobytes()
+    image.save(target, "JPEG", quality=95, exif=exif_bytes)
+    if original is not None:
+        # The same downscale as the masked copy, applied to the unmasked upright pixels.
+        (unmasked.resize(size, Image.LANCZOS) if size is not None else unmasked).save(original, "JPEG", quality=95, exif=exif_bytes)
     return {
         "width": image.size[0], "height": image.size[1],
         "sourceWidth": width, "sourceHeight": height,
