@@ -2146,3 +2146,39 @@ describe('mask review: the pure helpers', () => {
     ]);
   });
 });
+
+describe('mask review: provider codes on a reviewed attempt are reported as they are', () => {
+  // Ruling 29 (b): the codes from after the review (provider and delivery codes) pass through unchanged on a reviewed attempt, exactly as on an
+  // unreviewed one. The reviewed route maps only the worker's codes (reviewedRouteCode), and only the review's own reasons go to mask_review_failed.
+  test('a provider loss that ends a reviewed attempt is reported as no_provider_completed, not as a review failure', async () => {
+    const { bridge, api } = makeHarness();
+    // Two earlier losses, one provider each: the third loss ends the attempt.
+    await fs.mkdir(root(), { recursive: true });
+    await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify({
+      excludedProviders: ['99999999-9999-4999-8999-999999999991', '99999999-9999-4999-8999-999999999992'],
+      providerLosses: [
+        { jobId: '77777777-7777-4777-8777-777777777771', providerNodeId: '99999999-9999-4999-8999-999999999991', at: new Date().toISOString() },
+        { jobId: '77777777-7777-4777-8777-777777777772', providerNodeId: '99999999-9999-4999-8999-999999999992', at: new Date().toISOString() },
+      ],
+    }));
+    api.getReconstructionComputeJob.mockResolvedValueOnce({ ...job(), state: 'FAILED' });
+    await bridge.advance(nodeId, reviewAttempt({ state: 'processing', computeJobId: jobId }));
+    expect(failures).toEqual(['no_provider_completed']);
+    expect(await readRecord()).not.toHaveProperty('reviewFailure');
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test.each<[string, unknown]>([
+    // No commitment at all: the output is not one the requester can import.
+    ['provider_output_invalid', undefined],
+    // The legacy raw archive with no mobile variant: rejected as outdated.
+    ['provider_output_outdated', { payload: { privateOutput: { blobs: [{ role: 'manifest' }, { role: 'spatial_archive' }] } } }],
+  ])('a completed provider job whose output the requester does not import is reported as %s, not as a review failure', async (code, providerReceipt) => {
+    const { bridge, api } = makeHarness();
+    api.getReconstructionComputeJob.mockResolvedValueOnce({ ...job(), state: 'COMPLETED', providerReceipt } as RemoteComputeJob);
+    await bridge.advance(nodeId, reviewAttempt({ state: 'importing', computeJobId: jobId }));
+    expect(failures).toEqual([code]);
+    expect(await readRecord()).not.toHaveProperty('reviewFailure');
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+});
