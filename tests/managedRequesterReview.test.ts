@@ -63,6 +63,10 @@ let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutpu
 let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean };
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
 let failures: string[];
+/** How many `ready` calls the backend refuses as incomplete, naming a crop it lacks, before it accepts them. */
+let readyRefusals: number;
+/** Whether the backend refuses the manifest as too large (422). */
+let refuseManifest: boolean;
 
 function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
   return {
@@ -97,6 +101,7 @@ function missingUploads(): Array<{ kind: string; name: string }> {
 /** The backend's review routes (section 3.2), with the state rules the bridge depends on. */
 function reviewRoute(action: string, body: Record<string, unknown>): unknown {
   if (action === 'mask-review') {
+    if (refuseManifest) throw new KubusApiError('too many images', 422, { success: false, code: 'SPATIAL_MASK_REVIEW_TOO_MANY_IMAGES' });
     const digest = canonicalSha256(body.manifest);
     if (review.digest !== digest) {
       // A different digest in any state resets the review to collecting (and forgets the images and decisions).
@@ -106,6 +111,10 @@ function reviewRoute(action: string, body: Record<string, unknown>): unknown {
   }
   if (action === 'mask-review/ready') {
     if (review.state === 'awaiting') return { state: 'awaiting' };
+    if (readyRefusals > 0) {
+      readyRefusals -= 1;
+      throw new KubusApiError('incomplete', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_INCOMPLETE', missing: [{ kind: 'crop', name: 'photo_00000.0' }] });
+    }
     const lacking = missingUploads();
     if (lacking.length) throw new KubusApiError('incomplete', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_INCOMPLETE', missing: lacking });
     review.state = 'awaiting';
@@ -230,6 +239,8 @@ beforeEach(async () => {
   failPutAt = null;
   failNextApplied = false;
   failures = [];
+  readyRefusals = 0;
+  refuseManifest = false;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
   worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false };
@@ -345,15 +356,102 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(runs).toHaveLength(1);
   });
 
-  test('decisions whose digest does not match what arrived are never applied, and nothing is sent', async () => {
+  test('decisions whose digest does not match what arrived are never applied, nothing is sent, and the attempt fails with its review files removed', async () => {
     const { bridge, transport } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture(), 'a'.repeat(64));
-    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toMatchObject({ code: 'mask_review_decisions_mismatch' });
+    // A mismatch is terminal: a retry would read the same decisions. The attempt is reported as failed rather than thrown
+    // on every pass, and the unmasked originals go with the rest of the review (contract 2.7).
+    await bridge.advance(nodeId, reviewAttempt());
     expect(runs).toHaveLength(1);
+    expect(failures).toEqual(['mask_review_failed']);
     expect(actions()).not.toContain('mask-review/applied');
+    expect(actions()).not.toContain('compute-job');
     expect(transport.encryptCapture).not.toHaveBeenCalled();
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a capture kept without a review is never sent: a waiting attempt fails before any provider is asked', async () => {
+    // A capture kept while the review was not required (before the backend required it).
+    await makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    calls.length = 0;
+    const { bridge, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node' }));
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions()).not.toContain('providers');
+    expect(actions()).not.toContain('compute-job');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a capture kept without a review fails a preparing attempt too, before anything is matched', async () => {
+    await makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    calls.length = 0;
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions()).not.toContain('providers');
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+  });
+
+  test('a manifest the backend refuses (422) fails the attempt, and nothing is uploaded or kept', async () => {
+    const { bridge } = makeHarness();
+    refuseManifest = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(puts).toHaveLength(0);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a ready call refused as incomplete is answered with the file it names, and ready is tried again', async () => {
+    const { bridge } = makeHarness();
+    readyRefusals = 1;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('awaiting');
+    expect(calls.filter(call => call.action === 'mask-review/ready')).toHaveLength(2);
+    // The one crop the refusal named was sent a second time; nothing else was.
+    expect(puts.filter(put => put.kind === 'crop')).toHaveLength(2);
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length + 1);
+    expect(failures).toEqual([]);
+  });
+
+  test('a ready call still incomplete after its files were sent twice fails the attempt, with its review files removed', async () => {
+    const { bridge } = makeHarness();
+    readyRefusals = 99;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(calls.filter(call => call.action === 'mask-review/ready')).toHaveLength(3);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a cancel that arrives between two uploads stops them before ready, and the next pass cancels the attempt', async () => {
+    const { bridge, api } = makeHarness();
+    const claimed = reviewAttempt();
+    const realPut = api.putMaskReviewImage.getMockImplementation()!;
+    api.putMaskReviewImage.mockImplementationOnce(async (id: string, kind: string, name: string, bytes: Buffer) => {
+      // The artist cancels while the first image is sent; the pass holds this same attempt object.
+      claimed.cancelRequested = true;
+      return realPut(id, kind, name, bytes);
+    });
+    await bridge.advance(nodeId, claimed);
+    expect(puts).toHaveLength(1);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(review.state).toBe('collecting');
+    // The review files stay until the cancel is handled.
+    expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
   test('a worker without the review stages fails the attempt before anything is sent', async () => {

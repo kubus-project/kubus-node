@@ -157,6 +157,17 @@ const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
 const STAMP_EVERY_MS = 5 * 60_000;
 const SWEEP_EVERY_MS = 60_000;
 const ACK_BATCH = 100;
+/**
+ * The reviewed route's failures that no retry can fix: a decision or a record that cannot be reconciled with what was sent,
+ * a local state that cannot be carried on, a backend that refuses the review's content or lists files it does not know, a
+ * review the backend never reports ready. The attempt fails with `mask_review_failed` and its review files go (contract
+ * 2.7). Anything else, a dropped connection or a busy backend, is left to the next pass, as before. A lost review file is
+ * not here: the next pass makes the set again (contract 2.6).
+ */
+const REVIEW_TERMINAL_CODES = new Set([
+  'mask_review_capture_unreviewed', 'mask_review_decisions_missing', 'mask_review_decisions_mismatch', 'mask_review_not_ready',
+  'mask_review_record_mismatch', 'mask_review_refused', 'mask_review_missing_unknown', 'mask_review_state_missing', 'mask_review_state_unexpected',
+]);
 /** The provider worker refused a dataset flagged for a face review; the requester's attempt ends, no other provider is tried. */
 const PROVIDER_FACE_REVIEW = 'provider_face_review_required';
 export const DEFAULT_PROVIDER_EXCLUSION_MS = 10 * 60_000;
@@ -196,6 +207,22 @@ function bridgeCode(error: unknown): string | undefined {
   const details = error instanceof KubusApiError ? error.details as { code?: unknown; errorCode?: unknown } | undefined : undefined;
   const code = details?.code ?? details?.errorCode;
   return typeof code === 'string' ? code : undefined;
+}
+
+/** True for a reviewed-route failure no retry can fix (see REVIEW_TERMINAL_CODES). */
+function isReviewTerminal(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && REVIEW_TERMINAL_CODES.has(code);
+}
+
+/**
+ * The backend refused the review's content (a manifest or an image, 422): the same request would be refused again, so the
+ * refusal is terminal. Any other error is returned as it is and stays retryable.
+ */
+function reviewRefusal(error: unknown): unknown {
+  return error instanceof KubusApiError && error.status === 422
+    ? Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode: bridgeCode(error) })
+    : error;
 }
 
 /**
@@ -445,6 +472,15 @@ export class ManagedRequesterBridge {
         await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'requester_unavailable' });
         return;
       }
+      // A reviewed attempt whose review cannot be carried on fails here, once, and its review files are removed with the
+      // rest of what it holds (contract 2.7). Rethrowing would fail every pass until the lease lapsed, with the unmasked
+      // originals still on this Node. The attempt is reported as failed and no provider is asked for it.
+      if (attempt.maskReview?.required === true && isReviewTerminal(error)) {
+        const captureId = (await this.readState(attempt.id)).captureId;
+        this.deps.logger.warn({ code: 'managed_requester_mask_review_failed', reconstructionId: attempt.id, reason: (error as { code?: string }).code }, 'the mask review cannot be carried on; the attempt fails and its review files are removed');
+        await this.failPrepared(nodeId, attempt, 'mask_review_failed', [], {}, captureId);
+        return;
+      }
       throw error;
     }
   }
@@ -674,11 +710,13 @@ export class ManagedRequesterBridge {
     }
     // Not yet with the backend, or the backend has reset the review: the manifest goes up, then what it lacks, then `ready`.
     const manifest = validateReviewManifest(JSON.parse(await fs.readFile(path.join(this.root(id), 'review', 'review.json'), 'utf8')));
-    const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest });
+    const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest })
+      .catch(error => { throw reviewRefusal(error); });
     if (posted.state === 'collecting') {
-      await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.missing));
+      // A cancel that stops the uploads or `ready` leaves the state as it is: the next pass cancels the attempt.
+      if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.uploadReviewImages(nodeId, attempt, manifest, posted.missing)))) return false;
       await this.setMaskReviewState(id, 'uploaded');
-      await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest));
+      if (!(await this.withLease(nodeId, attempt, 'collecting_mask_review', () => this.markReviewReady(nodeId, attempt, manifest)))) return false;
       await this.setMaskReviewState(id, 'awaiting');
       return false;
     }
@@ -745,7 +783,7 @@ export class ManagedRequesterBridge {
    * Uploads the review set's files the backend lacks: all of them when it did not say, otherwise the `{ kind, name }` it
    * listed. The unmasked originals (`review/original/`) are never among them.
    */
-  private async uploadReviewImages(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, missing?: Array<{ kind: string; name: string }>): Promise<void> {
+  private async uploadReviewImages(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest, missing?: Array<{ kind: string; name: string }>): Promise<boolean> {
     const expected = expectedReviewUploads(manifest);
     let uploads: ReviewUpload[] = expected;
     if (missing) {
@@ -757,26 +795,32 @@ export class ManagedRequesterBridge {
       });
     }
     for (const upload of uploads) {
+      // A cancel seen between two uploads stops them: the next pass cancels the attempt, and nothing more is offered for it.
+      if (attempt.cancelRequested) return false;
       const bytes = await fs.readFile(path.join(this.root(attempt.id), 'review', upload.relative)).catch(() => {
         throw Object.assign(new Error('mask_review_file_missing'), { code: 'mask_review_file_missing' });
       });
-      await this.deps.api.putMaskReviewImage(attempt.id, upload.kind, upload.name, bytes, nodeId);
+      await this.deps.api.putMaskReviewImage(attempt.id, upload.kind, upload.name, bytes, nodeId).catch(error => { throw reviewRefusal(error); });
     }
+    return true;
   }
 
   /**
    * Calls `ready`. A backend that still lacks images refuses with the ones it lacks: they are sent and `ready` is tried
    * again, twice at most, so a set that never completes ends in the lease lapsing rather than a loop.
    */
-  private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<void> {
+  private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<boolean> {
     for (let round = 0; ; round += 1) {
       try {
         await this.deps.api.reconstructionCall(attempt.id, 'mask-review/ready', { nodeId });
-        return;
+        return true;
       } catch (error) {
         const missing = error instanceof KubusApiError ? (error.details as { missing?: unknown } | undefined)?.missing : undefined;
-        if (bridgeCode(error) !== 'SPATIAL_MASK_REVIEW_INCOMPLETE' || !Array.isArray(missing) || round >= 2) throw error;
-        await this.uploadReviewImages(nodeId, attempt, manifest, missing as Array<{ kind: string; name: string }>);
+        if (bridgeCode(error) !== 'SPATIAL_MASK_REVIEW_INCOMPLETE' || !Array.isArray(missing)) throw error;
+        // Still incomplete after the files it named were sent twice: the backend and this Node disagree about the set, which
+        // no third try mends. The attempt is failed (a terminal code, see REVIEW_TERMINAL_CODES).
+        if (round >= 2) throw Object.assign(new Error('mask_review_not_ready'), { code: 'mask_review_not_ready' });
+        if (!(await this.uploadReviewImages(nodeId, attempt, manifest, missing as Array<{ kind: string; name: string }>))) return false;
       }
     }
   }
@@ -946,6 +990,12 @@ export class ManagedRequesterBridge {
       await this.progress(nodeId, attempt, 'preparing', null);
       if (!(await this.prepare(nodeId, attempt))) return;
       return this.match(nodeId, attempt);
+    }
+    // A reviewed attempt is matched only once its decisions are applied here, which records the capture as applied. A
+    // capture without that record was kept before the review was required: it may not be sent, and it is not re-prepared
+    // (the backend is already past preparing), so the attempt fails.
+    if (attempt.maskReview?.required === true && state.maskReview?.state !== 'applied') {
+      throw Object.assign(new Error('mask_review_capture_unreviewed'), { code: 'mask_review_capture_unreviewed' });
     }
     // A prepared capture kept from before the gate existed (or one that changed on disk) is checked again before any
     // provider is asked for: the dataset in the capture is what would be encrypted.
