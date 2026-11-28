@@ -1695,6 +1695,62 @@ describe('retention purge', () => {
   });
 });
 
+describe('the retention pass in a tick', () => {
+  const retentionLogs = () => warned().mock.calls.filter(call => (call[0] as { code?: string })?.code === 'managed_requester_retention_pass_failed');
+
+  beforeEach(() => { warned().mockClear(); });
+
+  test('a retention listing that fails is logged, and the claim still runs on the same pass', async () => {
+    const { bridge, api, prepareFn } = makeBridge();
+    api.reconstructionRetention.mockRejectedValueOnce(new KubusApiError('unavailable', 503, { success: false }));
+    api.claimReconstruction.mockResolvedValueOnce(attempt());
+    await expect(bridge.tick()).resolves.toBeUndefined();
+    expect(retentionLogs()).toHaveLength(1);
+    expect(api.claimReconstruction).toHaveBeenCalledWith(nodeId);
+    // The claimed attempt is served on that same pass, so a failing listing costs the Node no claim.
+    expect(prepareFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('the attestation scan and the sweep that run before the claim cannot stop it either', async () => {
+    const { bridge, api, prepareFn } = makeBridge();
+    vi.spyOn(bridge, 'collectAttestations').mockRejectedValueOnce(new Error('scan broke'));
+    vi.spyOn(bridge, 'sweep').mockRejectedValueOnce(new Error('sweep broke'));
+    api.claimReconstruction.mockResolvedValueOnce(attempt());
+    await expect(bridge.tick()).resolves.toBeUndefined();
+    expect(api.claimReconstruction).toHaveBeenCalledWith(nodeId);
+    expect(prepareFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('a retention answer without a purge list is logged the same way, and the claim still runs', async () => {
+    const { bridge, api } = makeBridge();
+    api.reconstructionRetention.mockResolvedValueOnce({} as { purge: string[] });
+    await expect(bridge.tick()).resolves.toBeUndefined();
+    expect(retentionLogs()).toHaveLength(1);
+    expect(api.claimReconstruction).toHaveBeenCalledWith(nodeId);
+  });
+
+  test('a listing that keeps failing is asked again after ten minutes, not on every tick', async () => {
+    const { bridge, api } = makeBridge();
+    api.reconstructionRetention.mockRejectedValue(new KubusApiError('unavailable', 503, { success: false }));
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(start);
+      await bridge.tick();
+      clock.mockReturnValue(start + 15_000);
+      await bridge.tick();
+      clock.mockReturnValue(start + 10 * 60_000);
+      await bridge.tick();
+      expect(api.reconstructionRetention).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(start + 10 * 60_000 + 1);
+      await bridge.tick();
+      expect(api.reconstructionRetention).toHaveBeenCalledTimes(2);
+      // Every tick still claimed, whatever the listing did.
+      expect(api.claimReconstruction).toHaveBeenCalledTimes(4);
+    } finally { clock.mockRestore(); }
+  });
+});
+
 describe('attempts that can no longer be claimed', () => {
   const stagedDir = () => path.join(dataRoot, 'private', 'remote-results', jobId);
   const HOUR = 60 * 60_000;
