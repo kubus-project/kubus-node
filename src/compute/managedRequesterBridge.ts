@@ -657,8 +657,10 @@ export class ManagedRequesterBridge {
   private async prepareReviewed(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     const id = attempt.id;
     let state = await this.readState(id);
-    if (!state.maskReview || !(await exists(path.join(this.root(id), 'review', 'review.json')))) {
-      // Nothing usable is held here (or the set was lost): stage A runs again, from the backend's verified files.
+    const held = state.maskReview && await exists(path.join(this.root(id), 'review', 'review.json'))
+      && await exists(path.join(this.root(id), 'stage-a', 'dataset', 'prepared.json'));
+    if (!held) {
+      // Nothing usable is held here (or part of it was lost): stage A runs again, from the backend's verified files.
       if (!(await this.collectReviewSet(nodeId, attempt))) return false;
       state = await this.readState(id);
     }
