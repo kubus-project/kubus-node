@@ -89,6 +89,11 @@ const sharedFixture = async <T>(name: string): Promise<T> => JSON.parse(await fs
 let refuseRoute: { action: string; status: number; code: string } | null;
 /** The progress stage at which the backend reports a cancel, or null for never. */
 let cancelOnStage: string | null;
+/**
+ * Whether the artist has cancelled, as the backend holds it now. Every progress answer carries it, whatever stage the report names, so
+ * a test can cancel between two reports (after the last lease renewal) and see the bridge ask for it.
+ */
+let cancelNow: boolean;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
 let failures: string[];
 /** How many `ready` calls the backend refuses as incomplete, naming a crop it lacks, before it accepts them. */
@@ -191,7 +196,7 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
     }),
     reconstructionCall: vi.fn(async (id: string, action: string, body: Record<string, unknown>) => {
       calls.push({ action, body });
-      if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'], cancelRequested: cancelOnStage !== null && body.stage === cancelOnStage });
+      if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'], cancelRequested: cancelNow || (cancelOnStage !== null && body.stage === cancelOnStage) });
       const reviewed = reviewRoute(action, body);
       if (reviewed !== undefined) return reviewed;
       if (action === 'providers') return providers.filter(item => !((body.excludeNodeIds as string[] | undefined) ?? []).includes(item.nodeId));
@@ -321,6 +326,7 @@ beforeEach(async () => {
   worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false, sharedRecord: false };
   refuseRoute = null;
   cancelOnStage = null;
+  cancelNow = false;
   runs = [];
 });
 
@@ -436,6 +442,18 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.filter(call => call.action === 'progress' && call.body.stage === 'awaiting_mask_review')).toHaveLength(1);
     expect(prepare.mock.calls.length).toBe(before);
     expect(calls.filter(call => call.action === 'mask-review')).toHaveLength(1);
+  });
+
+  test('while the artist decides, the passes inside the renewal window make no backend call at all', async () => {
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    // The first pass that waits renews the lease once (see the test above); the passes after it, inside the window, ask nothing,
+    // so the cancel checks added before the review is first sent do not run while the artist decides.
+    await bridge.advance(nodeId, reviewAttempt());
+    const before = calls.length;
+    await bridge.advance(nodeId, reviewAttempt());
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(calls.length).toBe(before);
   });
 
   test('a cancel while awaiting removes the review set and the stage directories, and the cleanup is reported complete', async () => {
@@ -567,6 +585,27 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('a cancel the backend took during the uploads, with no report since, is asked for before ready, and ready is not called', async () => {
+    // The uploads report on the lease renewal only, so a cancel that arrives during the last upload is not in the attempt's flag. The
+    // check before `ready` asks the backend: the set is not offered to the artist, and the next pass cancels the attempt.
+    const { bridge, api } = makeHarness();
+    const realPut = api.putMaskReviewImage.getMockImplementation()!;
+    let sent = 0;
+    api.putMaskReviewImage.mockImplementation(async (id: string, kind: string, name: string, bytes: Buffer) => {
+      sent += 1;
+      if (sent === EXPECTED_UPLOADS.length) cancelNow = true;
+      return realPut(id, kind, name, bytes);
+    });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(review.state).toBe('collecting');
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
   test.each([
     'review/review.json',
     'review/thumb/photo_00000.jpg',
@@ -613,6 +652,26 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(puts).toHaveLength(0);
     expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
     cancelOnStage = null;
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a cancel the backend took during stage A, with no report since, sends nothing to the backend for the set', async () => {
+    // Stage A reports on the lease renewal only, so a cancel after its last report is not in the attempt's flag. The check before the
+    // manifest is the first call to the backend for the set, and it asks.
+    const { bridge, prepare } = makeHarness();
+    prepare.mockImplementationOnce(async input => {
+      cancelNow = true;
+      return runWorker(input);
+    });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
     await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
     expect(actions()).toContain('cancelled');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -951,6 +1010,34 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
     expect(failures).toEqual([]);
     cancelOnStage = null;
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'apply-1'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a cancel the backend took after stage B\'s last report keeps nothing, applies nothing and matches nothing, and the next pass cancels the attempt', async () => {
+    // Stage B runs for less than a lease renewal here, so no report carries the cancel while it runs. The cancel is only in the backend's
+    // answer to the bridge's own check after the run, which must come before the capture is kept and before `applied` is sent.
+    const { bridge, prepare, captures, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    prepare.mockImplementationOnce(async input => {
+      const outcome = await runWorker(input);
+      cancelNow = true;
+      return outcome;
+    });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(captures.registerRemote).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(actions()).not.toContain('providers');
+    expect(actions()).not.toContain('compute-job');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(failures).toEqual([]);
+    expect(review.state).toBe('decided');
     await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
     expect(actions()).toContain('cancelled');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
