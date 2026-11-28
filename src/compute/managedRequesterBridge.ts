@@ -542,18 +542,20 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * Stops the recorded run of every other attempt before this attempt starts a worker run. Attempts are
-   * claimed in any order, so a run another attempt's record still names is one an earlier pass or process started and never saw end:
-   * the worker is one process, and a second run beside it is not allowed. A record that cannot be read names no run and is skipped
-   * When a run cannot be confirmed stopped this throws, and this attempt's run does not start.
+   * True when another attempt's record names a worker run. The worker is one process, and a run may not start beside a recorded one,
+   * so an attempt that needs a run waits while this holds. The wait does nothing else: the attempt is not stopped, failed or reported,
+   * and the other run is not stopped from here. The attempts this Node holds are served in turn, and the attempt that owns a recorded
+   * run stops it itself when it is served (its own prepare, or its cancel, failure or cleanup). A record that cannot be read names no
+   * run, so it does not count.
    */
-  private async stopOtherRuns(id: string): Promise<void> {
+  private async otherRunRecorded(id: string): Promise<boolean> {
     const base = path.join(this.deps.dataRoot, 'private', 'reconstructions');
     for (const other of await fs.readdir(base).catch(() => [] as string[])) {
       if (!UUID.test(other) || other === id) continue;
       const state = await this.readState(other).catch(() => null);
-      if (state?.prepareJobId) await this.stopInheritedRun(other);
+      if (state?.prepareJobId) return true;
     }
+    return false;
   }
 
   /**
@@ -1009,14 +1011,15 @@ export class ManagedRequesterBridge {
     // An attempt the backend reviews takes the reviewed route: its set goes to the backend, and nothing is kept until the
     // artist's decisions are applied (see prepareReviewed). The route without review is unchanged.
     if (attempt.maskReview?.required === true) return this.prepareReviewed(nodeId, attempt);
+    // The plain route starts a worker run, so it waits while another attempt's run is recorded: nothing is reported for it on this
+    // pass, and the claim returns it again (see otherRunRecorded).
+    if (await this.otherRunRecorded(attempt.id)) return false;
     await this.progress(nodeId, attempt, 'preparing', 'downloading_sources');
     const { set, fileIds } = await this.withLease(nodeId, attempt, 'downloading_sources', () => this.download(nodeId, attempt));
     await this.progress(nodeId, attempt, 'preparing', 'solving_poses');
     const work = path.join(this.root(attempt.id), `prepare-${attempt.attempt}`);
     await fs.rm(work, { recursive: true, force: true });
     await fs.mkdir(work, { recursive: true, mode: 0o700 });
-    // A run another attempt's record still names is stopped first (see stopOtherRuns).
-    await this.stopOtherRuns(attempt.id);
     // Each run has its own worker job id: the worker refuses a second run of an id that is still active, and a run that
     // outlived its Node is found again through this record.
     const prepareJobId = crypto.randomUUID();
@@ -1081,7 +1084,9 @@ export class ManagedRequesterBridge {
     let state = await this.readState(id);
     let manifest = await this.heldManifest(id, state);
     if (!manifest) {
-      // Nothing usable is held here, or part of it was lost: stage A runs again, from the backend's verified files.
+      // Nothing usable is held here, or part of it was lost: stage A runs again, from the backend's verified files. Stage A is a worker
+      // run, so it waits while another attempt's run is recorded, before anything is reported (see otherRunRecorded).
+      if (await this.otherRunRecorded(id)) return false;
       manifest = await this.collectReviewSet(nodeId, attempt);
       if (!manifest) return false;
       state = await this.readState(id);
@@ -1362,10 +1367,14 @@ export class ManagedRequesterBridge {
    * Stage B: the decisions are fetched, their digest is checked over the canonical JSON as received, and the worker applies
    * them to the review set (`reviewed_set`). Its output must pass the face gate and must carry the same digest in its record;
    * only then is it kept as the capture, the review files are removed, and the backend is told the decisions are applied.
-   * Returns false when the attempt has been failed or cancelled, or when the backend has not decided after all.
+   * Returns false when the attempt has been failed or cancelled, when the backend has not decided after all, or when another attempt's
+   * worker run is recorded (the attempt is then served again, see otherRunRecorded).
    */
   private async applyReview(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     const id = attempt.id;
+    // Stage B is a worker run, so it waits while another attempt's run is recorded. The check comes before the decisions are read,
+    // so a waiting pass makes no call for the attempt at all.
+    if (await this.otherRunRecorded(id)) return false;
     const view = await this.deps.api.getMaskReview(id, nodeId).catch(error => { throw reviewRefusal(error); });
     if (view.state !== 'decided' && view.state !== 'applied') return false;
     const images = view.decisions && typeof view.decisions === 'object' ? (view.decisions as { images?: unknown }).images : undefined;
@@ -1476,10 +1485,10 @@ export class ManagedRequesterBridge {
 
   /**
    * One worker prepare run, under its own job id: the id is recorded before the run starts (so a restarted Node can stop it)
-   * and forgotten once the run has answered. The lease is renewed for the whole run.
+   * and forgotten once the run has answered. The lease is renewed for the whole run. The caller has checked that no other
+   * attempt's run is recorded (see otherRunRecorded), so nothing here stops one.
    */
   private async runPrepare(nodeId: string, attempt: ManagedReconstruction, stage: string, run: (jobId: string) => Promise<PrepareOutcome>): Promise<PrepareOutcome> {
-    await this.stopOtherRuns(attempt.id);
     const jobId = crypto.randomUUID();
     await this.writeState(attempt.id, { ...(await this.readState(attempt.id)), prepareJobId: jobId });
     const outcome = await this.withLease(nodeId, attempt, stage, () => run(jobId));
@@ -1532,7 +1541,9 @@ export class ManagedRequesterBridge {
   private async match(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
     const state = await this.readState(attempt.id);
     if (!state.captureId) {
-      // Local copies were lost (disk replaced): prepare again from the backend's verified files.
+      // Local copies were lost (disk replaced): prepare again from the backend's verified files. A prepare is a worker run, so this
+      // waits while another attempt's run is recorded, before anything is reported (see otherRunRecorded).
+      if (await this.otherRunRecorded(attempt.id)) return;
       await this.progress(nodeId, attempt, 'preparing', null);
       if (!(await this.prepare(nodeId, attempt))) return;
       return this.match(nodeId, attempt);

@@ -112,7 +112,9 @@ The answer to `ready` is recorded only once it arrives, so a restart between the
 
 When the artist has cancelled an attempt the claim hands back, the Node cancels it on the backend (`cancelled` is reported once), with the same cleanup. A review that reads `closed` for an attempt that has already ended is released with no call to the backend.
 
-No worker run starts while another attempt's run is still recorded: the Node stops that run first and waits for the worker to confirm it has stopped. When the worker cannot confirm, the pass that wanted to start the run fails and is retried.
+No worker run starts while another attempt's run is still recorded. An attempt that needs a run (stage A, stage B, or a prepare that has lost its local copies) waits: that pass reports nothing for the attempt, fails nothing and stops nothing, and the claim returns the attempt again on a later pass. The Node serves its attempts in turn, since the backend returns the least recently renewed one first, so a decided review waits behind another attempt's run for one pass at a time, not for the whole run. The attempt that owns a recorded run stops it itself when that attempt is served (its own prepare), or when it ends, is cancelled or is cleaned up. An attempt that has been cancelled is cancelled whatever another run is doing, since a cancel starts no run.
+
+Every timer the Node keeps for an attempt is wall-clock, so serving an attempt every second or third pass does not change it: the lease renewal and the heartbeat run within a step, the stamp is written at most every five minutes whenever the attempt is served, the ten-minute parked question and the five-minute review question are kept per attempt, the provider attestation retry is set from its own last check, and a provider job is followed on each pass the attempt is served.
 
 The worker token binds the review request as it binds the mode and the masking request: a `process` token carries a `review` claim (`collect` for stage A, empty otherwise) and the worker refuses a request whose review request differs.
 
