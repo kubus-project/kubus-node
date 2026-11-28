@@ -147,6 +147,52 @@ class RegionBoxes(unittest.TestCase):
         self.assertEqual(raised.exception.code, "mask_review_too_many_regions")
 
 
+class UnmaskedPictureBodies(unittest.TestCase):
+    """The body the encoder makes of an unmasked picture, against the backend's 64 KiB cap.
+
+    The worker keeps the sizes and the qualities, not the body (docs/DISTRIBUTED_COMPUTE.md, step 6). Through the path the
+    worker runs (a q95 review original, then the picture's own quality), dense content at its limit comes within a few per
+    cent of the cap, and nothing keeps it under. These pin both facts with the worker's own writer: a crop of dense content
+    stays under the cap with room to spare, and an original of the same content lies close to it. If the worker ever keeps
+    the body under the cap by its own rule, the second test and the docs change together.
+    """
+
+    CAP = 64 * 1024
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.review = self.root / "review"
+        for folder in mr.REVIEW_FOLDERS:
+            (self.review / folder).mkdir(parents=True)
+
+    def dense_pair(self, side):
+        """A square of saturated per-channel noise, the worst content measured at these sizes: the masked copy and the original."""
+        pixels = (np.random.default_rng(7).integers(0, 2, (side, side, 3), dtype=np.uint8) * 255).astype(np.uint8)
+        masked, original = self.root / "masked.jpg", self.root / "original.jpg"
+        Image.fromarray(pixels).save(masked, "JPEG", quality=95)
+        Image.fromarray(pixels).save(original, "JPEG", quality=95)
+        return masked, original
+
+    def test_a_crop_at_its_limit_of_dense_content_stays_under_the_body_cap(self):
+        masked, original = self.dense_pair(256)
+        mr.write_derivatives(self.review, "photo_00000", masked, original, [{"index": 0, "kind": "masked", "box": [0.0, 0.0, 1.0, 1.0]}])
+        crop = self.review / "crop" / "photo_00000.0.jpg"
+        with Image.open(crop) as opened:
+            self.assertEqual(max(opened.size), 256)
+        self.assertLess(os.path.getsize(crop), self.CAP)
+
+    def test_dense_content_at_its_limit_comes_within_a_few_per_cent_of_the_body_cap(self):
+        masked, original = self.dense_pair(320)
+        mr.write_derivatives(self.review, "photo_00000", masked, original, [{"index": 0, "kind": "masked", "box": [0.0, 0.0, 1.0, 1.0]}])
+        thumb_original = self.review / "thumb-original" / "photo_00000.jpg"
+        with Image.open(thumb_original) as opened:
+            self.assertEqual(max(opened.size), 320)  # the size is kept; the body is not reduced to fit the cap
+        # 63.5 KiB with Pillow 11 (the worker image) and with Pillow 12.3: under the cap, and not by much.
+        self.assertGreater(os.path.getsize(thumb_original), self.CAP - 4 * 1024)
+
+
 class StageAWritesTheReviewSet(MaskReviewCase):
     def test_every_image_has_its_files_and_the_manifest_matches_the_masking(self):
         work, result = self.collect()
