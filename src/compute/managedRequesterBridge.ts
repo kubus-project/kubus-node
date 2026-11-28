@@ -228,20 +228,34 @@ const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_too_large',
 ]);
 /**
- * The worker's typed codes that the reviewed route reports under another name. The worker keeps its own codes (contract 1.1), so
- * this map is where they are named for the attempt:
- * - `mask_review_too_many_regions`, a region count over the backend's 64 in one image, is a set too large (contract section 8,
- *   ruling 17): `mask_review_too_large`. A set over that limit is named the same way when the Node measures it itself (maskReview.ts).
- * - `mask_review_write_failed`, `review_hold_failed` and `prepared_dataset_invalid` are the worker's review internals: a review set it
- *   cannot write or record, and a stage B record that does not match its set. They are `mask_review_failed`, which the contract names.
- * The other worker codes keep their names, as they always have.
+ * The worker's typed codes that the reviewed route reports under another name. The worker keeps its own codes, so the local job
+ * path is unchanged. A region count over the backend's 64 in one image is a set too large, and a set over that limit is named the
+ * same way when the Node measures it itself (maskReview.ts).
  */
 const REVIEW_WORKER_CODE_NAMES = new Map<string, string>([
   ['mask_review_too_many_regions', 'mask_review_too_large'],
-  ['mask_review_write_failed', 'mask_review_failed'],
-  ['review_hold_failed', 'mask_review_failed'],
-  ['prepared_dataset_invalid', 'mask_review_failed'],
 ]);
+/**
+ * The worker codes the reviewed route passes on under their own names. Each is one the backend acts on or the app labels: the
+ * needs-more-views outcomes (`sfm_failed`, `frames_too_blurry`, `video_too_short` and `no_usable_inputs` leave the attempt asking
+ * for more photos or video, not failed), the face masking refusal, and the review's own refusals from stage B.
+ */
+const REVIEW_PASSED_WORKER_CODES = new Set([
+  'no_usable_inputs', 'sfm_failed', 'frames_too_blurry', 'video_too_short',
+  'face_masking_failed', 'mask_review_incomplete', 'mask_review_invalid',
+]);
+/**
+ * The code the reviewed route sends for a worker failure. Any other code, typed or generic (`worker_failed`, `worker_unsupported`),
+ * becomes `mask_review_failed`: the code the app labels for a review that did not finish. A code the app and the backend neither
+ * label nor act on would reach the artist as a bare reconstruction failure with no reason. That covers the review internals
+ * (`mask_review_write_failed`, `review_hold_failed`, `prepared_dataset_invalid`), `face_review_images_unavailable`,
+ * `raw_frames_not_removed`, `photos_unreadable`, `video_unreadable`, `output_conversion_failed` and any code added later.
+ */
+function reviewedRouteCode(code: string): string {
+  const named = REVIEW_WORKER_CODE_NAMES.get(code);
+  if (named) return named;
+  return REVIEW_PASSED_WORKER_CODES.has(code) ? code : 'mask_review_failed';
+}
 /** The provider worker refused a dataset flagged for a face review; the requester's attempt ends, no other provider is tried. */
 const PROVIDER_FACE_REVIEW = 'provider_face_review_required';
 export const DEFAULT_PROVIDER_EXCLUSION_MS = 10 * 60_000;
@@ -2111,7 +2125,7 @@ export function workerPrepare(deps: { workerUrl: string; workerAuth: WorkerAuthS
     if (!response.ok) {
       const typed = body.detail && typeof body.detail === 'object' ? body.detail : undefined;
       const code = typeof typed?.code === 'string' && /^[a-z_]{1,60}$/.test(typed.code) ? typed.code : workerFailure(body, response.status).code;
-      const reported = review ? (REVIEW_WORKER_CODE_NAMES.get(code) ?? code) : code;
+      const reported = review ? reviewedRouteCode(code) : code;
       return { ok: false, code: reported, inputs: mapInputs(typed?.details?.inputs), details: typed?.details ?? {} };
     }
     const relative = String(body.prepared?.path || '');

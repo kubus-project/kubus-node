@@ -9,6 +9,7 @@ import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/mod
 import { ManagedRequesterBridge, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
 import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
+import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
 
 /**
  * The reviewed prepare (0.8.9, contract section 2) on the requester Node. The worker is a fake that writes what stage A and
@@ -1852,6 +1853,16 @@ describe('mask review: the requester side of the worker', () => {
     ['mask_review_invalid', 'mask_review_invalid'],
     ['mask_review_too_many_regions', 'mask_review_too_large'],
     ['no_usable_inputs', 'no_usable_inputs'],
+    ['sfm_failed', 'sfm_failed'],
+    ['frames_too_blurry', 'frames_too_blurry'],
+    ['video_too_short', 'video_too_short'],
+    ['face_masking_failed', 'face_masking_failed'],
+    ['raw_frames_not_removed', 'mask_review_failed'],
+    ['face_review_images_unavailable', 'mask_review_failed'],
+    ['photos_unreadable', 'mask_review_failed'],
+    ['video_unreadable', 'mask_review_failed'],
+    ['output_conversion_failed', 'mask_review_failed'],
+    ['provider_face_review_required', 'mask_review_failed'],
   ])('a typed worker failure %s is reported as %s on the reviewed route', async (workerCode, reported) => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
       ? new Response(JSON.stringify(health()))
@@ -1860,6 +1871,39 @@ describe('mask review: the requester side of the worker', () => {
       const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
       await expect(prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } }))
         .resolves.toMatchObject({ ok: false, code: reported });
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  test('every code the worker can raise reaches the backend on the reviewed route under a name the app or the backend knows', async () => {
+    // The names the reviewed route may send: the app's review labels, the codes the backend routes on, and the generic review failure.
+    const sendable = new Set(['mask_review_failed', 'mask_review_too_large', 'mask_review_incomplete', 'mask_review_invalid', 'face_masking_failed',
+      'no_usable_inputs', 'sfm_failed', 'frames_too_blurry', 'video_too_short']);
+    const sent: Array<[string, string]> = [];
+    for (const workerCode of [...WORKER_TYPED_ERROR_CODES, ...WORKER_UNNAMED_TYPED_ERROR_CODES]) {
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
+        ? new Response(JSON.stringify(health()))
+        : new Response(JSON.stringify({ detail: { code: workerCode, message: 'm', details: {} } }), { status: 422 })));
+      try {
+        const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
+        const outcome = await prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } });
+        expect(outcome).toMatchObject({ ok: false });
+        sent.push([workerCode, (outcome as { code: string }).code]);
+      } finally { fetchMock.mockRestore(); }
+    }
+    expect(sent).toHaveLength(WORKER_TYPED_ERROR_CODES.size + WORKER_UNNAMED_TYPED_ERROR_CODES.size);
+    expect(sent.filter(([, code]) => !sendable.has(code))).toEqual([]);
+  });
+
+  test('a generic worker failure on the reviewed route is mask_review_failed, and on the route without review it keeps worker_failed', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
+      ? new Response(JSON.stringify(health()))
+      : new Response(JSON.stringify({ detail: 'the worker stopped' }), { status: 500 })));
+    try {
+      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
+      await expect(prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } }))
+        .resolves.toMatchObject({ ok: false, code: 'mask_review_failed' });
+      await expect(prepare({ jobId, captureDirectory: '/set', outputDirectory: '/out', fileIds: new Map() }))
+        .resolves.toMatchObject({ ok: false, code: 'worker_failed' });
     } finally { fetchMock.mockRestore(); }
   });
 

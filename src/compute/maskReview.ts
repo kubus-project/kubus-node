@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
  * The review is the owner's rule that a face stays blurred unless the person whose face it is has given permission (or
  * the mark sits on the artwork). What leaves this Node for the review, and what never does:
  *
- * - `thumb/<name>.jpg`: the masked copy of every image, as it will be sent. It leaves the Node.
+ * - `thumb/<name>.jpg`: every image with every region blurred, flagged ones included (the artist's "Blurred" view). It leaves the Node.
  * - `thumb-original/<name>.jpg`: an UNMASKED copy, reduced to 1024 px on the long side, of each image with at least one
  *   region, so the artist can see what a mask covers. It leaves the Node, to the backend. It is the only unmasked picture of
  *   a whole image that leaves the Node.
