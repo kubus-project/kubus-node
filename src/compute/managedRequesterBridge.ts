@@ -216,17 +216,23 @@ const ACK_BATCH = 100;
 /**
  * The reviewed route's failures that no retry can fix: a decision or a record that cannot be reconciled with what was sent,
  * a local state that cannot be carried on, a backend that refuses the review's content or lists files it does not know, a
- * review the backend never reports ready, and a set the backend refuses for its size (`mask_review_too_large`). The
- * attempt fails with `mask_review_failed` (or `mask_review_too_large` for the size) and its review files go, since they hold the
- * unmasked originals. The backend's failure route checks the format only, and the app and admin labels name these codes.
+ * review the backend never reports ready, a set the backend refuses for its size (`mask_review_too_large`), and a picture the
+ * backend refuses as larger than the worker's limit (`mask_review_unsupported`). The attempt fails with `mask_review_failed`,
+ * or with the name it keeps (REVIEW_NAMED_TERMINAL_CODES), and its review files go, since they hold the unmasked originals.
+ * The backend's failure route checks the format only, and the app and admin labels name these codes.
  * Anything else, a dropped connection or a busy backend, is left to the next pass, as before. A lost review file is not here: the
  * next pass makes the set again.
  */
 const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_capture_unreviewed', 'mask_review_decisions_missing', 'mask_review_decisions_mismatch', 'mask_review_not_ready',
   'mask_review_record_mismatch', 'mask_review_refused', 'mask_review_missing_unknown', 'mask_review_state_missing', 'mask_review_state_unexpected',
-  'mask_review_too_large',
+  'mask_review_too_large', 'mask_review_unsupported',
 ]);
+/**
+ * The terminal codes that a failed attempt keeps as its own name, rather than `mask_review_failed`: the artist is told the set is
+ * too big, or that this worker predates what the backend takes, and not only that the review failed.
+ */
+const REVIEW_NAMED_TERMINAL_CODES = new Set(['mask_review_too_large', 'mask_review_unsupported']);
 /**
  * The worker's typed codes that the reviewed route reports under another name. The worker keeps its own codes, so the local job
  * path is unchanged. A region count over the backend's 64 in one image is a set too large, and a set over that limit is named the
@@ -314,7 +320,9 @@ function isReviewTerminal(error: unknown): boolean {
  * reported and nothing is stored as one; the sweep releases what is held (see reviewEndedOnBackend). 5xx and network errors stay retryable.
  *
  * A 413 is named `mask_review_too_large`, so the artist is told the set is too big rather than
- * that the review failed. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
+ * that the review failed. A 422 `SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE` is named `mask_review_unsupported`: the backend holds a picture
+ * larger than this worker is allowed to make, so the worker predates the backend's limit. It is terminal and never
+ * retried, like every refusal here. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
  */
 function reviewRefusal(error: unknown): unknown {
   if (!(error instanceof KubusApiError)) return error;
@@ -322,6 +330,7 @@ function reviewRefusal(error: unknown): unknown {
   const backendCode = bridgeCode(error);
   if (clearsOnItsOwn || backendCode === 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED' || (backendCode !== undefined && ENDED_ATTEMPT_REFUSALS.has(backendCode))) return error;
   if (error.status === 413) return Object.assign(new Error('mask_review_too_large'), { code: 'mask_review_too_large', backendCode, status: 413 });
+  if (backendCode === 'SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE') return Object.assign(new Error('mask_review_unsupported'), { code: 'mask_review_unsupported', backendCode, status: error.status });
   return Object.assign(new Error('mask_review_refused'), { code: 'mask_review_refused', backendCode, status: error.status });
 }
 
@@ -735,8 +744,10 @@ export class ManagedRequesterBridge {
       // by the next pass (see failReviewed).
       if (attempt.maskReview?.required === true && isReviewTerminal(error)) {
         const captureId = (await this.readState(attempt.id)).captureId;
-        // A set the backend refuses for its size is named as such; every other terminal review failure is `mask_review_failed`.
-        const reported = (error as { code?: string }).code === 'mask_review_too_large' ? 'mask_review_too_large' : 'mask_review_failed';
+        // A set the backend refuses for its size, and a picture it refuses as past this worker's limit, keep their names; every other
+        // terminal review failure is `mask_review_failed`.
+        const reviewCode = (error as { code?: string }).code ?? '';
+        const reported = REVIEW_NAMED_TERMINAL_CODES.has(reviewCode) ? reviewCode : 'mask_review_failed';
         this.deps.logger.warn({ code: 'managed_requester_mask_review_failed', reconstructionId: attempt.id, reason: (error as { code?: string }).code }, 'the mask review cannot be carried on; the attempt fails and its review files are removed');
         await this.failReviewed(nodeId, attempt, reported, [], {}, captureId);
         return;
