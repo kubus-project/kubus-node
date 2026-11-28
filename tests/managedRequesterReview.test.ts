@@ -1322,6 +1322,34 @@ describe('mask review: the requester side of the worker', () => {
     }
   });
 
+  test.each([
+    ['prepared_dataset_invalid', 'mask_review_failed'],
+    ['mask_review_write_failed', 'mask_review_failed'],
+    ['review_hold_failed', 'mask_review_failed'],
+    ['mask_review_invalid', 'mask_review_invalid'],
+    ['no_usable_inputs', 'no_usable_inputs'],
+  ])('a typed worker failure %s is reported as %s on the reviewed route', async (workerCode, reported) => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
+      ? new Response(JSON.stringify(health()))
+      : new Response(JSON.stringify({ detail: { code: workerCode, message: 'm', details: {} } }), { status: 422 })));
+    try {
+      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
+      await expect(prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } }))
+        .resolves.toMatchObject({ ok: false, code: reported });
+    } finally { fetchMock.mockRestore(); }
+  });
+
+  test('the same worker codes on the route without review keep their names', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
+      ? new Response(JSON.stringify(health()))
+      : new Response(JSON.stringify({ detail: { code: 'prepared_dataset_invalid', message: 'm', details: {} } }), { status: 422 })));
+    try {
+      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
+      await expect(prepare({ jobId, captureDirectory: '/set', outputDirectory: '/out', fileIds: new Map() }))
+        .resolves.toMatchObject({ ok: false, code: 'prepared_dataset_invalid' });
+    } finally { fetchMock.mockRestore(); }
+  });
+
   test('a typed review refusal from the worker keeps its code', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
       ? new Response(JSON.stringify(health()))

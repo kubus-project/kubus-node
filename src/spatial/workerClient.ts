@@ -84,10 +84,19 @@ export const WORKER_TYPED_ERROR_CODES = new Set([
   'face_review_images_unavailable',
   'provider_face_review_required',
   'output_conversion_failed',
-  // The mask review stages: a review set that is too large, and an `apply.json` that does not match the set (422 each).
+  // The mask review stages: a region count over the limit, a decision that is missing, and an `apply.json` that does not match
+  // the set (422 each).
   'mask_review_too_many_regions',
   'mask_review_incomplete',
   'mask_review_invalid',
+  // Raised while the review set is written or recorded (500), and by a stage B record that does not match its set (422). The
+  // reviewed route reports these as `mask_review_failed` (see managedRequesterBridge.ts, REVIEW_INTERNAL_WORKER_CODES).
+  'mask_review_write_failed',
+  'review_hold_failed',
+  'prepared_dataset_invalid',
+  // Typed refusals of the photo and clip stages that the list did not name, so they reached the Node as `worker_failed`.
+  'no_usable_inputs',
+  'raw_frames_not_removed',
 ]);
 
 /**
