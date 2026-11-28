@@ -225,6 +225,57 @@ class ServerGateTests(unittest.TestCase):
                         self.server.run_reconstruction(request)
                     self.assertEqual(raised.exception.code, "mask_review_invalid")
 
+    def test_the_photos_response_is_counts_of_the_masking_and_never_a_box(self):
+        """The photos mode's result is provenance the Node keeps: the masking counts, never where a face is."""
+        import json
+        import subprocess
+        from unittest import mock
+
+        import photo_pipeline as pp
+        from test_mask_review import FLAGGED, MASKED, FlaggingMasker
+        from test_photo_pipeline import FakeColmap, fake_convert, first_n, write_jpeg
+
+        root = pathlib.Path(self.temp.name) / "shared"
+        capture, output = root / "capture", root / "output"
+        (capture / "photos").mkdir(parents=True)
+        for index in range(30):
+            write_jpeg(capture / "photos" / f"IMG_{index + 1}.jpg", seed=index)
+        real_prepare = pp.prepare_photo_dataset
+
+        def prepare(runner, capture_dir, work, progress, **kwargs):
+            # The real pipeline with the fake masker and COLMAP; the server's own masker and runner are not used.
+            return real_prepare(FakeColmap(), capture_dir, work, progress, convert=fake_convert(first_n(10_000)),
+                                masker=FlaggingMasker([MASKED], [FLAGGED]), **kwargs)
+
+        class Control:
+            """Training and export write what the server reads back; nothing else runs."""
+
+            def run(self, job, command, timeout=None):
+                if command[0] == "ns-train":
+                    (output / "training" / "run").mkdir(parents=True, exist_ok=True)
+                    (output / "training" / "run" / "config.yml").write_text("", encoding="utf-8")
+                if command[0] == "ns-export":
+                    (output / "export").mkdir(parents=True, exist_ok=True)
+                    (output / "export" / "splat.ply").write_bytes(b"ply\nend_header\n")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+        request = self.request.model_copy(update={
+            "captureDirectory": str(capture), "outputDirectory": str(output),
+            "input": {"mode": "photos", "maskFaces": {"photos": True}},
+        })
+        previous = self.server.control
+        self.addCleanup(setattr, self.server, "control", previous)
+        self.server.control = Control()
+        with mock.patch.object(self.server, "SHARED_ROOT", root.resolve()), \
+                mock.patch.object(self.server.torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(self.server, "prepare_photo_dataset", prepare):
+            result = self.server.run_reconstruction(request)
+        text = json.dumps(result)
+        self.assertNotIn('"filled"', text)
+        self.assertNotIn('"flagged"', text)
+        self.assertEqual(result["provenance"]["photos"]["maskedReview"][0], {"weakExcluded": 0, "largeBelowCertain": 1})
+        self.assertEqual(result["provenance"]["faceMasking"]["photos"]["needsLook"]["images"], 30)
+
 
 if __name__ == "__main__":
     unittest.main()

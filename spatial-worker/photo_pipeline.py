@@ -31,7 +31,7 @@ import shutil
 import struct
 from typing import Any, Callable
 
-from face_mask import FaceMaskingError, FaceMasker, to_srgb
+from face_mask import FaceMaskingError, FaceMasker, review_counts, to_srgb
 from video_pipeline import (
     MIN_REGISTRATION_RATIO,
     MIN_VIEWS_FOR_RECONSTRUCTION,
@@ -169,8 +169,9 @@ def prepare_photos(paths: list, destination: pathlib.Path, prefix: str = "photo"
     """Prepare every photo; returns (names written, statistics). Unreadable files are dropped and counted.
 
     With a `masker`, the statistics carry `maskedRegions` (the region count of each written photo, in order) and
-    `maskedReview` (what a human has to look at in each, see `face_mask.FaceMasker.find_regions`) and
-    `maskedPositions` (each written photo's number among the submitted ones).
+    `maskedReview` (what a human has to look at in each, as counts: the boxes stay in the mask review set, see
+    `face_mask.review_counts`) and `maskedPositions` (each written photo's number among the submitted ones). These
+    statistics are returned as the job's provenance, so nothing that locates a face may be in them.
     """
     destination.mkdir(parents=True, exist_ok=True)
     names: list = []
@@ -193,7 +194,7 @@ def prepare_photos(paths: list, destination: pathlib.Path, prefix: str = "photo"
             continue
         names.append(name)
         regions.append(facts["maskedRegions"])
-        reviews.append(facts["maskReview"])
+        reviews.append(review_counts(facts["maskReview"]))
         positions.append(position)  # the photo's number in the capture (photos/00001.jpg is 1), kept when others are dropped
         rotated += 1 if facts["orientationApplied"] else 0
         cameras[facts["camera"]] = cameras.get(facts["camera"], 0) + 1

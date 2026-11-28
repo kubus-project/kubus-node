@@ -454,6 +454,12 @@ def needs_look(reviews: list | None, positions: list | None = None, files: list 
     return out
 
 
+def review_counts(review: dict) -> dict:
+    """What a masking review keeps for the record: its counts. The boxes (`filled`, `flagged`) belong to the mask review
+    set alone, so anything that is returned, kept or reported is built from this, never from the review itself."""
+    return {key: value for key, value in review.items() if key not in ("filled", "flagged")}
+
+
 def summarise(counts: list, photo_images: int = 0, extra: dict | None = None, version: dict | None = None) -> dict:
     """The record of a masking run for provenance: no coordinates, just counts."""
     histogram: dict = {}
