@@ -405,6 +405,20 @@ export class ManagedRequesterBridge {
   }
 
   /**
+   * Stops the prepare run an earlier process started for this attempt, when the record names one, and forgets its id. A run
+   * may still be writing into the attempt's work directories (stage A's unmasked originals among them), so nothing may remove
+   * those directories before this returns. When the worker cannot confirm the run has stopped (see workerCancelPrepare) this
+   * throws, the id stays recorded, and the caller leaves the directories alone until a later pass.
+   */
+  private async stopInheritedRun(id: string): Promise<void> {
+    const state = await this.readState(id);
+    if (!state.prepareJobId) return;
+    await this.deps.cancelPrepare(state.prepareJobId);
+    const { prepareJobId: _stopped, ...rest } = await this.readState(id);
+    await this.writeState(id, rest);
+  }
+
+  /**
    * Releases what an attempt still holds on this Node, whether or not it can ever be claimed again: every input pin it
    * owns (the retry list, job-held inputs and a stored descriptor), the decrypted provider results staged for it, its
    * prepared capture and its work files. The source copies and the record stay (retention removes them). Reports
@@ -422,6 +436,9 @@ export class ManagedRequesterBridge {
       else outcome = worse(outcome, released);
     }
     try {
+      // A run an earlier process left going is stopped before its work directories are removed; if it cannot be stopped, they stay
+      // for the next pass, as they do when a pin cannot be released.
+      await this.stopInheritedRun(id);
       await this.removeStaged(id);
       await this.purgeWork(id, state.captureId);
     } catch (error) {
@@ -652,10 +669,8 @@ export class ManagedRequesterBridge {
     if (state.prepareJobId) {
       // A run an earlier process started and never saw end may still be writing into the work directory: it is stopped
       // (and waited for) before the directory is touched. When the worker cannot be asked, the pass fails and is retried.
-      await this.deps.cancelPrepare(state.prepareJobId);
-      const { prepareJobId: _stopped, ...rest } = await this.readState(attempt.id);
-      state = rest;
-      await this.writeState(attempt.id, state);
+      await this.stopInheritedRun(attempt.id);
+      state = await this.readState(attempt.id);
     }
     // An attempt the backend reviews takes the reviewed route: its set goes to the backend, and nothing is kept until the
     // artist's decisions are applied (see prepareReviewed). The route without review is unchanged.
@@ -1504,6 +1519,9 @@ export class ManagedRequesterBridge {
   }
 
   private async cancel(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
+    // A run an earlier process started may still be writing into this attempt's work directories. It is stopped first: a run that
+    // cannot be confirmed stopped fails this pass, so nothing is removed or reported while it may still write.
+    await this.stopInheritedRun(attempt.id);
     let job: RemoteComputeJob | undefined;
     // A request whose answer was lost may have created a job the attempt does not name yet: it is cancelled like any other.
     const pending = attempt.computeJobId ? undefined : (await this.readState(attempt.id)).pendingInput;
