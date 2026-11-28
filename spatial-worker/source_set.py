@@ -405,15 +405,16 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
         sfm["tool"] = "colmap"
         sfm["toolVersion"] = colmap_version(runner)
         shutil.rmtree(dataset / "colmap", ignore_errors=True)
-        registered = set(_registered_names(dataset / "transforms.json"))
-        inputs = _recomputed_inputs(stage_a["inputs"], kept, registered)
     else:
         for file in ("transforms.json", "sparse_pc.ply"):
             if (capture / "dataset" / file).is_file():
                 shutil.copyfile(capture / "dataset" / file, dataset / file)
         if not (dataset / "transforms.json").is_file():
             raise WorkerError("prepared_dataset_invalid", "The collected dataset has no transforms.json to reuse", 422)
-        sfm, inputs = stage_a["sfm"], stage_a["inputs"]
+        sfm = stage_a["sfm"]
+    # One shape of feedback whichever way the poses came: the final images, and no look left to ask for (stage A's
+    # faceReview counts describe the collected set, which the review has now decided).
+    inputs = _recomputed_inputs(stage_a["inputs"], kept, set(_registered_names(dataset / "transforms.json")))
     return {
         "dataset": dataset, "sfm": sfm, "inputs": inputs,
         "faceMasking": _final_masking(previous, kept, plans),
