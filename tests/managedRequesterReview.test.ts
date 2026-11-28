@@ -914,6 +914,63 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
     expect(actions()).not.toContain('mask-review');
   });
+
+  test('a cancel stops a stage A run an earlier process started before it removes the review set, and reports the cancel after that', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'orphaned-run-at-cancel' });
+    const second = makeHarness();
+    let reviewAtStop: boolean | undefined;
+    second.cancelPrepare.mockImplementationOnce(async () => { reviewAtStop = await exists(path.join(root(), 'review')); return undefined; });
+    await second.bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    // The run is stopped while the review set is still in place: nothing is removed under a run that may still be writing.
+    expect(second.cancelPrepare).toHaveBeenCalledWith('orphaned-run-at-cancel');
+    expect(reviewAtStop).toBe(true);
+    const reported = second.api.reconstructionCall.mock.calls.findIndex(call => call[1] === 'cancelled');
+    expect(reported).toBeGreaterThan(-1);
+    expect(second.cancelPrepare.mock.invocationCallOrder[0]).toBeLessThan(second.api.reconstructionCall.mock.invocationCallOrder[reported]!);
+    expect(await readRecord()).not.toHaveProperty('prepareJobId');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    expect(runs).toHaveLength(1);
+  });
+
+  test('a cancel whose run cannot be confirmed stopped removes nothing and reports nothing, and the next pass cancels once the run is stopped', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'orphaned-run-not-confirmed-at-cancel' });
+    const second = makeHarness();
+    second.cancelPrepare.mockRejectedValueOnce(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
+    await expect(second.bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }))).rejects.toThrow('worker_quiescence_unverified');
+    expect(actions()).not.toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    expect(await readRecord()).toHaveProperty('prepareJobId', 'orphaned-run-not-confirmed-at-cancel');
+    const third = makeHarness();
+    await third.bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(third.cancelPrepare).toHaveBeenCalledWith('orphaned-run-not-confirmed-at-cancel');
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a purge stops a run an earlier process started before it removes the work, and keeps the attempt for the next purge when the run cannot be stopped', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'orphaned-run-at-purge' });
+    const second = makeHarness();
+    second.cancelPrepare.mockRejectedValueOnce(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
+    second.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    expect(await second.bridge.purgeExpired(nodeId)).toEqual([]);
+    expect(second.cancelPrepare).toHaveBeenCalledWith('orphaned-run-at-purge');
+    expect(second.api.ackReconstructionRetention).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    const third = makeHarness();
+    third.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    expect(await third.bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
+    expect(await exists(root())).toBe(false);
+    expect(third.api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId]);
+  });
 });
 
 describe('mask review: the requester side of the worker', () => {
