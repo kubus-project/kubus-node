@@ -195,6 +195,14 @@ const REVIEW_CHECK_EVERY_MS = 5 * 60_000;
  */
 const PARKED_REVIEW_CHECK_EVERY_MS = 10 * 60_000;
 /**
+ * How long an attempt that owns a recorded worker run may go unserved by claim before the backend is asked about it (ruling 31). A live
+ * attempt is served within a few passes, so this long unserved, while claim keeps answering, is an attempt the backend no longer hands to
+ * this Node. Its run then blocks every other attempt's run until it is ended, which is why it is asked about on this shorter clock.
+ */
+const RUN_OWNER_UNSERVED_MS = 10 * 60_000;
+/** How recent claim's last answer must be for a run owner to be asked about: claim is answering, so this Node is not simply offline. */
+const CLAIM_ANSWERING_WITHIN_MS = 2 * 60_000;
+/**
  * How many times one pass may post the manifest again after the backend has superseded the set. The third supersession
  * leaves the set to the next tick, so a set that keeps changing under this Node cannot hold a pass for ever.
  */
@@ -429,6 +437,10 @@ export class ManagedRequesterBridge {
   private readonly capWarned = new Map<string, { at: number; quiet: number }>();
   /** Per attempt: when the backend was last asked about a review this Node holds for it (see sweep). */
   private readonly reviewCheckedAt = new Map<string, number>();
+  /** When claim last answered, whatever the answer (ruling 31): a run owner is asked about only while claim keeps answering. */
+  private claimAnsweredAt = 0;
+  /** Per attempt: when this process last finished a pass over it, the claim having returned it (ruling 31). The record's stamp covers a restart. */
+  private readonly servedAt = new Map<string, number>();
 
   constructor(private readonly deps: ManagedRequesterDeps) {}
 
@@ -464,7 +476,14 @@ export class ManagedRequesterBridge {
         await this.sweep(nodeId).catch(error => this.deps.logger.warn({ code: 'managed_requester_sweep_failed', error: String((error as Error)?.message || error) }, 'requester cleanup sweep failed'));
       }
       const attempt = await this.deps.api.claimReconstruction(nodeId);
-      if (attempt) await this.advance(nodeId, attempt);
+      this.claimAnsweredAt = Date.now();
+      if (attempt) {
+        try {
+          await this.advance(nodeId, attempt);
+        } finally {
+          this.servedAt.set(attempt.id, Date.now());
+        }
+      }
     } finally {
       this.running = false;
     }
@@ -631,6 +650,9 @@ export class ManagedRequesterBridge {
         this.deps.logger.warn({ code: 'managed_requester_sweep_attempt_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'requester cleanup sweep failed for one attempt; the others are still swept');
       }
     }
+    // The served times of attempts that are gone are not kept for ever.
+    const present = new Set(ids);
+    for (const served of Array.from(this.servedAt.keys())) if (!present.has(served)) this.servedAt.delete(served);
   }
 
   /** One attempt's pass of the sweep (see sweep). Its failure is handled by the caller, so it cannot stop the other attempts. */
@@ -645,6 +667,11 @@ export class ManagedRequesterBridge {
     const finished = state.requesterCleanup !== undefined;
     if (!finished && this.isParked(state)) {
       if (await this.reviewEndedOnBackend(nodeId, id, state, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
+      return;
+    }
+    // Ruling 31: an attempt that owns a recorded worker run, and that claim has not returned for a while, is asked about (see runOwnerEnded).
+    if (!finished && state.prepareJobId !== undefined && await this.runOwnerEnded(nodeId, id, state)) {
+      await this.sweepRelease(nodeId, id, state);
       return;
     }
     const idle = await this.idleMs(id, state);
@@ -738,6 +765,23 @@ export class ManagedRequesterBridge {
       if (code === 'SPATIAL_MASK_REVIEW_NOT_FOUND' && state.maskReview !== undefined && reviewReadyAnswered(state)) return 'ended';
       return undefined;
     }
+  }
+
+  /**
+   * Ruling 31: whether an attempt that owns a recorded worker run has ended on the backend. The run blocks every other attempt's run, so
+   * the attempt is asked about when claim has not returned it for ten minutes while claim keeps answering (the last answer is recent). The
+   * question is askReview's, so the answers that end it are the ones ruling 30 lists, for an attempt with a review and for one without: for
+   * one without, only the attempt-level not-found ends it. The question is asked at most every ten minutes. The time since the attempt was
+   * last served is the later of this process's last pass over it and the record's stamp. The stamp is written at most every five minutes, so
+   * after a restart this can ask a little early, which costs one question and never releases a live attempt (an ended answer is the backend's).
+   */
+  private async runOwnerEnded(nodeId: string, id: string, state: LocalState): Promise<boolean> {
+    const now = Date.now();
+    if (now - this.claimAnsweredAt > CLAIM_ANSWERING_WITHIN_MS) return false;
+    const stamped = state.lastAdvancedAt ? Date.parse(state.lastAdvancedAt) : NaN;
+    const lastServed = Math.max(this.servedAt.get(id) ?? 0, Number.isFinite(stamped) ? stamped : 0);
+    if (now - lastServed < RUN_OWNER_UNSERVED_MS) return false;
+    return (await this.askReview(nodeId, id, state, RUN_OWNER_UNSERVED_MS)) === 'ended';
   }
 
   /**
