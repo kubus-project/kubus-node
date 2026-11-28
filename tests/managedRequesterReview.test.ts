@@ -971,6 +971,42 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(root())).toBe(false);
     expect(third.api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId]);
   });
+
+  test('a purge of an attempt whose record cannot be read removes its review set and stage directories, and does not acknowledge the attempt', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    // A power loss left the record empty: it was renamed into place without its contents reaching the disk.
+    await fs.writeFile(path.join(root(), 'state.json'), '');
+    const second = makeHarness();
+    second.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    expect(await second.bridge.purgeExpired(nodeId)).toEqual([]);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'set'))).toBe(false);
+    expect(second.api.ackReconstructionRetention).not.toHaveBeenCalled();
+  });
+
+  test('a sweep of an attempt whose record cannot be read removes its review files and leaves the record for review', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await fs.writeFile(path.join(root(), 'state.json'), '');
+    const second = makeHarness();
+    await second.bridge.sweep(nodeId);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'state.json'))).toBe(true);
+  });
+
+  test('an attempt whose record cannot be read is reported as failed, and its review files are removed before the report', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await fs.writeFile(path.join(root(), 'state.json'), '');
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['requester_unavailable']);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+  });
 });
 
 describe('mask review: the requester side of the worker', () => {
