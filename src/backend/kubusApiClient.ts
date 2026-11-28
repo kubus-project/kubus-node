@@ -231,11 +231,13 @@ export class KubusApiClient {
 
   /**
    * One file of the review set: `thumb`, `original` (the unmasked image of one with regions, kept only as the thumbnail
-   * source) or `crop`. The digest travels in `X-Kubus-Sha256` and the backend refuses bytes that do not match it.
+   * source) or `crop`. The digest travels in `X-Kubus-Sha256` and the backend refuses bytes that do not match it. `reviewSet` is the
+   * manifest digest the backend returned when the set was posted (`X-Kubus-Review-Set`, contract section 8, ruling 20): a file that
+   * names a set the backend no longer holds is refused with 409 SPATIAL_MASK_REVIEW_SET_SUPERSEDED and stores nothing.
    */
-  async putMaskReviewImage(id: string, kind: 'thumb' | 'original' | 'crop', name: string, bytes: Buffer, nodeId: string): Promise<{ state: string }> {
+  async putMaskReviewImage(id: string, kind: 'thumb' | 'original' | 'crop', name: string, bytes: Buffer, nodeId: string, reviewSet: string): Promise<{ state: string }> {
     const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
-    const response = await this.binary(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/mask-review/images/${kind}/${encodeURIComponent(name)}${queryString({ nodeId })}`, 'PUT', bytes, { 'X-Kubus-Sha256': sha256 });
+    const response = await this.binary(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/mask-review/images/${kind}/${encodeURIComponent(name)}${queryString({ nodeId })}`, 'PUT', bytes, { 'X-Kubus-Sha256': sha256, 'X-Kubus-Review-Set': reviewSet });
     return normalizeData(safeJson(response.toString('utf8'))) as { state: string };
   }
 
