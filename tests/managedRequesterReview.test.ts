@@ -64,7 +64,7 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean };
 /** The progress stage at which the backend reports a cancel, or null for never. */
 let cancelOnStage: string | null;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
@@ -208,10 +208,14 @@ async function listTree(root: string, prefix = ''): Promise<string[]> {
 
 const exists = (file: string) => fs.stat(file).then(() => true, () => false);
 
-function prepared(flagged: boolean, maskReview?: Record<string, unknown>): string {
+/** `prepared.json` as the worker writes it; `pointCloud` is the worker's own record of whether it wrote `sparse_pc.ply`. */
+function prepared(flagged: boolean, maskReview?: Record<string, unknown>, pointCloud = true): string {
   const look = (images: number) => ({ images, weakExcluded: 0, largeBelowCertain: images, items: images ? [{ image: 0, largeBelowCertain: 1, file: 'dataset/images/photo_00000.jpg' }] : [] });
   const clean = { images: 0, weakExcluded: 0, largeBelowCertain: 0, items: [] };
-  return JSON.stringify({ schema: 'kubus.prepared-dataset/1', faceMasking: { photos: { ran: true, needsLook: flagged ? look(1) : clean }, video: { ran: true, needsLook: clean } }, ...(maskReview ? { maskReview } : {}) });
+  return JSON.stringify({
+    schema: 'kubus.prepared-dataset/1', sfm: { registeredViews: 30, submittedViews: 34, sparsePointsInitialisation: pointCloud },
+    faceMasking: { photos: { ran: true, needsLook: flagged ? look(1) : clean }, video: { ran: true, needsLook: clean } }, ...(maskReview ? { maskReview } : {}),
+  });
 }
 
 /** The worker: stage A (`collect`) and stage B (`reviewed_set`), with the failures the tests ask for. */
@@ -222,7 +226,11 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
   if (worker.unsupported) return { ok: false, code: 'mask_review_unsupported', inputs: [], details: {} };
   if (!input.review || input.review.kind === 'collect') {
     // An unverifiable record is one the face gate cannot read the masking result from (no `faceMasking`).
-    await writeTree(dataset, { 'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}', 'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA) });
+    await writeTree(dataset, {
+      'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}',
+      ...(worker.noPointCloud ? {} : { 'sparse_pc.ply': 'ply' }),
+      'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA, undefined, !worker.noPointCloud),
+    });
     await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifestFixture()), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   }
@@ -230,7 +238,7 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
   const apply = JSON.parse(await fs.readFile(path.join(input.captureDirectory, 'apply.json'), 'utf8')) as Record<string, unknown>;
   run.apply = apply;
   const record = { schema: 'kubus.mask-review/1', decisionsSha256: worker.wrongRecordDigest ? 'f'.repeat(64) : apply.decisionsSha256, reviewedImages: 1, shownRegions: 1, addedMasks: 0, excludedImages: 0 };
-  await writeTree(dataset, { 'images/photo_00000.jpg': 'final copy', 'transforms.json': '{"frames":[]}', 'prepared.json': prepared(worker.flaggedStageB, record) });
+  await writeTree(dataset, { 'images/photo_00000.jpg': 'final copy', 'transforms.json': '{"frames":[]}', 'sparse_pc.ply': 'ply', 'prepared.json': prepared(worker.flaggedStageB, record) });
   return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
 }
 
@@ -250,7 +258,7 @@ beforeEach(async () => {
   refuseManifest = false;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false };
   cancelOnStage = null;
   runs = [];
 });
@@ -491,6 +499,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     'stage-a/dataset/prepared.json',
     'stage-a/dataset/transforms.json',
     'stage-a/dataset/images/photo_00000.jpg',
+    'stage-a/dataset/sparse_pc.ply',
   ])('a lost %s is made again on the next pass, and the attempt is not failed', async relative => {
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
@@ -503,6 +512,19 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     // What the backend already holds is not sent again.
     expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
     expect(await exists(path.join(root(), ...relative.split('/')))).toBe(true);
+  });
+
+  test('a stage A set the worker wrote without a point cloud is held as it is, and is not made again', async () => {
+    // The worker says in its record that it wrote no point cloud, so none is needed: a set without one is not a lost set.
+    worker.noPointCloud = true;
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    expect(await exists(path.join(root(), 'stage-a', 'dataset', 'sparse_pc.ply'))).toBe(false);
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+    expect(review.state).toBe('awaiting');
+    expect(failures).toEqual([]);
   });
 
   test('a cancel that arrives during stage A sends nothing to the backend, and the next pass cancels the attempt', async () => {
