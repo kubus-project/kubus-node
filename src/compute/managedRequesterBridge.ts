@@ -713,7 +713,7 @@ export class ManagedRequesterBridge {
       if (reviewState === 'expired') return this.endExpired(nodeId, attempt);
     }
     // Not yet with the backend, or the backend has reset the review: the manifest goes up, then what it lacks, then `ready`.
-    const posted =await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest })
+    const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest })
       .catch(error => { throw reviewRefusal(error); });
     if (posted.state === 'collecting') {
       // A cancel that stops the uploads or `ready` leaves the state as it is: the next pass cancels the attempt.
@@ -846,7 +846,7 @@ export class ManagedRequesterBridge {
 
   /**
    * Calls `ready`. A backend that still lacks images refuses with the ones it lacks: they are sent and `ready` is tried
-   * again, twice at most, so a set that never completes ends in the lease lapsing rather than a loop.
+   * again, twice at most; a set still incomplete after that fails the attempt (`mask_review_not_ready`) rather than looping.
    */
   private async markReviewReady(nodeId: string, attempt: ManagedReconstruction, manifest: ReviewManifest): Promise<boolean> {
     for (let round = 0; ; round += 1) {
