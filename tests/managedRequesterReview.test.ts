@@ -1003,6 +1003,78 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('a reviewed failure stops a run its record names before the review set is removed and the failure is reported', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'run-left-with-a-failure', reviewFailure: { code: 'mask_review_failed', feedback: {} } });
+    const second = makeHarness();
+    let reviewAtStop: boolean | undefined;
+    second.cancelPrepare.mockImplementationOnce(async () => { reviewAtStop = await exists(path.join(root(), 'review')); return undefined; });
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(second.cancelPrepare).toHaveBeenCalledWith('run-left-with-a-failure');
+    expect(reviewAtStop).toBe(true);
+    const reported = second.api.reconstructionCall.mock.calls.findIndex(call => call[1] === 'failure');
+    expect(reported).toBeGreaterThan(-1);
+    expect(second.cancelPrepare.mock.invocationCallOrder[0]).toBeLessThan(second.api.reconstructionCall.mock.invocationCallOrder[reported]!);
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await readRecord()).not.toHaveProperty('prepareJobId');
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a reviewed failure whose run cannot be confirmed stopped removes nothing and reports nothing, and the next pass reports it once the run has stopped', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'run-not-confirmed-with-a-failure', reviewFailure: { code: 'mask_review_failed', feedback: {} } });
+    const second = makeHarness();
+    second.cancelPrepare.mockRejectedValueOnce(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
+    await expect(second.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('worker_quiescence_unverified');
+    expect(failures).toEqual([]);
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    expect(await readRecord()).toHaveProperty('prepareJobId', 'run-not-confirmed-with-a-failure');
+    const third = makeHarness();
+    await third.bridge.advance(nodeId, reviewAttempt());
+    expect(third.cancelPrepare).toHaveBeenCalledWith('run-not-confirmed-with-a-failure');
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a closed review stops a run its record names before its work is removed', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'run-left-when-closed' });
+    calls.length = 0;
+    const second = makeHarness();
+    let reviewAtStop: boolean | undefined;
+    second.cancelPrepare.mockImplementationOnce(async () => { reviewAtStop = await exists(path.join(root(), 'review')); return undefined; });
+    await second.bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'closed' } }));
+    expect(second.cancelPrepare).toHaveBeenCalledWith('run-left-when-closed');
+    expect(reviewAtStop).toBe(true);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await readRecord()).not.toHaveProperty('prepareJobId');
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a closed review whose run cannot be confirmed stopped keeps its work and reports the cleanup failed, then releases it once the run has stopped', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ prepareJobId: 'run-not-confirmed-when-closed' });
+    calls.length = 0;
+    const second = makeHarness();
+    second.cancelPrepare.mockRejectedValueOnce(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
+    await second.bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'closed' } }));
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    expect(await readRecord()).toHaveProperty('prepareJobId', 'run-not-confirmed-when-closed');
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'failed' } });
+    const third = makeHarness();
+    await third.bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'closed' } }));
+    expect(third.cancelPrepare).toHaveBeenCalledWith('run-not-confirmed-when-closed');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
   test('a purge stops a run an earlier process started before it removes the work, and keeps the attempt for the next purge when the run cannot be stopped', async () => {
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
