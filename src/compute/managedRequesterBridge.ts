@@ -195,7 +195,7 @@ const REVIEW_CHECK_EVERY_MS = 5 * 60_000;
  */
 const PARKED_REVIEW_CHECK_EVERY_MS = 10 * 60_000;
 /**
- * How long an attempt that owns a recorded worker run may go unserved by claim before the backend is asked about it (ruling 31). A live
+ * How long an attempt that owns a recorded worker run may go unserved by claim before the backend is asked about it. A live
  * attempt is served within a few passes, so this long unserved, while claim keeps answering, is an attempt the backend no longer hands to
  * this Node. Its run then blocks every other attempt's run until it is ended, which is why it is asked about on this shorter clock.
  */
@@ -210,7 +210,7 @@ const MAX_SUPERSESSIONS_PER_PASS = 3;
 /**
  * The refusals from a review route that say the attempt is no longer one this Node holds preparing: the backend has failed or
  * cancelled it (its state is no longer preparing), or it no longer has this Node's claim on it. They are not review refusals, so
- * reviewRefusal returns them as they are. Only the not-found one ends a review when it is asked (askReview, ruling 30): a state
+ * reviewRefusal returns them as they are. Only the not-found one ends a review when it is asked (askReview): a state
  * refusal is no answer about the review itself.
  */
 const ENDED_ATTEMPT_REFUSALS = new Set(['SPATIAL_RECONSTRUCTION_STATE_INVALID', 'SPATIAL_RECONSTRUCTION_NOT_FOUND']);
@@ -347,7 +347,7 @@ function isReviewTerminal(error: unknown): boolean {
  * review refusals and are returned as they are: a cancel (advance answers it) and the ended-attempt refusals (ENDED_ATTEMPT_REFUSALS):
  * the attempt is no longer preparing (`SPATIAL_RECONSTRUCTION_STATE_INVALID`, the backend has failed or cancelled it) or this Node no
  * longer holds it (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost). Neither is a failure of the review, so no failure is
- * reported and nothing is stored as one; whether what is held is released is for askReview to decide (ruling 30). 5xx and network errors stay retryable.
+ * reported and nothing is stored as one; whether what is held is released is for askReview to decide. 5xx and network errors stay retryable.
  *
  * A 413 is named `mask_review_too_large`, so the artist is told the set is too big rather than
  * that the review failed. A 422 `SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE` is named `mask_review_unsupported`: the backend holds a picture
@@ -368,7 +368,7 @@ function reviewRefusal(error: unknown): unknown {
 
 /**
  * True once `ready` has been answered for the review set this Node posted: the record says `awaiting` (the artist has the set, and the
- * attempt is parked) or `applied`. Ruling 30 makes the backend's not-found for the review an end only then. Before that, the set is
+ * attempt is parked) or `applied`. The backend's not-found for the review is an end only then. Before that, the set is
  * `collected` (not posted) or `uploaded` (posted, `ready` not yet answered), and the not-found is no end: the set is kept until the
  * attempt's own window, or until the backend answers again.
  */
@@ -437,9 +437,9 @@ export class ManagedRequesterBridge {
   private readonly capWarned = new Map<string, { at: number; quiet: number }>();
   /** Per attempt: when the backend was last asked about a review this Node holds for it (see sweep). */
   private readonly reviewCheckedAt = new Map<string, number>();
-  /** When claim last answered, whatever the answer (ruling 31): a run owner is asked about only while claim keeps answering. */
+  /** When claim last answered, whatever the answer: a run owner is asked about only while claim keeps answering. */
   private claimAnsweredAt = 0;
-  /** Per attempt: when this process last finished a pass over it, the claim having returned it (ruling 31). The record's stamp covers a restart. */
+  /** Per attempt: when this process last finished a pass over it, the claim having returned it. The record's stamp covers a restart. */
   private readonly servedAt = new Map<string, number>();
 
   constructor(private readonly deps: ManagedRequesterDeps) {}
@@ -669,7 +669,7 @@ export class ManagedRequesterBridge {
       if (await this.reviewEndedOnBackend(nodeId, id, state, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
       return;
     }
-    // Ruling 31: an attempt that owns a recorded worker run, and that claim has not returned for a while, is asked about (see runOwnerEnded).
+    // An attempt that owns a recorded worker run, and that claim has not returned for a while, is asked about (see runOwnerEnded).
     if (!finished && state.prepareJobId !== undefined && await this.runOwnerEnded(nodeId, id, state)) {
       await this.sweepRelease(nodeId, id, state);
       return;
@@ -737,7 +737,7 @@ export class ManagedRequesterBridge {
 
   /**
    * Asks the backend what it holds for the review of an attempt this Node holds, at most once per `every` milliseconds (the
-   * question is shared by every check of the sweep, so one window asks once). The answers that end it are the ones ruling 30 lists,
+   * question is shared by every check of the sweep, so one window asks once). The answers that end it are the ones listed for a review,
    * and no others:
    * - `expired` or `closed`, for a review this Node holds (a `closed` review belongs to an attempt that has ended);
    * - the attempt-level not-found (`SPATIAL_RECONSTRUCTION_NOT_FOUND`): the attempt is unknown to the backend or not claimed by this Node.
@@ -768,9 +768,9 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * Ruling 31: whether an attempt that owns a recorded worker run has ended on the backend. The run blocks every other attempt's run, so
+   * Whether an attempt that owns a recorded worker run has ended on the backend. The run blocks every other attempt's run, so
    * the attempt is asked about when claim has not returned it for ten minutes while claim keeps answering (the last answer is recent). The
-   * question is askReview's, so the answers that end it are the ones ruling 30 lists, for an attempt with a review and for one without: for
+   * question is askReview's, so the answers that end it are the ones listed for a review, for an attempt with a review and for one without: for
    * one without, only the attempt-level not-found ends it. The question is asked at most every ten minutes. The time since the attempt was
    * last served is the later of this process's last pass over it and the record's stamp. The stamp is written at most every five minutes, so
    * after a restart this can ask a little early, which costs one question and never releases a live attempt (an ended answer is the backend's).
@@ -1455,7 +1455,7 @@ export class ManagedRequesterBridge {
     // Stage B is a worker run, so it waits while another attempt's run is recorded. The check comes before the decisions are read,
     // so a waiting pass makes no call for the attempt at all.
     if (await this.otherRunRecorded(id)) return false;
-    // Only the typed not-found is an answer here (ruling 30). It is refused as the review's own failure, as a refused review call is, because
+    // Only the typed not-found is an answer here. It is refused as the review's own failure, as a refused review call is, because
     // the attempt is still this Node's preparing attempt: releasing it would leave the claim to hand it back on every pass. Any other
     // answer, an untyped 404 (a route this backend does not serve, or a proxy in front of it) included, is no answer: it is thrown as it is,
     // nothing is stored or reported, and the next pass reads the decision again. reviewRefusal would make such a 404 a terminal failure.

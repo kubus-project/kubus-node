@@ -1291,7 +1291,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a sweep answered with the backend\'s state refusal (the attempt is no longer preparing) is no answer: the set is kept, nothing is reported', async () => {
-    // Ruling 30 lists the answers that end a review, and a state refusal is not one of them: it says nothing about the review itself.
+    // A state refusal is not one of the answers that end a review: it says nothing about the review itself.
     // The set stays, and the question is asked again in a later window.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -1406,7 +1406,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a set the Node posted and was answered ready for, that the backend no longer holds (not found), is released by the sweep', async () => {
     // The set was posted and `ready` answered (the attempt is parked), so the backend's not-found means the review has gone: it is released,
-    // as an ended review is (ruling 30).
+    // as an ended review is.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       await makeHarness().bridge.advance(nodeId, reviewAttempt());
@@ -1424,7 +1424,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a set posted whose ready was not answered is kept on the backend\'s not-found: ready has not been answered, so the review has not ended', async () => {
-    // Posted (`uploaded`) but not yet answered ready: ruling 30 makes the not-found an end only once ready was answered. The set stays.
+    // Posted (`uploaded`) but not yet answered ready: the not-found is an end only once ready was answered. The set stays.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       await holdUnparked(makeHarness().bridge);
@@ -2148,7 +2148,7 @@ describe('mask review: the pure helpers', () => {
 });
 
 describe('mask review: provider codes on a reviewed attempt are reported as they are', () => {
-  // Ruling 29 (b): the codes from after the review (provider and delivery codes) pass through unchanged on a reviewed attempt, exactly as on an
+  // The codes from after the review (provider and delivery codes) pass through unchanged on a reviewed attempt, exactly as on an
   // unreviewed one. The reviewed route maps only the worker's codes (reviewedRouteCode), and only the review's own reasons go to mask_review_failed.
   test('a provider loss that ends a reviewed attempt is reported as no_provider_completed, not as a review failure', async () => {
     const { bridge, api } = makeHarness();
