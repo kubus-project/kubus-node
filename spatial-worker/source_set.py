@@ -295,7 +295,7 @@ def _flagged_regions_by_image(review: dict) -> dict:
 
 
 def _mismatch(part: str) -> WorkerError:
-    return WorkerError("prepared_dataset_invalid", f"The collected dataset's {part} record of flagged images does not match its mask review set", 422)
+    return WorkerError("prepared_dataset_invalid", f"The collected dataset's {part} record does not match its mask review set", 422)
 
 
 def _check_flags_against_stage_a(review: dict, previous: dict) -> None:
@@ -335,6 +335,29 @@ def _check_flags_against_stage_a(review: dict, previous: dict) -> None:
             raise _mismatch(part)
 
 
+def _check_regions_against_stage_a(review: dict, previous: dict) -> None:
+    """Stage A's record says how many masked regions each image had, and the review must hold the same count for each.
+
+    The flag check above cannot see this. A masked region removed from the review, with a flagged region of the same image
+    set to mask, leaves the flags exactly as stage A recorded them; the image is then rebuilt from its original with the
+    flagged box alone, and the face is written unmasked. `regionsPerImage` lists the images of a part in dataset order,
+    which is the order of their names, so the masked regions are counted per image in that order and any difference is refused.
+    """
+    for part, prefix in (("photos", "photo_"), ("video", "video_")):
+        images = sorted((image for image in review["images"] if image["name"].startswith(prefix)), key=lambda image: image["name"])
+        record = previous.get(part)
+        if record is None:  # this kind of input was not masked, so the review holds none of its images
+            if images:
+                raise _mismatch(part)
+            continue
+        expected = record.get("regionsPerImage") if isinstance(record, dict) else None
+        if not isinstance(expected, list) or len(expected) != len(images):
+            raise _mismatch(part)
+        for image, count in zip(images, expected):
+            if sum(1 for region in image["regions"] if region["kind"] == "masked") != count:
+                raise _mismatch(part)
+
+
 def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
     """The `faceMasking` record of the final images: the region counts as they now are, and what is still flagged.
 
@@ -370,6 +393,7 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     if not isinstance(previous, dict) or not isinstance(stage_a.get("sfm"), dict) or not isinstance(stage_a.get("inputs"), list):
         raise WorkerError("prepared_dataset_invalid", "The collected dataset has no masking record to review against")
     _check_flags_against_stage_a(review, previous)
+    _check_regions_against_stage_a(review, previous)
     plans = resolve(review, decisions)
     kept = [image for image in review["images"] if not plans[image["name"]]["excluded"]]
     if not kept:
