@@ -1697,6 +1697,27 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test.each<[string, string]>([
+    // A reason the bridge logs and never sends: a stored failure carrying one is reported as the generic review failure.
+    ['mask_review_refused', 'mask_review_failed'],
+    ['mask_review_state_unexpected', 'mask_review_failed'],
+    ['reconstruction_state_unreadable', 'mask_review_failed'],
+    ['provider_output_invalid', 'mask_review_failed'],
+    // The codes the review names, and the worker codes it passes on, are reported as they are.
+    ['mask_review_too_large', 'mask_review_too_large'],
+    ['no_usable_inputs', 'no_usable_inputs'],
+  ])('a failure stored with the code %s is reported as %s, so no reason the review does not name reaches the backend', async (stored, reported) => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await leaveRecord({ reviewFailure: { code: stored, feedback: {} } });
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual([reported]);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await readRecord()).not.toHaveProperty('prepareJobId');
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
   test('a closed review stops a run its record names before its work is removed', async () => {
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
