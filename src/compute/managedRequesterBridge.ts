@@ -184,6 +184,12 @@ const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_capture_unreviewed', 'mask_review_decisions_missing', 'mask_review_decisions_mismatch', 'mask_review_not_ready',
   'mask_review_record_mismatch', 'mask_review_refused', 'mask_review_missing_unknown', 'mask_review_state_missing', 'mask_review_state_unexpected',
 ]);
+/**
+ * The worker's typed codes that only the review stages raise and that contract section 7 (ruling 6) does not name: a review set
+ * the worker cannot write or record, and a stage B record that does not match its set. On the reviewed route each is reported as
+ * `mask_review_failed`, which the contract does name. The other worker codes keep their names, as they always have.
+ */
+const REVIEW_INTERNAL_WORKER_CODES = new Set(['mask_review_write_failed', 'review_hold_failed', 'prepared_dataset_invalid']);
 /** The provider worker refused a dataset flagged for a face review; the requester's attempt ends, no other provider is tried. */
 const PROVIDER_FACE_REVIEW = 'provider_face_review_required';
 export const DEFAULT_PROVIDER_EXCLUSION_MS = 10 * 60_000;
@@ -1817,7 +1823,8 @@ export function workerPrepare(deps: { workerUrl: string; workerAuth: WorkerAuthS
     if (!response.ok) {
       const typed = body.detail && typeof body.detail === 'object' ? body.detail : undefined;
       const code = typeof typed?.code === 'string' && /^[a-z_]{1,60}$/.test(typed.code) ? typed.code : workerFailure(body, response.status).code;
-      return { ok: false, code, inputs: mapInputs(typed?.details?.inputs), details: typed?.details ?? {} };
+      const reported = review && REVIEW_INTERNAL_WORKER_CODES.has(code) ? 'mask_review_failed' : code;
+      return { ok: false, code: reported, inputs: mapInputs(typed?.details?.inputs), details: typed?.details ?? {} };
     }
     const relative = String(body.prepared?.path || '');
     if (relative !== 'dataset') throw Object.assign(new Error('prepared_dataset_missing'), { code: 'prepared_dataset_missing' });
