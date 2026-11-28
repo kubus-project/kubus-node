@@ -41,6 +41,8 @@ export type ReviewPrepare = { kind: 'collect' } | { kind: 'apply' };
 
 /** The backend's answer to a manifest post: the state it holds, the digest it names the set by, and the files it lacks. */
 interface PostedReview { state: string; manifestSha256: string; missing?: Array<{ kind: string; name: string }> }
+/** What the backend answers about a review when the sweep asks: `ended` (expired, closed, not found, or the attempt is no longer preparing), or its state and the digest of the set it holds. */
+type ReviewAnswer = 'ended' | { state: string; manifestSha256?: string };
 
 export interface ManagedRequesterDeps {
   api: Pick<KubusApiClient, 'claimReconstruction' | 'reconstructionRetention' | 'ackReconstructionRetention' | 'readReconstructionChunk' | 'reconstructionCall' | 'getReconstructionComputeJob' | 'appendReconstructionCandidate' | 'getMaskReview' | 'putMaskReviewImage'>;
@@ -143,11 +145,13 @@ interface LocalState {
   sourcesPurged?: boolean;
   /**
    * Where the attempt's mask review stands on this Node, so every step resumes after a restart. `collected`: the review set
-   * is held here; `uploaded`: every image the backend lacks is stored, `ready` not yet called; `awaiting`: `ready` has been
-   * answered, so the attempt is parked with the backend while the artist decides (see isParked), or the decisions are being
-   * applied (`decisionsSha256` is set from the moment they are applied); `applied`: the backend has been told. `manifestSha256`
-   * is this Node's own digest of the manifest it holds, for resume only. `backendManifestSha256` is the digest the backend
-   * returned for the set it holds, which every image upload names (ruling 20); the two digests are never compared.
+   * is held here; `uploaded`: every image the backend lacks is stored, and `ready` is called or about to be (its answer is
+   * recorded as `awaiting` only once it arrives, so a restart in that gap still finds `uploaded`, and the sweep asks the backend,
+   * see sweep); `awaiting`: `ready` has been answered, so the attempt is parked with the backend while the artist decides (see
+   * isParked), or the decisions are being applied (`decisionsSha256` is set from the moment they are applied); `applied`: the
+   * backend has been told. `manifestSha256` is this Node's own digest of the manifest it holds, for resume only.
+   * `backendManifestSha256` is the digest the backend returned for the set it holds, which every image upload names (ruling 20);
+   * the two digests are never compared with each other.
    */
   maskReview?: { state: 'collected' | 'uploaded' | 'awaiting' | 'applied'; manifestSha256: string; backendManifestSha256?: string; decisionsSha256?: string };
   /**
@@ -563,6 +567,23 @@ export class ManagedRequesterBridge {
         continue;
       }
       const idle = await this.idleMs(id, state);
+      // The record can say `uploaded` while the backend has already parked the review: `ready` is answered before this Node records
+      // `awaiting`, so a restart in that gap finds the set uploaded and the backend awaiting it. Such an attempt is parked, not idle
+      // (contract ruling 18), and the backend's answer, not the local write, decides. Once the attempt has gone unadvanced for a while,
+      // the backend is asked: an ended review is released here, and a review the backend holds for this same set (its digest is the one
+      // the post named, ruling 20) is recorded as awaiting, which parks it. Any other answer leaves the rules below in charge.
+      if (!finished && state.maskReview?.state === 'uploaded' && idle > REVIEW_CHECK_AFTER_MS) {
+        const answer = await this.askReview(nodeId, id, REVIEW_CHECK_EVERY_MS);
+        if (answer === 'ended') {
+          await this.sweepRelease(nodeId, id, state);
+          continue;
+        }
+        const posted = state.maskReview.backendManifestSha256;
+        if (answer !== undefined && answer.state !== 'collecting' && posted !== undefined && answer.manifestSha256 === posted) {
+          await this.setMaskReviewState(id, 'awaiting');
+          continue;
+        }
+      }
       // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
       const holdsReview = await this.holdsUnappliedReview(id, state);
       const abandoned = idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter);
@@ -606,16 +627,28 @@ export class ManagedRequesterBridge {
    * question is asked again later.
    */
   private async reviewEndedOnBackend(nodeId: string, id: string, every: number): Promise<boolean> {
+    return (await this.askReview(nodeId, id, every)) === 'ended';
+  }
+
+  /**
+   * Asks the backend what it holds for the review of an attempt this Node holds, at most once per `every` milliseconds (the
+   * question is shared by every check of the sweep, so one window asks once). Answers `ended` when the review has ended (it reads
+   * expired or closed, it is not found, or the attempt is no longer one this Node holds preparing), and otherwise the state and the
+   * digest of the set the backend holds. Undefined when the question was not asked in this window, or when no answer came (a
+   * refusal that can clear, or no answer at all): the set is then kept and the question is asked again later.
+   */
+  private async askReview(nodeId: string, id: string, every: number): Promise<ReviewAnswer | undefined> {
     const last = this.reviewCheckedAt.get(id);
-    if (last !== undefined && Date.now() - last < every) return false;
+    if (last !== undefined && Date.now() - last < every) return undefined;
     this.reviewCheckedAt.set(id, Date.now());
     try {
       const view = await this.deps.api.getMaskReview(id, nodeId);
-      return view.state === 'expired' || view.state === 'closed';
+      if (view.state === 'expired' || view.state === 'closed') return 'ended';
+      return { state: view.state, manifestSha256: view.manifestSha256 };
     } catch (error) {
-      if (error instanceof KubusApiError && error.status === 404) return true;
+      if (error instanceof KubusApiError && error.status === 404) return 'ended';
       const code = bridgeCode(error);
-      return code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code);
+      return code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code) ? 'ended' : undefined;
     }
   }
 
