@@ -620,47 +620,59 @@ export class ManagedRequesterBridge {
     const abandonedAfter = this.deps.abandonedAfterMs ?? DEFAULT_ABANDONED_AFTER_MS;
     // The review window never outlasts the general one, so a shortened general window shortens this one too.
     const reviewAbandonedAfter = Math.min(abandonedAfter, DEFAULT_REVIEW_ABANDONED_AFTER_MS);
-    for (const id of await fs.readdir(base).catch(() => [] as string[])) {
+    const ids = await fs.readdir(base).catch(() => [] as string[]);
+    for (const id of ids) {
       if (!UUID.test(id)) continue;
-      const state = await this.readState(id).catch(() => null);
-      if (!state) {
-        // A record that cannot be read names nothing it holds, but its review files (the unmasked originals) go all the same.
-        await this.removeReview(id);
-        continue;
+      // One attempt's failure is logged and left for the next sweep. The attempts after it are still swept: a throw that escaped this loop
+      // would keep every later attempt's run, review set and staged result on this Node until its own window ended.
+      try {
+        await this.sweepAttempt(nodeId, id, abandonedAfter, reviewAbandonedAfter);
+      } catch (error) {
+        this.deps.logger.warn({ code: 'managed_requester_sweep_attempt_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'requester cleanup sweep failed for one attempt; the others are still swept');
       }
-      if (state.requesterCleanup === 'complete') continue;
-      const finished = state.requesterCleanup !== undefined;
-      if (!finished && this.isParked(state)) {
-        if (await this.reviewEndedOnBackend(nodeId, id, state, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
-        continue;
-      }
-      const idle = await this.idleMs(id, state);
-      // The record can say `uploaded` while the backend has already parked the review: `ready` is answered before this Node records
-      // `awaiting`, so a restart in that gap finds the set uploaded and the backend awaiting it. Such an attempt is parked, not idle
-      // and the backend's answer, not the local write, decides. Once the attempt has gone unadvanced for a while,
-      // the backend is asked: an ended review is released here, and a review the backend holds for this same set (its digest is the one
-      // the post named) is recorded as awaiting, which parks it. Any other answer leaves the rules below in charge.
-      if (!finished && state.maskReview?.state === 'uploaded' && idle > REVIEW_CHECK_AFTER_MS) {
-        const answer = await this.askReview(nodeId, id, state, REVIEW_CHECK_EVERY_MS);
-        if (answer === 'ended') {
-          await this.sweepRelease(nodeId, id, state);
-          continue;
-        }
-        const posted = state.maskReview.backendManifestSha256;
-        if (answer !== undefined && answer.state !== 'collecting' && posted !== undefined && answer.manifestSha256 === posted) {
-          await this.setMaskReviewState(id, 'awaiting');
-          continue;
-        }
-      }
-      // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
-      const holdsReview = await this.holdsUnappliedReview(id, state);
-      const abandoned = idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter);
-      // The backend fails an attempt whose lease lapsed and never hands it back, so the set this Node holds for it is not left to the
-      // window alone: once the attempt has gone unadvanced for a while, the backend is asked about the review, and a refusal releases it.
-      const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id, state, REVIEW_CHECK_EVERY_MS);
-      if (!finished && !abandoned && !ended) continue;
-      await this.sweepRelease(nodeId, id, state);
     }
+  }
+
+  /** One attempt's pass of the sweep (see sweep). Its failure is handled by the caller, so it cannot stop the other attempts. */
+  private async sweepAttempt(nodeId: string, id: string, abandonedAfter: number, reviewAbandonedAfter: number): Promise<void> {
+    const state = await this.readState(id).catch(() => null);
+    if (!state) {
+      // A record that cannot be read names nothing it holds, but its review files (the unmasked originals) go all the same.
+      await this.removeReview(id);
+      return;
+    }
+    if (state.requesterCleanup === 'complete') return;
+    const finished = state.requesterCleanup !== undefined;
+    if (!finished && this.isParked(state)) {
+      if (await this.reviewEndedOnBackend(nodeId, id, state, PARKED_REVIEW_CHECK_EVERY_MS)) await this.sweepRelease(nodeId, id, state);
+      return;
+    }
+    const idle = await this.idleMs(id, state);
+    // The record can say `uploaded` while the backend has already parked the review: `ready` is answered before this Node records
+    // `awaiting`, so a restart in that gap finds the set uploaded and the backend awaiting it. Such an attempt is parked, not idle
+    // and the backend's answer, not the local write, decides. Once the attempt has gone unadvanced for a while,
+    // the backend is asked: an ended review is released here, and a review the backend holds for this same set (its digest is the one
+    // the post named) is recorded as awaiting, which parks it. Any other answer leaves the rules below in charge.
+    if (!finished && state.maskReview?.state === 'uploaded' && idle > REVIEW_CHECK_AFTER_MS) {
+      const answer = await this.askReview(nodeId, id, state, REVIEW_CHECK_EVERY_MS);
+      if (answer === 'ended') {
+        await this.sweepRelease(nodeId, id, state);
+        return;
+      }
+      const posted = state.maskReview.backendManifestSha256;
+      if (answer !== undefined && answer.state !== 'collecting' && posted !== undefined && answer.manifestSha256 === posted) {
+        await this.setMaskReviewState(id, 'awaiting');
+        return;
+      }
+    }
+    // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
+    const holdsReview = await this.holdsUnappliedReview(id, state);
+    const abandoned = idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter);
+    // The backend fails an attempt whose lease lapsed and never hands it back, so the set this Node holds for it is not left to the
+    // window alone: once the attempt has gone unadvanced for a while, the backend is asked about the review, and a refusal releases it.
+    const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id, state, REVIEW_CHECK_EVERY_MS);
+    if (!finished && !abandoned && !ended) return;
+    await this.sweepRelease(nodeId, id, state);
   }
 
   /**
@@ -2118,22 +2130,27 @@ export class ManagedRequesterBridge {
       if (!UUID.test(id)) continue;
       // An attempt record that cannot be read is skipped (and left for review), not allowed to stop the other attempts' scan.
       const state = await this.readState(id).catch(() => ({ excludedProviders: [] }) as LocalState);
-      for (const record of Object.values(state.providerCleanups ?? {})) {
-        const age = Date.now() - Date.parse(record.since);
-        const watching = record.status === 'awaiting' || (record.status === 'verified' && record.attestation?.state === 'failed' && age <= ATTESTATION_GIVE_UP_MS);
-        if (!watching || (record.nextCheckAt && Date.parse(record.nextCheckAt) > Date.now())) continue;
-        // Asked for by job id: an earlier, excluded provider job is no longer the attempt's current one.
-        const fetched = await this.deps.api.getReconstructionComputeJob(id, nodeId, record.jobId).catch(() => null);
-        const view = fetched && fetched.id === record.jobId ? fetched : null;
-        // A backend that answers with the current job (it does not read the job id) cannot give an earlier job's statement:
-        // the record says so instead of looking merely late, and nothing is verified from the other job.
-        if (!view && fetched) await this.markViewUnavailable(id, record.jobId);
-        // Verified against what was pinned while the job was current, never against a view of a different job.
-        const verification = { ...(view?.verification ?? {}), ...(record.providerSigningPublicKey ? { providerSigningPublicKey: record.providerSigningPublicKey } : {}) };
-        await this.recordAttestation(id, {
-          ...(view ?? {}), id: record.jobId, providerNodeId: record.providerNodeId, state: record.finalState,
-          ...(record.inputHash ? { inputHash: record.inputHash } : {}), verification,
-        } as RemoteComputeJob);
+      try {
+        for (const record of Object.values(state.providerCleanups ?? {})) {
+          const age = Date.now() - Date.parse(record.since);
+          const watching = record.status === 'awaiting' || (record.status === 'verified' && record.attestation?.state === 'failed' && age <= ATTESTATION_GIVE_UP_MS);
+          if (!watching || (record.nextCheckAt && Date.parse(record.nextCheckAt) > Date.now())) continue;
+          // Asked for by job id: an earlier, excluded provider job is no longer the attempt's current one.
+          const fetched = await this.deps.api.getReconstructionComputeJob(id, nodeId, record.jobId).catch(() => null);
+          const view = fetched && fetched.id === record.jobId ? fetched : null;
+          // A backend that answers with the current job (it does not read the job id) cannot give an earlier job's statement:
+          // the record says so instead of looking merely late, and nothing is verified from the other job.
+          if (!view && fetched) await this.markViewUnavailable(id, record.jobId);
+          // Verified against what was pinned while the job was current, never against a view of a different job.
+          const verification = { ...(view?.verification ?? {}), ...(record.providerSigningPublicKey ? { providerSigningPublicKey: record.providerSigningPublicKey } : {}) };
+          await this.recordAttestation(id, {
+            ...(view ?? {}), id: record.jobId, providerNodeId: record.providerNodeId, state: record.finalState,
+            ...(record.inputHash ? { inputHash: record.inputHash } : {}), verification,
+          } as RemoteComputeJob);
+        }
+      } catch (error) {
+        // One attempt's statements that cannot be recorded are logged and left for the next scan: they must not stop the other attempts' scan.
+        this.deps.logger.warn({ code: 'managed_requester_attestation_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'provider cleanup attestation could not be recorded for one attempt; the others are still scanned');
       }
     }
   }
