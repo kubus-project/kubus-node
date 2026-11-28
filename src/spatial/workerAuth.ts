@@ -15,10 +15,20 @@ function maskFlags(input: Record<string, unknown> | undefined): string {
 }
 
 /**
+ * The mask review request as the worker reads it: `collect` for the stage that makes the review set, empty for any other
+ * request (including the `reviewed_set` stage, whose mode already says what it is).
+ */
+function reviewFlag(input: Record<string, unknown> | undefined): string {
+  return typeof input?.maskReview === 'string' ? input.maskReview : '';
+}
+
+/**
  * Issues the Node-to-worker request tokens. A token is single use (the worker remembers each nonce until it expires)
- * and says which endpoint it is for. A `process` token also names the capture and output directories, the input mode
- * and the masking request, and the worker refuses a request that differs in any of them, so a captured header cannot
- * be replayed with other paths or with masking switched off. Worker protocol 2.
+ * and says which endpoint it is for. A `process` token also names the capture and output directories, the input mode,
+ * the masking request and the mask review request, and the worker refuses a request that differs in any of them, so a
+ * captured header cannot be replayed with other paths, with masking switched off or with the review stage changed.
+ * Worker protocol 2; the `review` claim is always present on a `process` token (empty when there is no review request),
+ * the same way `mask` is.
  */
 export class WorkerAuthService {
   private secret?: Buffer;
@@ -44,6 +54,7 @@ export class WorkerAuthService {
       ...(binding.purpose === 'process' ? {
         capture: binding.captureDirectory, output: binding.outputDirectory,
         mode: typeof binding.input?.mode === 'string' && binding.input.mode ? binding.input.mode : 'frames', mask: maskFlags(binding.input),
+        review: reviewFlag(binding.input),
       } : {}),
     };
     const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
