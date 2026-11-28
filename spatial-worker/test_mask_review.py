@@ -193,6 +193,8 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertEqual([(region["index"], region["kind"]) for region in first["regions"]], [(0, "masked"), (1, "flagged")])
         self.assertTrue((work / "review" / "original" / "video_00000.jpg").is_file())
         self.assertTrue((work / "review" / "crop" / "video_00000.1.jpg").is_file())
+        with Image.open(work / "dataset" / "images" / "video_00000.jpg") as dataset, Image.open(work / "review" / "original" / "video_00000.jpg") as original:
+            self.assertEqual(original.size, dataset.size)
         self.assertEqual(review["groups"][-1]["sameCamera"], True)
         dataset = np.asarray(Image.open(work / "dataset" / "images" / "video_00000.jpg").convert("RGB"))
         original = np.asarray(Image.open(work / "review" / "original" / "video_00000.jpg").convert("RGB"))
@@ -332,8 +334,10 @@ class StageBAppliesTheDecisions(MaskReviewCase):
     def test_stage_b_never_runs_the_detector_and_writes_no_unmasked_pixel(self):
         work, _ = self.collect()
         decisions = self.shown_flagged_everywhere(self.names(), photo_00004={"regions": {"1": "mask"}})
-        with mock.patch.object(fm.FaceMasker, "__init__", side_effect=AssertionError("the detector must not run in stage B")):
-            _, out, _ = self.apply(work, decisions)
+        never = mock.Mock(side_effect=AssertionError("the detector and its pipelines must not run in stage B"))
+        with mock.patch.multiple(fm.FaceMasker, __init__=never, detect=never, detect_detailed=never, find_regions=never, mask_array=never):
+            with mock.patch.object(fm, "mask_frame_sequence", never), mock.patch.object(ss, "prepare_photo", never):
+                _, out, _ = self.apply(work, decisions)
         originals = [path.read_bytes() for path in (work / "review" / "original").glob("*.jpg")]
         originals += [path.read_bytes() for path in (work / "review" / "thumb-original").glob("*.jpg")]
         self.assertFalse((out / "review").exists())
@@ -349,6 +353,56 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         applied, _, _ = self.apply(work, self.shown_flagged_everywhere(self.names()))
         self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
         self.assertEqual(applied["faceMasking"]["photos"]["needsLook"], {"images": 0, "weakExcluded": 0, "largeBelowCertain": 0, "items": []})
+
+
+class StageBForClips(MaskReviewCase):
+    """Stage B for the frames of a clip: the same decisions, a frame rebuilt from its own original, the same checks."""
+
+    def collect_clip(self, work_name):
+        capture = self.root / "capture_clip"
+        (capture / "videos").mkdir(parents=True)
+        (capture / "videos" / "clip_00.mp4").write_bytes(CLIP)
+        tools = FakeTools(probe=probe_json(duration=10.0), frames=[(1000 + index, 0) for index in range(120)])
+        colmap = FakeColmap()
+
+        def runner(command, timeout):
+            return tools(command, timeout) if command[0] in ("ffprobe", "ffmpeg") else colmap(command, timeout)
+
+        work = self.root / work_name
+        result = ss.prepare_source_set(runner, capture, work, self.progress, masker=FlaggingMasker([MASKED_FRAME], [FLAGGED_FRAME]),
+                                       convert=fake_convert(first_n(10_000)), review_dir=work / "review")
+        ss.write_prepared_record(work / "dataset", {"workerVersion": "kubus-spatial-worker/14", "sfm": result["sfm"],
+                                                    "inputs": result["inputs"], "faceMasking": masking_provenance(result["masking"])})
+        return work
+
+    def show_every_flag(self, work):
+        review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
+        return {image["name"]: {"regions": {str(region["index"]): "show" for region in image["regions"] if region["kind"] == "flagged"}}
+                for image in review["images"]}
+
+    def test_frames_with_every_flag_shown_change_nothing_and_run_no_colmap(self):
+        work = self.collect_clip("clip_shown")
+        applied, out, runner = self.apply(work, self.show_every_flag(work))
+        self.assertEqual(runner.calls, [])
+        for frame in (out / "dataset" / "images").glob("video_*.jpg"):
+            self.assertEqual(frame.read_bytes(), (work / "dataset" / "images" / frame.name).read_bytes())
+        self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
+        self.assertEqual([entry for entry in applied["inputs"] if "faceReview" in entry], [])
+
+    def test_a_frame_flag_masked_is_filled_flat_in_its_rebuilt_frame_and_the_poses_are_solved_again(self):
+        work = self.collect_clip("clip_masked")
+        decisions = self.show_every_flag(work)
+        review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
+        first = review["images"][0]
+        flagged = next(region for region in first["regions"] if region["kind"] == "flagged")
+        decisions[first["name"]] = {"regions": {str(flagged["index"]): "mask"}}
+        applied, out, runner = self.apply(work, decisions)
+        self.assertTrue(runner.calls)
+        x0, y0, x1, y1 = mr.pixel_box(flagged["box"], first["width"], first["height"])
+        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / f"{first['name']}.jpg").convert("RGB"))
+        self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
+        self.assertEqual(applied["maskReview"]["addedMasks"], 1)
+        self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
 
 
 class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
