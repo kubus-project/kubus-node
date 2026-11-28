@@ -718,4 +718,38 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
     expect(cancelPrepare).not.toHaveBeenCalled();
     expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-run-state-refused');
   });
+
+  test('a plain attempt whose run is recorded and whose backend answer is closed is stopped and cleaned up: closed ends an attempt with no review', async () => {
+    // The backend closes an ended attempt whether or not it has a review row, so a plain attempt answers closed too, and that is an end.
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-of-a-closed-plain-attempt', lastAdvancedAt: new Date(start).toISOString() });
+    api.getMaskReview.mockResolvedValueOnce({ state: 'closed' });
+    await minutesIdle(bridge, start, 12);
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(1);
+    expect(cancelPrepare).toHaveBeenCalledWith('b-run-of-a-closed-plain-attempt');
+    expect(await readRecord(B)).not.toHaveProperty('prepareJobId');
+    expect(calls.filter(call => call.id === B && call.action === 'cleanup')).toEqual([{ id: B, action: 'cleanup', body: { nodeId, state: 'complete' } }]);
+    expect(failures).toEqual([]);
+  });
+
+  test('a reviewed attempt whose run is recorded but whose review record was never written, answered closed, is stopped and cleaned up', async () => {
+    // Stage A started its run and the process stopped before it wrote the review record: the run id is in the record, the review is not.
+    // The backend answers closed for the ended attempt, and that ends the run here too, since the record holds no review for a not-found to be about.
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(A, { prepareJobId: 'a-run-before-the-record', lastAdvancedAt: new Date(start).toISOString() });
+    expect(await readRecord(A)).not.toHaveProperty('maskReview');
+    api.getMaskReview.mockResolvedValueOnce({ state: 'closed' });
+    await minutesIdle(bridge, start, 12);
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === A)).toHaveLength(1);
+    expect(cancelPrepare).toHaveBeenCalledWith('a-run-before-the-record');
+    expect(await readRecord(A)).not.toHaveProperty('prepareJobId');
+    expect(calls.filter(call => call.id === A && call.action === 'cleanup')).toEqual([{ id: A, action: 'cleanup', body: { nodeId, state: 'complete' } }]);
+    expect(failures).toEqual([]);
+  });
 });
