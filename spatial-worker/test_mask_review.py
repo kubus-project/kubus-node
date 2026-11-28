@@ -981,11 +981,17 @@ class TokenBindsTheReview(unittest.TestCase):
         self.assertEqual(tw.verify(tw.sign(tw.claims()), review="")["jobId"], tw.JOB)
 
     def test_the_review_claim_must_match_the_request_both_ways(self):
-        self.assertEqual(tw.verify(tw.sign(tw.claims(maskReview="collect")), review="collect")["maskReview"], "collect")
-        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview="collect"))), "binding_maskReview")
-        self.assertEqual(tw.reason(tw.sign(tw.claims()), review="collect"), "binding_maskReview")
-        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview=0))), "binding_maskReview")
-        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview="collect")), review="invalid"), "binding_maskReview")
+        self.assertEqual(tw.verify(tw.sign(tw.claims(review="collect")), review="collect")["review"], "collect")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(review="collect"))), "binding_review")
+        self.assertEqual(tw.reason(tw.sign(tw.claims()), review="collect"), "binding_review")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(review=0))), "binding_review")
+        self.assertEqual(tw.reason(tw.sign(tw.claims(review="collect")), review="invalid"), "binding_review")
+
+    def test_the_claim_is_named_review_and_the_old_name_binds_nothing(self):
+        # The Node has never set `maskReview` on a token. A token that carries only that name has no `review` claim, so it is
+        # read as "": it verifies for a request without a review and is refused for a request with one.
+        self.assertEqual(tw.verify(tw.sign(tw.claims(maskReview="collect")))["jobId"], tw.JOB)
+        self.assertEqual(tw.reason(tw.sign(tw.claims(maskReview="collect")), review="collect"), "binding_review")
 
     def test_the_reviewed_set_mode_is_bound_like_the_others(self):
         self.assertEqual(tw.verify(tw.sign(tw.claims(mode="reviewed_set")), mode="reviewed_set")["mode"], "reviewed_set")
