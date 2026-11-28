@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   AvailabilityCommitment,
   AvailabilityEpoch,
@@ -223,15 +224,30 @@ export class KubusApiClient {
     return normalizeData(safeJson(response.toString('utf8'))) as { reconstruction: ManagedReconstruction; candidate: { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } };
   }
 
+  /** The attempt's mask review: its state, and the reduced decisions with their digest once they exist (`decided` or `applied`). */
+  getMaskReview(id: string, nodeId: string): Promise<{ state: string; manifestSha256?: string; decisions?: Record<string, unknown>; decisionsSha256?: string }> {
+    return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/mask-review${queryString({ nodeId })}`);
+  }
+
+  /**
+   * One file of the review set: `thumb`, `original` (the unmasked image of one with regions, kept only as the thumbnail
+   * source) or `crop`. The digest travels in `X-Kubus-Sha256` and the backend refuses bytes that do not match it.
+   */
+  async putMaskReviewImage(id: string, kind: 'thumb' | 'original' | 'crop', name: string, bytes: Buffer, nodeId: string): Promise<{ state: string }> {
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const response = await this.binary(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/mask-review/images/${kind}/${encodeURIComponent(name)}${queryString({ nodeId })}`, 'PUT', bytes, { 'X-Kubus-Sha256': sha256 });
+    return normalizeData(safeJson(response.toString('utf8'))) as { state: string };
+  }
+
   /** One bounded binary exchange (a 4 MiB chunk either way), retried like JSON requests. */
-  private async binary(path: string, method: 'GET' | 'PUT', body?: Buffer): Promise<Buffer> {
+  private async binary(path: string, method: 'GET' | 'PUT', body?: Buffer, extraHeaders: Record<string, string> = {}): Promise<Buffer> {
     const backoff = new Backoff(500, 5000);
     let last: unknown;
     for (let attempt = 0; attempt <= this.retries; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), Math.max(this.timeoutMs, 60_000));
       try {
-        const headers: Record<string, string> = { Accept: method === 'GET' ? 'application/octet-stream' : 'application/json', ...this.options.auth.headers() };
+        const headers: Record<string, string> = { Accept: method === 'GET' ? 'application/octet-stream' : 'application/json', ...this.options.auth.headers(), ...extraHeaders };
         if (body) headers['Content-Type'] = 'application/octet-stream';
         const response = await fetch(`${this.baseUrl}${path}`, { method, headers, body: body ? new Uint8Array(body) : undefined, signal: controller.signal });
         const bytes = Buffer.from(await response.arrayBuffer());
