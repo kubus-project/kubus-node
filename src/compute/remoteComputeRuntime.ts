@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import stableStringify from 'json-stable-stringify';
 import path from 'node:path';
-import type { KubusApiClient } from '../backend/kubusApiClient.js';
+import { KubusApiError, type KubusApiClient } from '../backend/kubusApiClient.js';
 import type { ComputeCandidate, RemoteComputeJob } from '../backend/models.js';
 import type { CaptureRecord, CaptureStore } from '../captures/captureStore.js';
 import type { AppConfig } from '../config/schema.js';
@@ -74,6 +74,21 @@ const POLL_INTERVAL_MS = 5000;
 const POLL_MAX_BACKOFF_MS = 60000;
 /** Re-emit a "still failing" summary at most this often, instead of one warning per tick. */
 const FAILURE_SUMMARY_INTERVAL_MS = 60000;
+
+/**
+ * The backend refuses a private-output job (`kubus.private-output/1`) from the generic compute route with 403
+ * COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED: those jobs are made by reconstruction attempts only, where the mask review gates them
+ * (contract section 8, ruling 21). The refusal is given to the local caller as a readable local error, not as the backend's text.
+ * Any other error is returned as it is.
+ */
+export function reconstructionAttemptRefusal(error: unknown): unknown {
+  if (!(error instanceof KubusApiError) || error.status !== 403) return error;
+  const details = error.details as { code?: unknown; errorCode?: unknown } | undefined;
+  if ((details?.code ?? details?.errorCode) !== 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED') return error;
+  return localError(403, 'compute_reconstruction_attempt_required', {
+    reason: 'a job that asks for private output is made by a reconstruction attempt, not by the generic compute route',
+  });
+}
 
 export class RemoteComputeRuntime {
   private timer?: NodeJS.Timeout;
@@ -317,7 +332,7 @@ export class RemoteComputeRuntime {
         const record = state.privateComputeCids?.[encrypted.inputCid];
         if (record) { record.submissionState = 'unconfirmed'; record.submissionReconciliationRequired = true; }
       }).catch(() => this.deps.logger.warn({ code: 'requester_submission_reconciliation_journal_failed' }, 'requester input remains retained for reconciliation'));
-      throw error;
+      throw reconstructionAttemptRefusal(error);
     }
   }
 
