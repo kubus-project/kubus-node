@@ -488,6 +488,51 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
+  test('a restart in the gap after ready is answered, before awaiting is recorded, finds the review parked with the backend: the sweep records it and keeps the set', async () => {
+    // The record says `uploaded` although the backend has parked the review (the answer to `ready` was not recorded here). Its attempt is
+    // parked, so the two-hour window does not release the set; the backend's answer, for the set this Node uploaded, is what counts.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      expect(review.state).toBe('awaiting');
+      const recorded = await readRecord();
+      await leaveRecord({ maskReview: { ...(recorded.maskReview as Record<string, unknown>), state: 'uploaded' } });
+      const second = makeHarness();
+      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      expect((await readRecord()).maskReview).toMatchObject({ state: 'awaiting' });
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+      // Parked, so the set is kept for as long as the backend holds the review, and asked about at most every ten minutes.
+      vi.setSystemTime(Date.now() + 3 * 24 * 60 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a review the backend holds for another set is not taken as the parked review of this record: the two-hour window applies', async () => {
+    // The digest the backend names for its set must be the one this Node was given for its upload (ruling 20). Another set awaiting
+    // is not this attempt's parked review, so the record stays uploaded and the ordinary window releases what it holds.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const recorded = await readRecord();
+      await leaveRecord({ maskReview: { ...(recorded.maskReview as Record<string, unknown>), state: 'uploaded' } });
+      const second = makeHarness();
+      second.api.getMaskReview.mockResolvedValueOnce({ state: 'awaiting', manifestSha256: 'f'.repeat(64) });
+      vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a cancel while awaiting removes the review set and the stage directories, and the cleanup is reported complete', async () => {
     const { bridge } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
