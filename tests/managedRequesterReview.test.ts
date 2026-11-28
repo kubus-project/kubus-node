@@ -677,15 +677,15 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('an attempt holding a review set that nobody advances is swept after half an hour, not after six hours', async () => {
-    // The backend expires a review and fails the attempt, and never hands it to this Node again: the sweep is what releases
-    // the unmasked originals, so the review window must be the short one.
+  test('an attempt holding a review set that nobody advances is swept after two hours, not after six hours', async () => {
+    // The backend fails an attempt an hour after its lease lapses and never hands it out again, so the sweep is what releases
+    // the unmasked originals. The window is that hour plus the lease, not the six hours of an ordinary attempt.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const first = makeHarness();
       await first.bridge.advance(nodeId, reviewAttempt());
       const second = makeHarness();
-      vi.setSystemTime(Date.now() + 29 * 60_000);
+      vi.setSystemTime(Date.now() + 119 * 60_000);
       await second.bridge.sweep(nodeId);
       expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
       expect(calls.some(call => call.action === 'cleanup')).toBe(false);
@@ -694,6 +694,27 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
       expect(await exists(path.join(root(), 'review'))).toBe(false);
       expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
       expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a restart inside the hour the backend keeps a claim resumable resumes the attempt with its review set, and removes nothing', async () => {
+    // A Node that was off for thirty-five minutes starts again while the backend still hands the attempt back: its lease has
+    // lapsed, but the claim only goes stale an hour later. The sweep that runs before the claim must keep the set.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const first = makeHarness();
+      await first.bridge.advance(nodeId, reviewAttempt());
+      vi.setSystemTime(Date.now() + 35 * 60_000);
+      const second = makeHarness();
+      second.api.claimReconstruction.mockResolvedValueOnce(reviewAttempt());
+      await second.bridge.tick();
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+      // Resumed at the review that is waiting, not made again: stage A ran once, and the lease was renewed.
+      expect(runs).toHaveLength(1);
+      expect(calls.some(call => call.action === 'progress' && call.body.stage === 'awaiting_mask_review')).toBe(true);
     } finally {
       vi.useRealTimers();
     }
