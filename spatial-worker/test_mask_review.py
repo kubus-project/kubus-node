@@ -774,6 +774,34 @@ class StageBCoversEveryFill(MaskReviewCase):
         self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
 
 
+class StageBRefusesItsOwnCapture(MaskReviewCase):
+    """The output's dataset directory is removed before stage B reads its capture: a shared directory is refused first."""
+
+    def stage_a_as_a_capture(self, destination):
+        work, _ = self.collect()
+        shutil.copytree(work / "dataset", destination / "dataset")
+        shutil.copytree(work / "review", destination / "review")
+        decisions = {f"photo_{index:05d}": {"regions": {"1": "show"}} for index in range(30)}
+        (destination / "apply.json").write_text(json.dumps({"schema": mr.APPLY_SCHEMA, "decisionsSha256": "a" * 64, "images": decisions}), encoding="utf-8")
+        return destination
+
+    def assert_refused_and_stage_a_kept(self, capture, work):
+        with self.assertRaises(vp.WorkerError) as raised:
+            ss.apply_reviewed_set(FakeColmap(), capture, work, self.progress, convert=fake_convert(first_n(10_000)))
+        self.assertEqual((raised.exception.code, raised.exception.status), ("prepared_dataset_invalid", 500))
+        self.assertTrue((capture / "dataset" / "transforms.json").is_file())
+        self.assertEqual(len(list((capture / "dataset" / "images").glob("*.jpg"))), 30)
+
+    def test_an_output_that_is_the_capture_is_refused_before_stage_a_is_removed(self):
+        capture = self.stage_a_as_a_capture(self.root / "same")
+        self.assert_refused_and_stage_a_kept(capture, capture)
+
+    def test_a_capture_inside_the_output_dataset_is_refused_before_stage_a_is_removed(self):
+        output = self.root / "output"
+        capture = self.stage_a_as_a_capture(output / "dataset" / "capture")
+        self.assert_refused_and_stage_a_kept(capture, output)
+
+
 class NamesAreWhole(MaskReviewCase):
     """A trailing newline is not the end of a name, an index or a digest: each check matches the whole value."""
 
