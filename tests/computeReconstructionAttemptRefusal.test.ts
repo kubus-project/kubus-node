@@ -5,12 +5,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KubusApiError } from '../src/backend/kubusApiClient.js';
 import { RemoteComputeRuntime } from '../src/compute/remoteComputeRuntime.js';
 import { PRIVATE_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
+import { ManagedPins, canonicalPinCid } from '../src/ipfs/managedPins.js';
 import { LocalStore } from '../src/state/localStore.js';
+import { completedKuboError } from './fixtures/kuboErrors.js';
+import { syntheticCid } from './fixtures/contentIds.js';
 
 /**
  * The generic compute route (`POST /api/compute/jobs`) refuses a private-output job with 403 COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED
  * The local caller must see that as a readable local error with its own code, not as the
  * backend's message wrapped in a 500. Every other job, and every other 403, is left as it was.
+ *
+ * The encrypted input is pinned before the backend is asked, so a refused submission must not leave that pin behind: the
+ * refusal releases it (or leaves it listed as pending while pin release is switched off), and nothing is forgotten.
  */
 
 const roots: string[] = [];
@@ -20,25 +26,45 @@ afterEach(async () => {
 });
 
 const PRIVATE_PROVIDER = { nodeId: 'synthetic-provider', encryptionPublicKey: 'synthetic-key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL };
+const cid = syntheticCid('compute-refusal-input');
+const refusal = () => new KubusApiError('Kubus API POST /api/compute/jobs failed with HTTP 403', 403, { success: false, code: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' });
 
-async function fixture(createError?: unknown) {
+interface FixtureOptions { createError?: unknown; pinAddError?: unknown; releaseEnabled?: boolean }
+
+async function fixture(options: FixtureOptions = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-compute-refusal-'));
   roots.push(root);
   const store = new LocalStore(path.join(root, 'state.json'));
   await store.load();
+  const pins = new Set<string>();
+  const kubo = {
+    pinLs: vi.fn(async () => ({ Keys: Object.fromEntries([...pins].map(value => [value, { Type: 'recursive' }])) })),
+    pinAdd: vi.fn(async (value: string) => { if (options.pinAddError !== undefined) throw options.pinAddError; pins.add(value); }),
+    pinRm: vi.fn(async (value: string) => { pins.delete(value); }),
+  };
+  const config = { localDataPath: root, managedPinReleaseEnabled: options.releaseEnabled === true };
   const api = {
     createRemoteComputeJob: vi.fn(async (_payload: Record<string, unknown>): Promise<unknown> => {
-      if (createError !== undefined) throw createError;
+      if (options.createError !== undefined) throw options.createError;
       return { id: 'synthetic-job', state: 'PENDING' };
     }),
   };
+  // Mirrors PrivatePayloadTransport.encryptCapture: the record and the pin are taken under the owner the caller chose, before any job exists.
+  const transport = {
+    encryptCapture: vi.fn(async (_captureId: string, _providerNodeId: string, _key: string, encryptOptions: { pinOwner?: string } = {}) => {
+      const pinOwner = encryptOptions.pinOwner;
+      if (!pinOwner) throw new Error('synthetic transport requires the caller to choose the pin owner');
+      await store.update(state => { (state.privateComputeCids ??= {})[cid] = { role: 'encrypted_input', createdAt: new Date().toISOString(), pinOwner, submissionState: 'prepared' }; });
+      await new ManagedPins(kubo as never, store).acquire(cid, pinOwner);
+      return { inputCid: cid, inputBytes: 1, inputHash: 'h', inputKeyEnvelope: {}, jobSpec: {} };
+    }),
+  };
   const runtime = new RemoteComputeRuntime({
-    store, kubo: {}, config: { localDataPath: root }, api,
-    transport: { encryptCapture: async () => ({ inputCid: 'synthetic-input', inputBytes: 1, inputHash: 'h', inputKeyEnvelope: {}, jobSpec: {} }) },
+    store, kubo, config, api, transport,
     gate: { assertUsefulOperation: async () => undefined },
     jobs: {}, captures: {}, identity: {}, logger: { warn: vi.fn(), info: vi.fn() },
   } as never);
-  return { runtime, api, store };
+  return { runtime, api, store, kubo, pins, config, transport };
 }
 
 const request = (privateOutput: boolean | undefined) => ({
@@ -48,7 +74,7 @@ const request = (privateOutput: boolean | undefined) => ({
 
 describe('the generic compute route refuses private output', () => {
   it('a private-output job the backend refuses is a readable local error with its own code', async () => {
-    const { runtime, api } = await fixture(new KubusApiError('Kubus API POST /api/compute/jobs failed with HTTP 403', 403, { success: false, code: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' }));
+    const { runtime, api } = await fixture({ createError: refusal() });
     const failure = await runtime.requestJob(request(true) as never).then(() => undefined, (error: unknown) => error) as (Error & { statusCode?: number; code?: string; details?: Record<string, unknown> }) | undefined;
     expect(api.createRemoteComputeJob).toHaveBeenCalledTimes(1);
     expect(api.createRemoteComputeJob.mock.calls[0]![0]).toMatchObject({ jobSpec: { outputMode: PRIVATE_OUTPUT_PROTOCOL } });
@@ -60,29 +86,70 @@ describe('the generic compute route refuses private output', () => {
   });
 
   it('the backend names the code under errorCode too, and that is read the same way', async () => {
-    const { runtime } = await fixture(new KubusApiError('refused', 403, { success: false, errorCode: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' }));
+    const { runtime } = await fixture({ createError: new KubusApiError('refused', 403, { success: false, errorCode: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' }) });
     await expect(runtime.requestJob(request(true) as never)).rejects.toMatchObject({ statusCode: 403, code: 'compute_reconstruction_attempt_required' });
   });
 
   it('any other 403 from the compute route is passed on as it was', async () => {
-    const refusal = new KubusApiError('forbidden', 403, { success: false, code: 'SOMETHING_ELSE' });
-    const { runtime } = await fixture(refusal);
-    await expect(runtime.requestJob(request(true) as never)).rejects.toBe(refusal);
+    const other = new KubusApiError('forbidden', 403, { success: false, code: 'SOMETHING_ELSE' });
+    const { runtime } = await fixture({ createError: other });
+    await expect(runtime.requestJob(request(true) as never)).rejects.toBe(other);
   });
 
-  it('a refusal the backend gives before it creates the job leaves the encrypted input record as it was', async () => {
-    const { runtime, store } = await fixture(new KubusApiError('refused', 403, { success: false, code: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' }));
-    const before = { role: 'encrypted_input' as const, createdAt: '2026-11-28T00:00:00.000Z', submissionState: 'prepared' as const };
-    await store.update(state => { (state.privateComputeCids ??= {})['synthetic-input'] = { ...before }; });
+  it('a refusal releases the encrypted input the submission pinned, once pin release is on', async () => {
+    const { runtime, api, store, kubo, pins } = await fixture({ createError: refusal(), releaseEnabled: true });
     await expect(runtime.requestJob(request(true) as never)).rejects.toMatchObject({ code: 'compute_reconstruction_attempt_required' });
-    expect(store.snapshot().privateComputeCids!['synthetic-input']).toEqual(before);
+    expect(api.createRemoteComputeJob).toHaveBeenCalledTimes(1);
+    expect(kubo.pinRm).toHaveBeenCalledWith(canonicalPinCid(cid));
+    expect(pins.size).toBe(0);
+    expect(store.snapshot().privateComputeCids![cid]!.releasedAt).toBeDefined();
+    expect(store.snapshot().managedPins![canonicalPinCid(cid)]!.state).toBe('released');
+    expect(runtime.cleanupDiagnostics()).toMatchObject({ managedInputUnpinsPending: 0, requesterSubmissionsUnconfirmed: 0 });
+  });
+
+  it('with pin release switched off, the refused input stays listed as a pending release and is counted, then released by the reconcile pass', async () => {
+    const { runtime, kubo, pins, store, config } = await fixture({ createError: refusal() });
+    await expect(runtime.requestJob(request(true) as never)).rejects.toMatchObject({ code: 'compute_reconstruction_attempt_required' });
+    expect(kubo.pinRm).not.toHaveBeenCalled();
+    expect(pins.has(canonicalPinCid(cid))).toBe(true);
+    const managed = store.snapshot().managedPins![canonicalPinCid(cid)]!;
+    expect(managed.state).toBe('release_pending');
+    expect(Object.keys(managed.owners)).toHaveLength(0);
+    expect(runtime.cleanupDiagnostics().managedInputUnpinsPending).toBe(1);
+    config.managedPinReleaseEnabled = true;
+    await runtime.reconcileProviderCleanup();
+    expect(kubo.pinRm).toHaveBeenCalledWith(canonicalPinCid(cid));
+    expect(pins.size).toBe(0);
+    expect(runtime.cleanupDiagnostics().managedInputUnpinsPending).toBe(0);
+  });
+
+  it('a refusal whose pin release fails still reports the refusal, and the failed release stays listed for the retry', async () => {
+    const { runtime, kubo, store, config } = await fixture({ createError: refusal(), releaseEnabled: true });
+    kubo.pinRm.mockRejectedValueOnce(completedKuboError('synthetic pin RPC offline'));
+    await expect(runtime.requestJob(request(true) as never)).rejects.toMatchObject({ code: 'compute_reconstruction_attempt_required' });
+    expect(store.snapshot().managedPins![canonicalPinCid(cid)]!.state).toBe('release_pending');
+    expect(runtime.cleanupDiagnostics().managedInputUnpinsPending).toBe(1);
+    await runtime.reconcileProviderCleanup();
+    expect(config.managedPinReleaseEnabled).toBe(true);
+    expect(runtime.cleanupDiagnostics().managedInputUnpinsPending).toBe(0);
+  });
+
+  it('a submission that fails while its input is being pinned leaves no pin unlisted', async () => {
+    const { runtime, api, kubo, store } = await fixture({ pinAddError: new Error('synthetic pin add failure') });
+    await expect(runtime.requestJob(request(true) as never)).rejects.toThrow('synthetic pin add failure');
+    expect(api.createRemoteComputeJob).not.toHaveBeenCalled();
+    expect(kubo.pinRm).not.toHaveBeenCalled();
+    expect(store.snapshot().managedPins![canonicalPinCid(cid)]!.state).toBe('release_pending');
+    expect(runtime.cleanupDiagnostics().managedInputUnpinsPending).toBe(1);
   });
 
   it('any other failure of the submission still retains the encrypted input for reconciliation', async () => {
-    const { runtime, store } = await fixture(new KubusApiError('upstream lost the response', 500, { success: false }));
-    await store.update(state => { (state.privateComputeCids ??= {})['synthetic-input'] = { role: 'encrypted_input', createdAt: '2026-11-28T00:00:00.000Z', submissionState: 'prepared' }; });
+    const { runtime, kubo, pins, store } = await fixture({ createError: new KubusApiError('upstream lost the response', 500, { success: false }), releaseEnabled: true });
     await expect(runtime.requestJob(request(true) as never)).rejects.toThrow('upstream lost the response');
-    expect(store.snapshot().privateComputeCids!['synthetic-input']).toMatchObject({ submissionState: 'unconfirmed', submissionReconciliationRequired: true });
+    expect(store.snapshot().privateComputeCids![cid]).toMatchObject({ submissionState: 'unconfirmed', submissionReconciliationRequired: true });
+    expect(kubo.pinRm).not.toHaveBeenCalled();
+    expect(pins.has(canonicalPinCid(cid))).toBe(true);
+    expect(runtime.cleanupDiagnostics().requesterSubmissionsUnconfirmed).toBe(1);
   });
 
   it('a job without private output is not refused by the route and carries no output mode', async () => {
