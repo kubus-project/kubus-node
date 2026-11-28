@@ -19,6 +19,8 @@ import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute
 const nodeId = '44444444-4444-4444-8444-444444444444';
 const A = '9b6f6f0e-2d3c-4b8a-9a52-6c1f3e0d7a11';
 const B = '3d1f9c2a-7b4e-4c1d-8e2f-5a6b7c8d9e0f';
+const C = '5c1e0a7b-3f2d-4e6a-9b8c-1d2e3f4a5b6c';
+const D = '7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b';
 const providerA = '66666666-6666-4666-8666-666666666666';
 const PHOTO_ID = '11111111-1111-4111-8111-111111111111';
 const photo = Buffer.from('a photo of the artwork, eleven bytes over a chunk');
@@ -36,6 +38,10 @@ let cancelled: Set<string>;
 let claims: string[];
 let calls: Array<{ id: string; action: string; body: Record<string, unknown> }>;
 let failures: Array<{ id: string; code: string }>;
+/** What the claim says of an attempt beyond its review: a state the attempt is in (`waiting_for_node`, say) for the claims that follow. */
+let attemptOverrides: Map<string, Partial<ManagedReconstruction>>;
+/** The attempts no provider has capacity for: their matching waits, and a waiting attempt keeps its capture. */
+let providerless: Set<string>;
 
 const root = (id: string) => path.join(dataRoot, 'private', 'reconstructions', id);
 const exists = (file: string) => fs.stat(file).then(() => true, () => false);
@@ -58,6 +64,7 @@ function claimView(id: string, overrides: Partial<ManagedReconstruction> = {}): 
     chunkSizeBytes: 16, cancelRequested: cancelled.has(id), computeJobId: null, providerNodeId: null, candidateDraftId: null, leaseExpiresAt: null,
     files: [{ id: PHOTO_ID, format: 'jpeg', sizeBytes: photo.length, sha256: sha(photo) }],
     maskReview: { required: id === A, state: id === A ? state : null } as ManagedReconstruction['maskReview'],
+    ...attemptOverrides.get(id),
     ...overrides,
   } as ManagedReconstruction;
 }
@@ -144,7 +151,7 @@ function harness() {
       calls.push({ id, action, body });
       if (action === 'progress') return claimView(id, { state: body.state as ManagedReconstruction['state'], cancelRequested: cancelled.has(id) });
       if (action.startsWith('mask-review')) return reviewRoute(id, action, body);
-      if (action === 'providers') return [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
+      if (action === 'providers') return providerless.has(id) ? [] : [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
       if (action === 'compute-job') return { computeJobId: '88888888-8888-4888-8888-888888888888' };
       if (action === 'failure') { failures.push({ id, code: String(body.code) }); return {}; }
       return {};
@@ -182,6 +189,8 @@ beforeEach(async () => {
   claims = [];
   calls = [];
   failures = [];
+  attemptOverrides = new Map();
+  providerless = new Set();
 });
 afterEach(async () => {
   vi.useRealTimers();
@@ -294,27 +303,41 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     expect(failures).toEqual([]);
   });
 
-  test('a run another attempt\'s record still names is stopped before this attempt starts its own run', async () => {
+  test('a run another attempt\'s record still names makes this attempt wait: nothing is stopped, reported or started, and the claim returns it later', async () => {
     const { prepare, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
     await leaveRecord(B, { prepareJobId: 'b-orphan-run' });
     claims.push(A);
-    await bridgeWith().tick();
+    await bridge.tick();
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(actionsFor(A)).toEqual([]);
+    expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-orphan-run');
+    expect(await exists(path.join(root(A), 'review'))).toBe(false);
+    // B is served: its own record names the run, so its own pass stops that run before it starts its own.
+    claims.push(B);
+    await bridge.tick();
     expect(cancelPrepare).toHaveBeenCalledWith('b-orphan-run');
     expect(cancelPrepare.mock.invocationCallOrder[0]).toBeLessThan(prepare.mock.invocationCallOrder[0]!);
     expect(await readRecord(B)).not.toHaveProperty('prepareJobId');
+    // A is served again, and collects now that no run is recorded.
+    claims.push(A);
+    await bridge.tick();
     expect(await readRecord(A)).toMatchObject({ maskReview: { state: 'awaiting' } });
+    expect(failures).toEqual([]);
   });
 
-  test('a run that cannot be confirmed stopped keeps the other attempt\'s run recorded, and starts nothing', async () => {
+  test('a run another attempt\'s record names is left running, whatever a stop would answer: this attempt starts nothing and asks for no stop', async () => {
     const { prepare, cancelPrepare, bridgeWith } = harness();
     await leaveRecord(B, { prepareJobId: 'b-unconfirmed' });
     cancelPrepare.mockRejectedValueOnce(Object.assign(new Error('worker_quiescence_unverified'), { code: 'worker_quiescence_unverified' }));
     claims.push(A);
-    // The pass fails (the timer logs it, as for any failed pass) and the next one tries again.
-    await expect(bridgeWith().tick()).rejects.toThrow('worker_quiescence_unverified');
+    await expect(bridgeWith().tick()).resolves.toBeUndefined();
+    expect(cancelPrepare).not.toHaveBeenCalled();
     expect(prepare).not.toHaveBeenCalled();
     expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-unconfirmed');
     expect(await exists(path.join(root(A), 'review'))).toBe(false);
+    expect(failures).toEqual([]);
   });
 
   test('a parked review the artist has decided is kept by the sweep until its attempt is claimed and applied', async () => {
@@ -360,5 +383,141 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     expect(await exists(path.join(root(A), 'stage-a', 'dataset', 'prepared.json'))).toBe(true);
     expect(actionsFor(A)).not.toContain('cleanup');
     expect(await readRecord(A)).toMatchObject({ maskReview: { state: 'awaiting' } });
+  });
+});
+
+describe('mask review: a Node that serves its attempts in turn waits for another attempt\'s run and never stops it', () => {
+  /** A plain attempt that has run its prepare and holds its capture; it then waits for a provider, which none has. */
+  async function captured(bridge: ManagedRequesterBridge, id: string): Promise<void> {
+    providerless.add(id);
+    claims.push(id);
+    await bridge.tick();
+    attemptOverrides.set(id, { state: 'waiting_for_node' });
+    expect(await readRecord(id)).toHaveProperty('captureId');
+  }
+
+  /** Decides the review the test parked: the backend holds the decisions, and the attempt is unparked. */
+  function decide(): void {
+    review(A).state = 'decided';
+    Object.assign(review(A), { decisions: DECISIONS, decisionsSha256: canonicalSha256(DECISIONS) });
+  }
+
+  test('a decided review is applied on its own turn while another attempt waits for a provider, and that attempt is not disturbed', async () => {
+    const { prepare, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    await captured(bridge, B);
+    const capture = (await readRecord(B)).captureId;
+    decide();
+    const mark = calls.length;
+    const runs = prepare.mock.calls.length;
+    // The claims alternate: B waits, A applies and then matches, and B waits again.
+    claims.push(B, A, B);
+    await bridge.tick();
+    await bridge.tick();
+    await bridge.tick();
+    expect(review(A).state).toBe('applied');
+    expect(actionsFor(A)).toEqual(expect.arrayContaining(['mask-review/applied', 'compute-job']));
+    // One run for A's stage B, and none for B, which is not stopped, failed or cleaned up.
+    expect(prepare.mock.calls.length - runs).toBe(1);
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(failures).toEqual([]);
+    expect(calls.slice(mark).filter(call => call.id === B).map(call => call.action)).toEqual(['providers', 'progress', 'providers', 'progress']);
+    expect(await readRecord(B)).toMatchObject({ captureId: capture });
+    expect(await exists(path.join(root(B), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+  });
+
+  test('a decided review waits, with no report and no read, while another attempt\'s worker run is recorded, and applies once that run has ended', async () => {
+    const { api, prepare, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    decide();
+    // B's run is started and its answer is lost: the pass fails, and B's record still names the run.
+    prepare.mockImplementationOnce(async () => { throw new Error('the worker connection was lost'); });
+    claims.push(B);
+    await expect(bridge.tick()).rejects.toThrow('the worker connection was lost');
+    expect(await readRecord(B)).toHaveProperty('prepareJobId');
+    const mark = calls.length;
+    const runs = prepare.mock.calls.length;
+    const reads = api.getMaskReview.mock.calls.length;
+    // A is served while B's run is recorded: it makes no call at all, runs nothing and stops nothing.
+    claims.push(A);
+    await bridge.tick();
+    expect(calls.slice(mark)).toEqual([]);
+    expect(api.getMaskReview.mock.calls.length).toBe(reads);
+    expect(prepare.mock.calls.length).toBe(runs);
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(review(A).state).toBe('decided');
+    // B is served: its own pass stops its own run, and its new run ends.
+    claims.push(B);
+    await bridge.tick();
+    expect(cancelPrepare).toHaveBeenCalledTimes(1);
+    expect(await readRecord(B)).not.toHaveProperty('prepareJobId');
+    expect(actionsFor(B)).toContain('compute-job');
+    // A is served after B's run has ended: it applies.
+    claims.push(A);
+    await bridge.tick();
+    expect(review(A).state).toBe('applied');
+    expect(actionsFor(A)).toContain('mask-review/applied');
+    expect(failures).toEqual([]);
+  });
+
+  test('three leased attempts are served in turn, and each pass reports for the one it serves and for no other', async () => {
+    const { bridgeWith } = harness();
+    const bridge = bridgeWith();
+    for (const id of [B, C, D]) await captured(bridge, id);
+    const order = [B, C, D, B, C, D];
+    claims.push(...order);
+    for (const id of order) {
+      const before = calls.length;
+      await bridge.tick();
+      const served = calls.slice(before);
+      expect(served.map(call => call.action)).toEqual(['providers', 'progress']);
+      expect(new Set(served.map(call => call.id))).toEqual(new Set([id]));
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test('a cancel requested for a decided review is carried out while another attempt\'s run is recorded, and that run is not stopped', async () => {
+    const { prepare, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    decide();
+    await leaveRecord(B, { prepareJobId: 'b-live-run' });
+    cancelled.add(A);
+    const runs = prepare.mock.calls.length;
+    claims.push(A);
+    await bridge.tick();
+    expect(actionsFor(A)).toEqual(expect.arrayContaining(['cancelled', 'cleanup']));
+    expect(actionsFor(A).filter(action => action === 'cancelled')).toHaveLength(1);
+    expect(prepare.mock.calls.length).toBe(runs);
+    expect(cancelPrepare).not.toHaveBeenCalled();
+    expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-live-run');
+    expect(await exists(path.join(root(A), 'review'))).toBe(false);
+    expect(failures).toEqual([]);
+  });
+
+  test('the parked review is asked about at most every ten minutes while the Node serves another attempt on every pass', async () => {
+    const { api, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    await captured(bridge, B);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    const askedBefore = api.getMaskReview.mock.calls.filter(call => call[0] === A).length;
+    // One pass a minute for half an hour, each serving B, with the sweep before it running as often as it is due.
+    for (let minute = 1; minute <= 30; minute += 1) {
+      vi.setSystemTime(start + minute * 60_000);
+      claims.push(B);
+      await bridge.tick();
+    }
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === A).length - askedBefore).toBe(3); // minutes 1, 11 and 21
+    expect(await exists(path.join(root(A), 'review', 'review.json'))).toBe(true);
+    expect(actionsFor(A)).not.toContain('cleanup');
+    expect(failures).toEqual([]);
   });
 });
