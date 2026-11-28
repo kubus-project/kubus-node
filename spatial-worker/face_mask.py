@@ -29,8 +29,8 @@ A real face inside an exclude box would silently stay unmasked, so the run count
 the near-certain detections (score 0.9 or more with a face-shaped layout) that each
 box swallowed and FAILS unless the count equals `expectStrong`, which the reviewer
 sets after looking at the image. A box covering more than a third of the image needs
-`"allowLarge": true`. Nothing about a face is stored except the number of regions per
-image.
+`"allowLarge": true`. Nothing about a face is stored in a prepared dataset's record except the number of regions per
+image; the mask review set (`mask_review.py`) is the one place the boxes are kept, private to the job's output.
 
 A large face (wider than 12 percent of the short side) is masked only when near-certain (score 0.9 or more
 with a face-shaped layout): the coarse passes that see large faces also score walls, and above all the painted
@@ -350,7 +350,8 @@ class FaceMasker:
         # Large detections that were not masked (not near-certain), once per face and not where a mask already is.
         unmasked = [box for box, _ in merge_detections(self._large_skipped)
                     if not any(_iou(box, kept) >= MERGE_IOU or _overlap_of_smaller(box, kept) >= MERGE_CONTAINED for kept, _ in merged)]
-        self.last_review = {"largeBelowCertain": len(unmasked)}
+        # The boxes themselves are kept for the mask review (`find_regions` grows them into the flagged regions).
+        self.last_review = {"largeBelowCertain": len(unmasked), "boxes": unmasked}
         return merged
 
     def find_regions(self, rgb: Any, manual: dict | None = None, audit: list | None = None, review: dict | None = None) -> list:
@@ -363,6 +364,9 @@ class FaceMasker:
         for every box, so a reviewer can see what each one swallowed. `review`, when given, receives the counts a human
         should look at: `weakExcluded` (weaker detections swallowed by an exclude box that did not state `expectWeak`)
         and `largeBelowCertain` (large detections of score 0.4 or more that were not masked because they were not near-certain).
+        It also receives the boxes behind those decisions, in pixels of `rgb`, for the mask review: `filled` (every region
+        this returns, the grown detections and the manual adds) and `flagged` (the grown boxes of the `largeBelowCertain`
+        detections, which were not filled). Only the caller that keeps the review set reads them.
         """
         height, width = rgb.shape[:2]
         manual = manual or {}
@@ -385,11 +389,14 @@ class FaceMasker:
                                   + (f" and {entry['expect_weak']}" if entry["expect_weak"] is not None else ""))
         if mismatches:
             raise FaceMaskingError("; ".join(mismatches) + " (look at the image, then set expectStrong / expectWeak)")
-        if review is not None:
-            review["weakExcluded"] = sum(entry["weak"] for entry in excludes if entry["expect_weak"] is None)
-            review["largeBelowCertain"] = int((getattr(self, "last_review", None) or {}).get("largeBelowCertain", 0))
         added = [box for box in (_fraction_box(raw, width, height) for raw in manual.get("add", [])) if box]
         regions += added  # every region is filled; overlapping fills are harmless, a dropped one would leave pixels
+        if review is not None:
+            last = getattr(self, "last_review", None) or {}
+            review["weakExcluded"] = sum(entry["weak"] for entry in excludes if entry["expect_weak"] is None)
+            review["largeBelowCertain"] = int(last.get("largeBelowCertain", 0))
+            review["filled"] = [tuple(int(value) for value in region) for region in regions]
+            review["flagged"] = [grow_box(box, width, height) for box in last.get("boxes", [])]
         return regions
 
     def mask_array(self, rgb: Any, manual: dict | None = None, audit: list | None = None, review: dict | None = None) -> tuple:
@@ -592,6 +599,8 @@ def mask_frame_sequence(masker: "FaceMasker", directory: pathlib.Path, names: li
             exif = opened.info.get("exif")
             image = opened.convert("RGB")
         regions = found[index] + extra[index]
+        if review is not None:
+            review[index]["filled"] = [tuple(int(value) for value in region) for region in regions]  # the neighbour check's regions too
         result = Image.fromarray(fill_regions(np.asarray(image), regions))
         if path.suffix.lower() in (".jpg", ".jpeg"):
             result.save(path, "JPEG", quality=95, **({"exif": exif} if exif else {}))
@@ -689,7 +698,8 @@ def mask_directory(input_dir: pathlib.Path, output_dir: pathlib.Path, manual: di
         for item in audit:
             if not item["ok"]:
                 audits.append({"image": name, **item})
-        needs_look = {key: value for key, value in review.items() if value}
+        # Counts only: the boxes the review keeps (`filled`, `flagged`) are coordinates and never reach the report.
+        needs_look = {key: value for key, value in review.items() if value and key in ("weakExcluded", "largeBelowCertain")}
         if needs_look:
             looks.append({"image": name, **needs_look})
         target = output_dir / (pathlib.Path(name).stem + (".jpg" if exif is not None else ".png"))
