@@ -390,14 +390,18 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('a stage B record that names other decisions than the ones applied is not kept', async () => {
+  test('a stage B record that names other decisions than the ones applied fails the attempt, and is not kept or re-run', async () => {
     const { bridge } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture());
     worker.wrongRecordDigest = true;
-    await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toMatchObject({ code: 'mask_review_record_mismatch' });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['face_masking_failed']);
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
     expect(actions()).not.toContain('mask-review/applied');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(runs).toHaveLength(2);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
   test('a review set the worker wrote unreadably fails as masking did not run, and nothing is uploaded', async () => {

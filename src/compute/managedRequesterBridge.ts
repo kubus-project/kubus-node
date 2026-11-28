@@ -826,9 +826,14 @@ export class ManagedRequesterBridge {
       await this.failPrepared(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(outcome.inputs) : outcome.inputs, details);
       return false;
     }
-    // The worker's record must name these decisions, or nothing is kept from this run.
+    // The worker's record must name these decisions, or nothing is kept from this run. A run that cannot be trusted is a
+    // failure, not a retry: another stage B run would be hours of work for the same answer.
     const record = await this.maskReviewRecord(outcome.datasetDirectory);
-    if (!record || record.decisionsSha256 !== decisionsSha256) throw Object.assign(new Error('mask_review_record_mismatch'), { code: 'mask_review_record_mismatch' });
+    if (!record || record.decisionsSha256 !== decisionsSha256) {
+      this.deps.logger.warn({ code: 'managed_requester_mask_review_record_mismatch', reconstructionId: id }, 'the worker did not record the decisions it was given; the dataset is not kept');
+      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      return false;
+    }
     await this.storeCapture(attempt, outcome.datasetDirectory, work, await this.readState(id));
     await this.removeReview(id);
     await this.recordApplied(nodeId, attempt, await this.readState(id));
