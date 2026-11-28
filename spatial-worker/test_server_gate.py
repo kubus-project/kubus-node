@@ -311,6 +311,23 @@ class ServerGateTests(unittest.TestCase):
         self.assertTrue((output / "review" / "review.json").is_file())
         self.assertTrue((output / "review" / "original" / "photo_00000.jpg").is_file())
 
+    def test_a_collect_without_face_masking_is_refused_before_any_work_starts(self):
+        from unittest import mock
+
+        from video_pipeline import WorkerError
+
+        root = pathlib.Path(self.temp.name) / "shared"
+        request = self.request.model_copy(update={
+            "captureDirectory": str(root / "capture"), "outputDirectory": str(root / "output"),
+            "input": {"mode": "source_set", "maskReview": "collect"},  # no maskFaces: nothing would be masked
+        })
+        with mock.patch.object(self.server, "SHARED_ROOT", root.resolve()), \
+                mock.patch.object(self.server.torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(self.server, "prepare_only", side_effect=AssertionError("a review set without masking was collected")):
+            with self.assertRaises(WorkerError) as raised:
+                self.server.run_reconstruction(request)
+        self.assertEqual(raised.exception.code, "mask_review_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()
