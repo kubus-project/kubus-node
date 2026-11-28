@@ -259,6 +259,15 @@ async function leaveRecord(patch: Record<string, unknown>): Promise<void> {
 }
 const actions = () => calls.map(call => call.action);
 
+/** Waits until the bridge has reported `stage` to the backend, so a test can act while that run is in progress. */
+async function untilProgressed(stage: string): Promise<void> {
+  for (let tries = 0; tries < 5000; tries += 1) {
+    if (calls.some(call => call.action === 'progress' && call.body.stage === stage)) return;
+    await new Promise(resolve => setTimeout(resolve, 1));
+  }
+  throw new Error(`no progress report for ${stage}`);
+}
+
 beforeEach(async () => {
   dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-mask-review-'));
   sources = new Map([[PHOTO_ID, photo], [CLIP_ID, clip]]);
@@ -742,6 +751,30 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test('a cancel that arrives while stage B runs keeps nothing and reports nothing applied, and the next pass cancels the attempt', async () => {
+    // Stage B can take an hour. A cancel that the lease renewal reports during the run must stop the attempt before its capture
+    // is kept and before the backend is told the decisions are applied, since the backend deletes the review's images then.
+    const { bridge, prepare, captures } = makeHarness({ leaseRenewMs: 1 });
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    cancelOnStage = 'applying_mask_review';
+    prepare.mockImplementationOnce(async input => {
+      await untilProgressed('applying_mask_review');
+      return runWorker(input);
+    });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(captures.registerRemote).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(failures).toEqual([]);
+    cancelOnStage = null;
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'apply-1'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
   test('a stage A run longer than the review window does not make its review set look abandoned when the pass ends', async () => {

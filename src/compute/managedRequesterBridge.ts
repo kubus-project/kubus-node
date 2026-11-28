@@ -932,7 +932,7 @@ export class ManagedRequesterBridge {
    * Stage B: the decisions are fetched, their digest is checked over the canonical JSON as received, and the worker applies
    * them to the review set (`reviewed_set`). Its output must pass the face gate and must carry the same digest in its record;
    * only then is it kept as the capture, the review files are removed, and the backend is told the decisions are applied.
-   * Returns false when the attempt has been failed, or when the backend has not decided after all.
+   * Returns false when the attempt has been failed or cancelled, or when the backend has not decided after all.
    */
   private async applyReview(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     const id = attempt.id;
@@ -962,6 +962,9 @@ export class ManagedRequesterBridge {
     await fs.rm(work, { recursive: true, force: true });
     await fs.mkdir(work, { recursive: true, mode: 0o700 });
     const outcome = await this.runPrepare(nodeId, attempt, 'applying_mask_review', jobId => this.deps.prepare({ jobId, captureDirectory: input, outputDirectory: work, fileIds: this.fileIdsOf(attempt), review: { kind: 'apply' } }));
+    // A cancel that arrived while stage B ran is left to the next pass, which cancels the attempt and removes this run's output
+    // with the rest: nothing is kept, reported as applied or failed for an attempt the artist has cancelled. Stage A checks alike.
+    if (attempt.cancelRequested) return false;
     if (!outcome.ok) {
       await this.failPrepared(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
       return false;
