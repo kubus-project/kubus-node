@@ -38,7 +38,7 @@ async function fixture(createError?: unknown) {
     gate: { assertUsefulOperation: async () => undefined },
     jobs: {}, captures: {}, identity: {}, logger: { warn: vi.fn(), info: vi.fn() },
   } as never);
-  return { runtime, api };
+  return { runtime, api, store };
 }
 
 const request = (privateOutput: boolean | undefined) => ({
@@ -68,6 +68,21 @@ describe('the generic compute route refuses private output', () => {
     const refusal = new KubusApiError('forbidden', 403, { success: false, code: 'SOMETHING_ELSE' });
     const { runtime } = await fixture(refusal);
     await expect(runtime.requestJob(request(true) as never)).rejects.toBe(refusal);
+  });
+
+  it('a refusal the backend gives before it creates the job leaves the encrypted input record as it was', async () => {
+    const { runtime, store } = await fixture(new KubusApiError('refused', 403, { success: false, code: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' }));
+    const before = { role: 'encrypted_input' as const, createdAt: '2026-11-28T00:00:00.000Z', submissionState: 'prepared' as const };
+    await store.update(state => { (state.privateComputeCids ??= {})['synthetic-input'] = { ...before }; });
+    await expect(runtime.requestJob(request(true) as never)).rejects.toMatchObject({ code: 'compute_reconstruction_attempt_required' });
+    expect(store.snapshot().privateComputeCids!['synthetic-input']).toEqual(before);
+  });
+
+  it('any other failure of the submission still retains the encrypted input for reconciliation', async () => {
+    const { runtime, store } = await fixture(new KubusApiError('upstream lost the response', 500, { success: false }));
+    await store.update(state => { (state.privateComputeCids ??= {})['synthetic-input'] = { role: 'encrypted_input', createdAt: '2026-11-28T00:00:00.000Z', submissionState: 'prepared' }; });
+    await expect(runtime.requestJob(request(true) as never)).rejects.toThrow('upstream lost the response');
+    expect(store.snapshot().privateComputeCids!['synthetic-input']).toMatchObject({ submissionState: 'unconfirmed', submissionReconciliationRequired: true });
   });
 
   it('a job without private output is not refused by the route and carries no output mode', async () => {
