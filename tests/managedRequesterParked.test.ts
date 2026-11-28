@@ -300,7 +300,7 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     ['an untyped 404 (a route this backend does not serve, or a proxy in front of it)', new KubusApiError('Cannot GET', 404, undefined)],
     ['a 500', new KubusApiError('busy', 500, { success: false })],
   ])('a decision read that answers %s is no answer: the pass throws, nothing is failed, released or reported, and the next pass applies the decision', async (_label, refusal) => {
-    // Ruling 30: only the typed answers say anything about the review. The decision read is the one place a Node acts on a decided review,
+    // Only the typed answers say anything about the review. The decision read is the one place a Node acts on a decided review,
     // so an answer that is not typed cannot end the attempt: the set stays, the decision is read again on the next pass.
     const { api, bridgeWith } = harness();
     const bridge = bridgeWith();
@@ -631,7 +631,7 @@ describe('mask review: a failure for one attempt in a pass does not stop the att
   });
 });
 
-describe('mask review: a recorded worker run whose attempt claim no longer returns (ruling 31)', () => {
+describe('mask review: a recorded worker run whose attempt claim no longer returns', () => {
   /** Ticks once a minute from the start, with claim answering empty (nothing is handed out), and returns what the run owner was asked. */
   async function minutesIdle(bridge: ManagedRequesterBridge, start: number, minutes: number): Promise<void> {
     for (let minute = 1; minute <= minutes; minute += 1) {
@@ -705,8 +705,8 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
     expect(failures).toEqual([]);
   });
 
-  test('a run whose attempt is answered ended by a state refusal is not released by ruling 31: the run is kept and the backend asked again', async () => {
-    // Ruling 30 does not list a state refusal as an end, so ruling 31 does not end the run on it either.
+  test('a run whose attempt is answered ended by a state refusal is not released by the run owner check: the run is kept and the backend asked again', async () => {
+    // A state refusal is not an end of a review, so the run owner check does not end the run on it either.
     const { api, cancelPrepare, bridgeWith } = harness();
     const bridge = bridgeWith();
     vi.useFakeTimers({ toFake: ['Date'] });
