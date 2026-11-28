@@ -321,9 +321,10 @@ function isReviewTerminal(error: unknown): boolean {
  *
  * A 413 is named `mask_review_too_large`, so the artist is told the set is too big rather than
  * that the review failed. A 422 `SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE` is named `mask_review_unsupported`: the backend holds a picture
- * larger than the worker may send, either in size (the worker predates the backend's limit) or in body (the worker does not keep the
- * body under 64 KiB, and dense content at its limit comes within a few per cent of it, so a current worker can send one over). It is terminal and never
- * retried, like every refusal here. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
+ * over its limit, on its size (320 px an original, 256 px a crop) or its body (96 KiB an original, 64 KiB a crop). A current worker keeps
+ * every one of those limits itself (it steps the quality down until the body fits, and fails stage A rather than send a picture
+ * over), so this refusal means the worker is older than the backend's limits, or the picture was made past the worker's own check. It
+ * is terminal and never retried, like every refusal here. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
  */
 function reviewRefusal(error: unknown): unknown {
   if (!(error instanceof KubusApiError)) return error;
