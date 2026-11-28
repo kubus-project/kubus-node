@@ -205,6 +205,26 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertTrue(is_flat(dataset[y0:y1, x0:x1]))
         self.assertTrue(inside(original[y0:y1, x0:x1]))
 
+    def test_a_review_copy_that_cannot_be_written_stops_the_run_and_is_not_reported_as_unreadable(self):
+        """A full disk while the unmasked copy is written is not a photo the decoder could not read. The run stops and the
+        partial copy goes; before, the photo was dropped and the run then reported that no view was usable."""
+        capture = self.capture(1)
+        work = self.root / "work_full_disk"
+        real_save = Image.Image.save
+
+        def full_disk_for_originals(image, target, *args, **kwargs):
+            if "original" in pathlib.Path(target).parts:
+                pathlib.Path(target).write_bytes(b"partial")
+                raise OSError(28, "No space left on device")
+            return real_save(image, target, *args, **kwargs)
+
+        with mock.patch.object(Image.Image, "save", full_disk_for_originals):
+            with self.assertRaises(vp.WorkerError) as raised:
+                ss.prepare_source_set(FakeColmap(), capture, work, self.progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
+                                      convert=fake_convert(first_n(10_000)), review_dir=work / "review")
+        self.assertEqual(raised.exception.code, "mask_review_write_failed")
+        self.assertFalse((work / "review" / "original" / "photo_00000.jpg").exists())
+
     def test_too_many_regions_in_one_image_stops_the_collection(self):
         boxes = [(index * 8, 0, index * 8 + 6, 6) for index in range(65)]
         with self.assertRaises(vp.WorkerError) as raised:

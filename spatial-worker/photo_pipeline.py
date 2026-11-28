@@ -154,7 +154,12 @@ def prepare_photo(
     image.save(target, "JPEG", quality=95, exif=exif_bytes)
     if original is not None:
         # The same downscale as the masked copy, applied to the unmasked upright pixels.
-        (unmasked.resize(size, Image.LANCZOS) if size is not None else unmasked).save(original, "JPEG", quality=95, exif=exif_bytes)
+        try:
+            (unmasked.resize(size, Image.LANCZOS) if size is not None else unmasked).save(original, "JPEG", quality=95, exif=exif_bytes)
+        except OSError as error:
+            # A full disk is not an unreadable photo: the caller must stop, not drop the photo. The partial copy goes first.
+            original.unlink(missing_ok=True)
+            raise WorkerError("mask_review_write_failed", "The unmasked review copy of a photo could not be written", 500) from error
     return {
         "width": image.size[0], "height": image.size[1],
         "sourceWidth": width, "sourceHeight": height,
