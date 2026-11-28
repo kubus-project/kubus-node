@@ -450,7 +450,7 @@ export class ManagedRequesterBridge {
       const finished = state.requesterCleanup !== undefined;
       const idle = state.lastAdvancedAt ? Date.now() - Date.parse(state.lastAdvancedAt) : 0;
       // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
-      const holdsReview = state.maskReview !== undefined && state.maskReview.state !== 'applied';
+      const holdsReview = await this.holdsUnappliedReview(id, state);
       if (!finished && !(idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter))) continue;
       const outcome = await this.cleanupAttempt(id, state);
       if (outcome === state.requesterCleanup) continue;
@@ -460,6 +460,21 @@ export class ManagedRequesterBridge {
       // Retention already acknowledged this attempt and nothing lists it again: with its last pin released, the record goes.
       if (outcome === 'complete' && state.sourcesPurged) await fs.rm(this.root(id), { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Whether an attempt may still hold a review set that no decision has applied yet. The record says so once the set is
+   * collected. Stage A writes the set, with the unmasked originals, into its work directory before the record names it, so a
+   * Node that stops inside stage A has only the directory to go by.
+   */
+  private async holdsUnappliedReview(id: string, state: LocalState): Promise<boolean> {
+    if (state.maskReview !== undefined && state.maskReview.state !== 'applied') return true;
+    const base = this.root(id);
+    if (await exists(path.join(base, 'review'))) return true;
+    for (const entry of await fs.readdir(base).catch(() => [] as string[])) {
+      if (/^prepare-[0-9]+$/.test(entry) && await exists(path.join(base, entry, 'review'))) return true;
+    }
+    return false;
   }
 
   async advance(nodeId: string, attempt: ManagedReconstruction): Promise<void> {

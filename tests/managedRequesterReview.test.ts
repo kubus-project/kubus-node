@@ -720,6 +720,30 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
+  test('a stage A run that stopped before its review set moved keeps the set on the review window, not for six hours', async () => {
+    // Stage A writes the unmasked originals into its work directory before the record names the set. A Node that stops inside
+    // that run has only the directory to go by, so the directory alone must hold the set on the shorter window.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const first = makeHarness();
+      first.prepare.mockImplementationOnce(async input => {
+        await writeTree(input.outputDirectory, { 'review/original/photo_00000.jpg': UNMASKED_FULL });
+        throw new Error('worker_lost');
+      });
+      await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('worker_lost');
+      const second = makeHarness();
+      vi.setSystemTime(Date.now() + 90 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'prepare-1', 'review', 'original', 'photo_00000.jpg'))).toBe(true);
+      vi.setSystemTime(Date.now() + 31 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'prepare-1'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a stage A run longer than the review window does not make its review set look abandoned when the pass ends', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
