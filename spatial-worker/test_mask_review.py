@@ -225,6 +225,17 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertEqual(raised.exception.code, "mask_review_write_failed")
         self.assertFalse((work / "review" / "original" / "photo_00000.jpg").exists())
 
+    def test_a_review_original_of_another_size_is_a_worker_fault_not_an_artist_error(self):
+        masked, original = self.root / "masked.jpg", self.root / "original.jpg"
+        Image.new("RGB", (10, 10)).save(masked, "JPEG")
+        Image.new("RGB", (12, 12)).save(original, "JPEG")
+        review = self.root / "review_fault"
+        for folder in mr.REVIEW_FOLDERS:
+            (review / folder).mkdir(parents=True)
+        with self.assertRaises(vp.WorkerError) as raised:
+            mr.write_derivatives(review, "photo_00000", masked, original, [])
+        self.assertEqual((raised.exception.code, raised.exception.status), ("prepared_dataset_invalid", 500))
+
     def test_too_many_regions_in_one_image_stops_the_collection(self):
         boxes = [(index * 8, 0, index * 8 + 6, 6) for index in range(65)]
         with self.assertRaises(vp.WorkerError) as raised:
@@ -345,6 +356,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
                 with self.assertRaises(vp.WorkerError) as raised:
                     self.apply(work, {**self.shown_flagged_everywhere(self.names()), **decisions})
                 self.assertEqual(raised.exception.code, "mask_review_invalid")
+                self.assertFalse((self.root / "out_b" / "dataset").exists())  # nothing written before the refusal
         for document in (
             {"schema": "other", "decisionsSha256": "a" * 64, "images": {}},
             {"schema": mr.APPLY_SCHEMA, "decisionsSha256": "short", "images": {}},
@@ -354,6 +366,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
                 with self.assertRaises(vp.WorkerError) as raised:
                     self.apply(work, None, document=document)
                 self.assertEqual(raised.exception.code, "mask_review_invalid")
+                self.assertFalse((self.root / "out_b" / "dataset").exists())
 
     def test_stage_b_never_runs_the_detector_and_writes_no_unmasked_pixel(self):
         work, _ = self.collect()
@@ -554,6 +567,31 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
                 with self.assertRaises(vp.WorkerError) as raised:
                     self.apply(work, self.decide_shown())
                 self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+
+class NamesAreWhole(MaskReviewCase):
+    """A trailing newline is not the end of a name, an index or a digest: each check matches the whole value."""
+
+    def test_a_review_image_name_with_a_trailing_newline_is_refused(self):
+        work, _ = self.collect()
+        document = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
+        document["groups"] = []
+        document["images"][0]["name"] = "photo_00000" + chr(10)
+        (work / "review" / "review.json").write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaises(vp.WorkerError) as raised:
+            mr.read_review(work / "review")
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+
+    def test_an_apply_index_or_digest_with_a_trailing_newline_is_refused(self):
+        work, _ = self.collect()
+        shown = {f"photo_{index:05d}": {"regions": {"1": "show"}} for index in range(30)}
+        shown["photo_00000"] = {"regions": {"1" + chr(10): "show"}}
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, shown)
+        self.assertEqual(raised.exception.code, "mask_review_invalid")
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, None, document={"schema": mr.APPLY_SCHEMA, "decisionsSha256": "a" * 64 + chr(10), "images": {}})
+        self.assertEqual(raised.exception.code, "mask_review_invalid")
 
 
 class ReviewHoldsSweep(MaskReviewCase):
