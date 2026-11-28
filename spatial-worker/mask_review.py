@@ -1,4 +1,4 @@
-"""The mask review: what a person looks at, and decides, before a masked dataset is trained (contract 0.8.9, section 1).
+"""The mask review: what a person looks at, and decides, before a masked dataset is trained.
 
 Stage A is `source_set` with `input.maskReview: "collect"`. Beside the masked dataset it keeps a private review set in
 the job's output directory:
@@ -260,7 +260,7 @@ class ReviewHolds:
     """One record per collect (its review set and its state), swept until the Node has taken the set or it is due to go.
 
     A collect records itself before its first unmasked write (`begin`, state `collecting`), and once it has finished, the
-    digest of its review.json (`hold`, state `collected`). The Node takes the set from there (contract section 2, step 3).
+    digest of its review.json (`hold`, state `collected`). The Node takes the set from there.
     A worker that dies in between, or a Node that dies after the hold, would leave the unmasked originals on this host, and
     nothing else on the worker removes them; the sweep does.
 
@@ -447,8 +447,7 @@ def read_review(root: pathlib.Path) -> dict:
 def read_apply(path: pathlib.Path, review: dict) -> tuple:
     """The artist's decisions (`apply.json`), checked against the review: returns (decisionsSha256, decisions by image).
 
-    The digest is checked for its form only. The Node verifies it against the canonical decisions it received (contract
-    section 2, step 5); the worker never sees those, only the reduced `images` object, so it carries the digest as given.
+    The digest is checked for its form only. The Node verifies it against the canonical decisions it received; the worker never sees those, only the reduced `images` object, so it carries the digest as given.
     """
     try:
         document = json.loads(path.read_text(encoding="utf-8"))

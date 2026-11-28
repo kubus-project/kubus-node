@@ -335,7 +335,7 @@ class Masking(unittest.TestCase):
         review = {}
         Looks([]).mask_array(noisy(), review=review)
         # The counts as before. The review also carries the boxes it is built from (`filled`, `flagged`) for the mask
-        # review set (0.8.9 contract section 1); this fake reports no boxes, so they are empty.
+        # review set; this fake reports no boxes, so they are empty.
         self.assertEqual({key: review[key] for key in ("weakExcluded", "largeBelowCertain")}, {"weakExcluded": 0, "largeBelowCertain": 2})
         self.assertEqual((review["filled"], review["flagged"]), ([], []))
 

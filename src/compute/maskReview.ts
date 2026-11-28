@@ -23,7 +23,7 @@ import crypto from 'node:crypto';
 export const MASK_REVIEW_SET_SCHEMA = 'kubus.mask-review-set/1';
 export const MASK_REVIEW_APPLY_SCHEMA = 'kubus.mask-review-apply/1';
 /**
- * The backend's limits on a review set (section 3.1 of the 0.8.9 contract). It refuses a set over them with a 413 or a 422, and
+ * The backend's limits on a review set. It refuses a set over them with a 413 or a 422, and
  * would refuse the same set on every pass, so the Node measures a set against these numbers before it sends anything.
  */
 export const MASK_REVIEW_MAX_IMAGES = 1200;
@@ -76,7 +76,7 @@ export interface ReviewUpload {
 }
 
 /**
- * Throws `mask_review_manifest_invalid` for anything the backend would refuse (its checks are section 3.1 and the backend's
+ * Throws `mask_review_manifest_invalid` for anything the backend would refuse (its checks are the limits above and the backend's
  * manifest normaliser) or that could name a path outside the set. A worker set that fails here is one the Node will not send.
  */
 export function validateReviewManifest(raw: unknown): ReviewManifest {
@@ -118,8 +118,7 @@ function isDimension(value: unknown): boolean {
 }
 
 /**
- * True when a parsed manifest has an image with more regions than the backend takes (64, contract 1.1). That is a set too large
- * (ruling 17). The worker refuses such a set first, with `mask_review_too_many_regions`, and the reviewed route names that code the
+ * True when a parsed manifest has an image with more regions than the backend takes (64). That is a set too large. The worker refuses such a set first, with `mask_review_too_many_regions`, and the reviewed route names that code the
  * same way. This check is told apart from the other reasons a manifest is invalid so the artist is given the right cause.
  */
 export function manifestHasTooManyRegions(raw: unknown): boolean {
@@ -130,7 +129,7 @@ export function manifestHasTooManyRegions(raw: unknown): boolean {
   });
 }
 
-/** True when a parsed manifest lists more images than the backend takes (section 3.1). */
+/** True when a parsed manifest lists more images than the backend takes. */
 export function manifestHasTooManyImages(raw: unknown): boolean {
   const images = raw && typeof raw === 'object' ? (raw as { images?: unknown }).images : undefined;
   return Array.isArray(images) && images.length > MASK_REVIEW_MAX_IMAGES;

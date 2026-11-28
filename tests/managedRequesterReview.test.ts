@@ -12,9 +12,9 @@ import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute
 import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
 
 /**
- * The reviewed prepare (0.8.9, contract section 2) on the requester Node. The worker is a fake that writes what stage A and
+ * The reviewed prepare on the requester Node. The worker is a fake that writes what stage A and
  * stage B write (the set, the dataset, `prepared.json`) and reads `apply.json` the way the real stage B does; the backend is
- * a stateful fake of the mask-review routes (section 3.2), so every step's state rules are the ones the bridge relies on.
+ * a stateful fake of the mask-review routes, so every step's state rules are the ones the bridge relies on.
  */
 
 const nodeId = '44444444-4444-4444-8444-444444444444';
@@ -46,7 +46,7 @@ const FIXTURE_FILES: Record<string, string> = {
 /** The review set's files as stage A writes them; `missingCrop` leaves out the one crop the manifest names. */
 function reviewFiles(): Record<string, string> {
   const files = worker.missingCrop ? Object.fromEntries(Object.entries(FIXTURE_FILES).filter(([relative]) => relative !== 'review/crop/photo_00000.0.jpg')) : FIXTURE_FILES;
-  // A thumbnail one byte over the backend's 1 MiB image limit (section 3.1).
+  // A thumbnail one byte over the backend's 1 MiB image limit.
   return worker.oversizeThumb ? { ...files, 'review/thumb/photo_00000.jpg': 'x'.repeat(1024 * 1024 + 1) } : files;
 }
 const manifestFixture = () => ({
@@ -54,13 +54,13 @@ const manifestFixture = () => ({
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
   images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });
-/** A manifest with one image of 65 regions, one more than the backend takes (contract 1.1). */
+/** A manifest with one image of 65 regions, one more than the backend takes. */
 const manyRegionsFixture = () => {
   const manifest = manifestFixture();
   manifest.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] }));
   return manifest;
 };
-/** A manifest with 1,201 photos and no regions: one more image than the backend takes (section 3.1). */
+/** A manifest with 1,201 photos and no regions: one more image than the backend takes. */
 const manyImagesFixture = () => {
   const manifest = manifestFixture();
   manifest.images = Array.from({ length: 1201 }, (_, index) => ({
@@ -104,7 +104,7 @@ let refuseManifest: boolean;
 /** How many failure reports the backend refuses (422, as for a code its failure route does not take) before it accepts one. */
 let refuseFailures: number;
 /**
- * How many of the next image uploads find the set superseded (ruling 20): the backend then holds another set, which a PUT that names
+ * How many of the next image uploads find the set superseded: the backend then holds another set, which a PUT that names
  * this one refuses with 409 SPATIAL_MASK_REVIEW_SET_SUPERSEDED, and the images it held are gone until the manifest is posted again.
  */
 let supersessions: number;
@@ -139,7 +139,7 @@ function missingUploads(): Array<{ kind: string; name: string }> {
   return EXPECTED_UPLOADS.filter(item => !review.images.has(`${item.kind}/${item.name}`));
 }
 
-/** The backend's review routes (section 3.2), with the state rules the bridge depends on. */
+/** The backend's review routes, with the state rules the bridge depends on. */
 function reviewRoute(action: string, body: Record<string, unknown>): unknown {
   if (refuseRoute && refuseRoute.action === action) throw new KubusApiError('refused', refuseRoute.status, { success: false, code: refuseRoute.code });
   if (action === 'mask-review') {
@@ -278,7 +278,7 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
       'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA, undefined, !worker.noPointCloud),
     });
     const manifest = worker.manyRegions ? manyRegionsFixture() : worker.manyImages ? manyImagesFixture() : manifestFixture();
-    // About 18 bytes a name, so 130,000 names put the request body past the 2 MiB limit (section 3.1).
+    // About 18 bytes a name, so 130,000 names put the request body past the 2 MiB limit.
     if (worker.oversizeManifest) manifest.groups = [{ names: Array.from({ length: 130_000 }, (_, index) => `photo_${String(index % 100000).padStart(5, '0')}.jpg`), sameCamera: false }];
     await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifest), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
@@ -456,7 +456,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('once ready answers awaiting the attempt is parked: nothing renews its lease or reports a stage while the artist decides', async () => {
-    // Contract section 8, ruling 18: the Node records the answer and moves on. No lease renewal is sent for a waiting attempt, and
+    // The Node records the answer and moves on. No lease renewal is sent for a waiting attempt, and
     // no stage A or B run starts; the sweep between claims asks the backend, and only that (the next test).
     const { bridge, prepare, api } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
@@ -546,7 +546,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a review the backend holds for another set is not taken as the parked review of this record: the two-hour window applies', async () => {
-    // The digest the backend names for its set must be the one this Node was given for its upload (ruling 20). Another set awaiting
+    // The digest the backend names for its set must be the one this Node was given for its upload. Another set awaiting
     // is not this attempt's parked review, so the record stays uploaded and the ordinary window releases what it holds.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -580,7 +580,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     await bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture(), 'a'.repeat(64));
     // A mismatch is terminal: a retry would read the same decisions. The attempt is reported as failed rather than thrown
-    // on every pass, and the unmasked originals go with the rest of the review (contract 2.7).
+    // on every pass, and the unmasked originals go with the rest of the review.
     await bridge.advance(nodeId, reviewAttempt());
     expect(runs).toHaveLength(1);
     expect(failures).toEqual(['mask_review_failed']);
@@ -818,7 +818,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a review the backend closed is released with no collect, upload or apply, even when the artist had decided', async () => {
-    // The attempt failed or was cancelled on the backend while its review was open: every attempt view says `closed` (ruling 9).
+    // The attempt failed or was cancelled on the backend while its review was open: every attempt view says `closed`.
     // Defensive: a claim is for a preparing attempt, which such a review never belongs to, so the backend does not send this on a
     // claim today. The route that reaches this Node is the sweep (see the sweep tests below).
     const first = makeHarness();
@@ -838,8 +838,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('a cancel the artist requested reads closed on the backend (ruling 19), and is still carried out: cancelled once, the review removed', async () => {
-    // Ruling 19 makes the review `closed` from the moment a cancel is requested, while the attempt is still preparing. The cancel is
+  test('a cancel the artist requested reads closed on the backend, and is still carried out: cancelled once, the review removed', async () => {
+    // The backend shows the review as `closed` from the moment a cancel is requested, while the attempt is still preparing. The cancel is
     // carried out first, so the backend hears `cancelled` (an attempt released without it stays cancel-requested).
     await makeHarness().bridge.advance(nodeId, reviewAttempt());
     calls.length = 0;
@@ -1439,7 +1439,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a set with more than 64 regions in one image is named as too large, not as masking that did not run, and nothing is sent', async () => {
     // The worker refuses its own region limit with its own code (see the worker's tests). A set the Node measures over the backend's
-    // limit, here one the worker let through, is named as too large (contract section 8, ruling 17).
+    // limit, here one the worker let through, is named as too large.
     const { bridge } = makeHarness();
     worker.manyRegions = true;
     await bridge.advance(nodeId, reviewAttempt());
@@ -1452,8 +1452,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('the worker refuses a set with more than 64 regions with its own code, and the attempt is named as too large, with nothing sent', async () => {
-    // The real worker refuses the set at collect with `mask_review_too_many_regions` (mask_review.py, region_fractions; contract 1.1).
-    // The reviewed route names that refusal `mask_review_too_large` (contract section 8, ruling 17). This goes through the real adapter,
+    // The real worker refuses the set at collect with `mask_review_too_many_regions` (mask_review.py, region_fractions).
+    // The reviewed route names that refusal `mask_review_too_large`. This goes through the real adapter,
     // with the worker's answer mocked, so the code the bridge sees is the one the adapter returns.
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
       ? new Response(JSON.stringify({ status: 'ready', inputModes: ['source_set', 'reviewed_set'], faceMasking: true, workerInstanceId: 'w1', maskReview: 1 }))
@@ -1733,7 +1733,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 });
 
-describe('mask review: the set the backend names (contract section 8, ruling 20)', () => {
+describe('mask review: the set the backend names', () => {
   test('every image is sent naming the digest the backend returned when the set was posted', async () => {
     const { bridge, api } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
@@ -1951,7 +1951,7 @@ describe('mask review: the backend calls', () => {
     expect(seen[0]!.url).toBe(`http://backend/api/spatial/reconstruction-bridge/${reconstructionId}/mask-review/images/crop/photo_00000.0?nodeId=${nodeId}`);
     expect(seen[0]!.method).toBe('PUT');
     expect(seen[0]!.headers['X-Kubus-Sha256']).toBe(sha(bytes));
-    // The set the image belongs to is named on every upload (contract section 8, ruling 20).
+    // The set the image belongs to is named on every upload.
     expect(seen[0]!.headers['X-Kubus-Review-Set']).toBe(reviewSet);
     expect(seen[0]!.headers['Content-Type']).toBe('application/octet-stream');
     expect(Buffer.from(seen[0]!.body!).equals(bytes)).toBe(true);

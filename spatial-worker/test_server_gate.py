@@ -202,7 +202,7 @@ class ServerGateTests(unittest.TestCase):
     def test_the_review_request_must_be_the_one_the_token_names(self):
         collect = self.request.model_copy(update={"input": {"mode": "source_set", "maskReview": "collect"}})
         plain = self.request.model_copy(update={"input": {"mode": "source_set"}})
-        # The Node names the review request in the `review` claim (ruling 1); a token with the claim under another name binds nothing.
+        # The Node names the review request in the `review` claim; a token with the claim under another name binds nothing.
         self.server.authorize_worker(token(mode="source_set", review="collect"), collect, "process")
         with self.assertRaises(self.http) as raised:
             self.server.authorize_worker(token(mode="source_set"), collect, "process")
