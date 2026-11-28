@@ -60,7 +60,9 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean };
+/** The progress stage at which the backend reports a cancel, or null for never. */
+let cancelOnStage: string | null;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
 let failures: string[];
 /** How many `ready` calls the backend refuses as incomplete, naming a crop it lacks, before it accepts them. */
@@ -160,7 +162,7 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
     }),
     reconstructionCall: vi.fn(async (id: string, action: string, body: Record<string, unknown>) => {
       calls.push({ action, body });
-      if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'] });
+      if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'], cancelRequested: cancelOnStage !== null && body.stage === cancelOnStage });
       const reviewed = reviewRoute(action, body);
       if (reviewed !== undefined) return reviewed;
       if (action === 'providers') return providers.filter(item => !((body.excludeNodeIds as string[] | undefined) ?? []).includes(item.nodeId));
@@ -215,7 +217,8 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
   const dataset = path.join(input.outputDirectory, 'dataset');
   if (worker.unsupported) return { ok: false, code: 'mask_review_unsupported', inputs: [], details: {} };
   if (!input.review || input.review.kind === 'collect') {
-    await writeTree(dataset, { 'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}', 'prepared.json': prepared(worker.flaggedStageA) });
+    // An unverifiable record is one the face gate cannot read the masking result from (no `faceMasking`).
+    await writeTree(dataset, { 'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}', 'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA) });
     await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifestFixture()), ...FIXTURE_FILES });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   }
@@ -243,7 +246,8 @@ beforeEach(async () => {
   refuseManifest = false;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false };
+  cancelOnStage = null;
   runs = [];
 });
 
@@ -452,6 +456,125 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(actions()).toContain('cancelled');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test.each([
+    'review/review.json',
+    'review/thumb/photo_00000.jpg',
+    'review/thumb-original/photo_00000.jpg',
+    'review/crop/photo_00000.0.jpg',
+    'review/original/photo_00000.jpg',
+    'stage-a/dataset/prepared.json',
+    'stage-a/dataset/transforms.json',
+    'stage-a/dataset/images/photo_00000.jpg',
+  ])('a lost %s is made again on the next pass, and the attempt is not failed', async relative => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await fs.rm(path.join(root(), ...relative.split('/')), { force: true });
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'collect' }]);
+    expect(failures).toEqual([]);
+    expect(review.state).toBe('awaiting');
+    // What the backend already holds is not sent again.
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+    expect(await exists(path.join(root(), ...relative.split('/')))).toBe(true);
+  });
+
+  test('a cancel that arrives during stage A sends nothing to the backend, and the next pass cancels the attempt', async () => {
+    cancelOnStage = 'solving_poses';
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+    cancelOnStage = null;
+    await bridge.advance(nodeId, reviewAttempt({ cancelRequested: true }));
+    expect(actions()).toContain('cancelled');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a review the backend expired while the artist was deciding is released here, and the attempt is not touched again', async () => {
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    review.state = 'expired';
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual([]);
+    expect(runs).toHaveLength(1);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a review the backend reports expired on the repost is released here too', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await fs.rm(path.join(root(), 'stage-a'), { recursive: true, force: true });
+    review.state = 'expired';
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'collect' }]);
+    expect(failures).toEqual([]);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a stage A dataset whose masking cannot be verified fails the attempt, and nothing is uploaded or kept', async () => {
+    const { bridge, transport } = makeHarness();
+    worker.unverifiedStageA = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(failures).toEqual(['face_masking_failed']);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'prepare-1'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a restart after the capture is kept but before the review files are removed removes them, and does not run stage B again', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    const kept = path.join(dataRoot, 'kept-review');
+    await fs.cp(path.join(root(), 'review'), kept, { recursive: true });
+    decide(decisionsFixture());
+    failNextApplied = true;
+    await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('boom');
+    // The run removed the review files after keeping the capture. Putting them back is what a crash before that removal leaves.
+    await fs.cp(kept, path.join(root(), 'review'), { recursive: true });
+    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
+    expect(review.state).toBe('applied');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+  });
+
+  test('a sweep leaves an attempt nobody advances alone until it has been idle past the abandonment window', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const second = makeHarness();
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+      vi.setSystemTime(Date.now() + 7 * 60 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('a worker without the review stages fails the attempt before anything is sent', async () => {
