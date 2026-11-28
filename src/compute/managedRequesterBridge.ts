@@ -155,11 +155,14 @@ const ATTESTATION_GIVE_UP_MS = 48 * 60 * 60_000;
 export const DEFAULT_LEASE_RENEW_MS = 4 * 60_000;
 const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
 /**
- * The idle time after which an attempt holding a review set is swept, instead of the six hours above. The backend expires a
- * review and fails the attempt, and never hands a failed attempt to this Node, so nothing else releases the review's unmasked
- * originals. This Node stamps an attempt it advances at most every five minutes, so one still claimed never looks this idle.
+ * The idle time after which an attempt holding a review set is swept, instead of the six hours above. The backend fails a
+ * claim an hour after its lease lapses (STALE_CLAIM_SECONDS), and until then it can hand the attempt back to this Node, so a
+ * review set (the unmasked originals, and the stage B input made from them) must survive a restart inside that hour: a shorter
+ * window would run stage A again on a resumed attempt, or leave a decided one with nothing to apply. Two hours covers that hour
+ * and the lease it lapsed with. Once the backend has given the attempt up, nothing else releases the originals, so they go
+ * then. This Node stamps an attempt it advances at most every five minutes, so one still claimed never looks this idle.
  */
-const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 30 * 60_000;
+const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 2 * 60 * 60_000;
 const STAMP_EVERY_MS = 5 * 60_000;
 const SWEEP_EVERY_MS = 60_000;
 const ACK_BATCH = 100;
@@ -431,7 +434,7 @@ export class ManagedRequesterBridge {
   /**
    * Cleans up attempts that need it without anything claiming them: a finished attempt whose cleanup was reported as
    * pending or failed (retried, and reported again once it changes), and one that was never finished but that this Node
-   * has not advanced for hours (for half an hour when it holds a review set, see DEFAULT_REVIEW_ABANDONED_AFTER_MS). The
+   * has not advanced for hours (for two hours when it holds a review set, see DEFAULT_REVIEW_ABANDONED_AFTER_MS). The
    * backend fails such an attempt once its lease lapses and never hands it out again, so nothing else would remove its
    * staged plaintext result or release its pins before retention.
    */
