@@ -412,6 +412,20 @@ def _check_covered(source: pathlib.Path, original: pathlib.Path, image: dict) ->
         raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} has a fill its mask review does not name", 422)
 
 
+def _refuse_shared_directory(capture: pathlib.Path, work: pathlib.Path) -> None:
+    """Stage B's output replaces `work/dataset`, so that directory must not be, or hold, what stage B reads from.
+
+    A Node that passed one directory as both capture and output would have stage A's dataset removed before the rebuild
+    reads it. The run fails closed either way, so this only refuses the misuse earlier, before anything is removed. It is a
+    worker-side fault, not an artist's error, hence 500.
+    """
+    target = (work / "dataset").resolve()
+    for source in (capture, capture / "dataset", capture / "review"):
+        resolved = source.resolve()
+        if resolved == target or target in resolved.parents:
+            raise WorkerError("prepared_dataset_invalid", "The output's dataset directory must not hold the capture it is built from", 500)
+
+
 def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
     """Stage B (`reviewed_set`): the artist's decisions applied to stage A's dataset, from the review set's originals.
 
@@ -421,6 +435,7 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     detector and writes no unmasked pixel to `work/dataset`. Returns the parts of the prepared record; the caller adds the
     worker version and writes `prepared.json`.
     """
+    _refuse_shared_directory(capture, work)
     review_dir = capture / "review"
     review = read_review(review_dir)
     digest, decisions = read_apply(capture / "apply.json", review)
