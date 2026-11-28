@@ -94,7 +94,16 @@ export const WORKER_TYPED_ERROR_CODES = new Set([
   'mask_review_write_failed',
   'review_hold_failed',
   'prepared_dataset_invalid',
-  // Typed refusals of the photo and clip stages that the list did not name, so they reached the Node as `worker_failed`.
+]);
+
+/**
+ * Typed codes the worker raises that the local job path does not name, so they reach it as `worker_failed`, as they did before the
+ * mask review work. `no_usable_inputs` and `raw_frames_not_removed` are raised on a route with no review too: naming them above would
+ * change the failure code of an ordinary photo or video job, and nothing has approved that. The managed bridge passes on the code of any
+ * typed failure it is sent (`workerPrepare` in managedRequesterBridge.ts), so these two keep their names there. The shared fixture checks
+ * that this list and WORKER_TYPED_ERROR_CODES together are every code the worker raises.
+ */
+export const WORKER_UNNAMED_TYPED_ERROR_CODES = new Set([
   'no_usable_inputs',
   'raw_frames_not_removed',
 ]);
