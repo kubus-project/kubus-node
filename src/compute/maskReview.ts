@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
  *
  * - `thumb/<name>.jpg`: every image with every region blurred, flagged ones included (the artist's "Blurred" view). It leaves the Node.
  * - `thumb-original/<name>.jpg`: an UNMASKED copy, reduced to 320 px on the long side at quality 70, of each image with at least one
- *   region, so the artist can see what a mask covers. It leaves the Node, to the backend, which refuses a larger one. Among the
+ *   region, so the artist can see what a mask covers. It leaves the Node, to the backend, which refuses a larger one, and a body over 64 KiB (docs/DISTRIBUTED_COMPUTE.md, step 6). Among the
  *   review uploads it is the only unmasked picture of a whole image. The final dataset is the other whole-image path: it goes to a
  *   provider only after the artist's decisions, and its images are unmasked everywhere except the faces still blurred.
  * - `crop/<name>.<index>.jpg`: an UNMASKED crop of one region plus a margin, 256 px on the long side at most at quality 80. It leaves the Node.

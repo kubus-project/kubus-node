@@ -230,7 +230,7 @@ const REVIEW_TERMINAL_CODES = new Set([
 ]);
 /**
  * The terminal codes that a failed attempt keeps as its own name, rather than `mask_review_failed`: the artist is told the set is
- * too big, or that this worker predates what the backend takes, and not only that the review failed.
+ * too big, or that a picture is more than the backend takes, and not only that the review failed.
  */
 const REVIEW_NAMED_TERMINAL_CODES = new Set(['mask_review_too_large', 'mask_review_unsupported']);
 /**
@@ -321,7 +321,8 @@ function isReviewTerminal(error: unknown): boolean {
  *
  * A 413 is named `mask_review_too_large`, so the artist is told the set is too big rather than
  * that the review failed. A 422 `SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE` is named `mask_review_unsupported`: the backend holds a picture
- * larger than this worker is allowed to make, so the worker predates the backend's limit. It is terminal and never
+ * larger than the worker may send, either in size (the worker predates the backend's limit) or in body (the worker does not keep the
+ * body under 64 KiB, and dense content at its limit comes within a few per cent of it, so a current worker can send one over). It is terminal and never
  * retried, like every refusal here. A superseded set is a 409 that is not refused here: the uploads answer it by posting the manifest again.
  */
 function reviewRefusal(error: unknown): unknown {
