@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
@@ -80,7 +81,10 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean; manyRegions: boolean; manyImages: boolean; oversizeThumb: boolean; oversizeManifest: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean; manyRegions: boolean; manyImages: boolean; oversizeThumb: boolean; oversizeManifest: boolean; sharedRecord: boolean };
+/** The literal files the worker and the Node share (tests/fixtures/mask-review), read the same way by both suites. */
+const sharedFixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mask-review');
+const sharedFixture = async <T>(name: string): Promise<T> => JSON.parse(await fs.readFile(path.join(sharedFixtures, name), 'utf8')) as T;
 /** A refusal the backend gives every call to one review route (`action`), with its status and code, until the test clears it. */
 let refuseRoute: { action: string; status: number; code: string } | null;
 /** The progress stage at which the backend reports a cancel, or null for never. */
@@ -265,7 +269,9 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
   run.seen = await listTree(input.captureDirectory);
   const apply = JSON.parse(await fs.readFile(path.join(input.captureDirectory, 'apply.json'), 'utf8')) as Record<string, unknown>;
   run.apply = apply;
-  const record = { schema: 'kubus.mask-review/1', decisionsSha256: worker.wrongRecordDigest ? 'f'.repeat(64) : apply.decisionsSha256, reviewedImages: 1, shownRegions: 1, addedMasks: 0, excludedImages: 0 };
+  const record = worker.sharedRecord
+    ? await sharedFixture<Record<string, unknown>>('maskreview-record.json')
+    : { schema: 'kubus.mask-review/1', decisionsSha256: worker.wrongRecordDigest ? 'f'.repeat(64) : apply.decisionsSha256, reviewedImages: 1, shownRegions: 1, addedMasks: 0, excludedImages: 0 };
   await writeTree(dataset, { 'images/photo_00000.jpg': 'final copy', 'transforms.json': '{"frames":[]}', 'sparse_pc.ply': 'ply', 'prepared.json': prepared(worker.flaggedStageB, record) });
   return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
 }
@@ -303,7 +309,7 @@ beforeEach(async () => {
   refuseFailures = 0;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false, sharedRecord: false };
   refuseRoute = null;
   cancelOnStage = null;
   runs = [];
@@ -347,6 +353,22 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(review.state).toBe('applied');
     expect(review.summary).toMatchObject({ shownRegions: 1 });
     expect(await fs.readFile(path.join(root(), 'capture', 'dataset', 'images', 'photo_00000.jpg'), 'utf8')).toBe('final copy');
+  });
+
+  test('stage B is handed the shared apply document, and the summary the Node sends is the shared record', async () => {
+    // The decisions digest and the apply document are the ones tests/fixtures/mask-review/apply.json pins, which the worker's
+    // shared test reads too: the Node must hash the decisions it received the way the worker's fixture does, and write an
+    // apply.json the worker's reader accepts. The worker's record is the shared record, and the Node sends it as the summary.
+    const shared = await sharedFixture<{ decisionsSha256: string; images: Record<string, unknown>; schema: string }>('apply.json');
+    worker.sharedRecord = true;
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide({ images: shared.images }, shared.decisionsSha256);
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs.at(-1)!.apply).toEqual(shared);
+    expect(review.state).toBe('applied');
+    expect(review.summary).toEqual(await sharedFixture('maskreview-record.json'));
+    expect(failures).toEqual([]);
   });
 
   test('a restart after stage A resumes at the upload, without running stage A again', async () => {
