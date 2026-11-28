@@ -509,6 +509,14 @@ export class ManagedRequesterBridge {
   async advance(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
     try {
       await this.stamp(attempt.id);
+      // A review the backend has closed belongs to an attempt that has ended (contract section 7, ruling 9). Nothing is collected,
+      // uploaded or applied for it, and nothing is cancelled on the backend either: the attempt is released and the cleanup
+      // reported, as for an expired review. Only a preparing attempt holds a review set, so the other states are left alone.
+      if (attempt.state === 'preparing' && attempt.maskReview?.state === 'closed') {
+        this.deps.logger.warn({ code: 'managed_requester_mask_review_closed', reconstructionId: attempt.id }, 'the backend closed the mask review; the attempt is released, nothing is collected or applied');
+        await this.releaseEndedReview(nodeId, attempt);
+        return;
+      }
       if (attempt.cancelRequested) return await this.cancel(nodeId, attempt);
       if (attempt.state === 'preparing') {
         const prepared = await this.prepare(nodeId, attempt);
@@ -803,7 +811,7 @@ export class ManagedRequesterBridge {
         await this.renewWhileAwaiting(nodeId, attempt);
         return false;
       }
-      if (reviewState === 'expired') return this.endExpired(nodeId, attempt);
+      if (reviewState === 'expired' || reviewState === 'closed') return this.releaseEndedReview(nodeId, attempt);
     }
     // Not yet with the backend, or the backend has reset the review: the manifest goes up, then what it lacks, then `ready`.
     const posted = await this.deps.api.reconstructionCall<{ state: string; missing?: Array<{ kind: string; name: string }> }>(id, 'mask-review', { nodeId, manifest })
@@ -826,7 +834,7 @@ export class ManagedRequesterBridge {
       await this.setMaskReviewState(id, 'awaiting');
       return this.applyReview(nodeId, attempt);
     }
-    if (posted.state === 'expired') return this.endExpired(nodeId, attempt);
+    if (posted.state === 'expired' || posted.state === 'closed') return this.releaseEndedReview(nodeId, attempt);
     throw Object.assign(new Error('mask_review_state_unexpected'), { code: 'mask_review_state_unexpected' });
   }
 
@@ -872,10 +880,12 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * The backend expired the review. It has failed the attempt itself and never hands it out again, so nothing more is done
-   * with the review: what this Node holds is released and the cleanup reported, as for any other end of an attempt.
+   * The backend has ended the review: it expired, or the attempt was closed while the review was open (`closed`, contract
+   * section 7, ruling 9). The backend has failed or closed the attempt itself and never hands it out again, so nothing more is
+   * done with the review: what this Node holds is released (finish stops a recorded run first) and the cleanup reported, as
+   * for any other end of an attempt.
    */
-  private async endExpired(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
+  private async releaseEndedReview(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
     const state = await this.readState(attempt.id);
     await this.finish(nodeId, attempt.id, state.captureId);
     return false;

@@ -234,7 +234,10 @@ export interface ManagedReconstruction {
   /**
    * The mask review the backend holds for this attempt. `required` is the backend's `SPATIAL_MASK_REVIEW` setting for the
    * attempt; `state` is the review's state (`collecting`, `awaiting`, `decided`, `applied`, `expired`) or null before the
-   * manifest is in. Absent on a backend that predates the review, which is the same as `required: false`.
+   * manifest is in. `closed` is not a stored state: the backend reports it in every attempt view when the attempt has
+   * failed or been cancelled while its review was `collecting`, `awaiting` or `decided`. A `closed` attempt has nothing to
+   * collect, upload or apply, so this Node only releases what it holds and reports the cleanup (contract section 7, ruling 9).
+   * Absent on a backend that predates the review, which is the same as `required: false`.
    */
   maskReview?: { required: boolean; state: string | null };
 }

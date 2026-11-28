@@ -58,7 +58,7 @@ const manyRegionsFixture = () => {
 };
 const decisionsFixture = () => ({ images: { photo_00000: { exclude: false, regions: { 0: 'show' } } } });
 
-type ReviewState = 'collecting' | 'awaiting' | 'decided' | 'applied' | 'expired' | null;
+type ReviewState = 'collecting' | 'awaiting' | 'decided' | 'applied' | 'expired' | 'closed' | null;
 interface Review { state: ReviewState; digest: string | null; manifest?: unknown; images: Map<string, Buffer>; decisions?: Record<string, unknown>; decisionsSha256?: string; summary?: unknown }
 
 let dataRoot: string;
@@ -597,6 +597,48 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(failures).toEqual([]);
     expect(actions()).not.toContain('mask-review/applied');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a review the backend closed is released with no collect, upload or apply, even when the artist had decided', async () => {
+    // The attempt failed or was cancelled on the backend while its review was open: every attempt view says `closed` (ruling 9).
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    calls.length = 0;
+    await makeHarness().bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'closed' } }));
+    expect(runs).toHaveLength(1);
+    expect(actions()).not.toContain('mask-review');
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(actions()).not.toContain('failure');
+    expect(actions()).not.toContain('cancelled');
+    expect(failures).toEqual([]);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a closed review on an attempt the artist cancelled is not cancelled on the backend a second time', async () => {
+    await makeHarness().bridge.advance(nodeId, reviewAttempt());
+    calls.length = 0;
+    await makeHarness().bridge.advance(nodeId, reviewAttempt({ cancelRequested: true, maskReview: { required: true, state: 'closed' } }));
+    expect(actions()).not.toContain('cancelled');
+    expect(actions()).not.toContain('compute-job/cancel');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a review the backend answers closed to the manifest is released after stage A, with nothing uploaded', async () => {
+    // The claim showed the review open, so stage A runs; the backend has closed the review by the time the manifest is posted.
+    review = { state: 'closed', digest: canonicalSha256(manifestFixture()), images: new Map() };
+    await makeHarness().bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'awaiting' } }));
+    expect(runs).toHaveLength(1);
+    expect(puts).toHaveLength(0);
+    expect(actions()).not.toContain('mask-review/ready');
+    expect(actions()).not.toContain('failure');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
