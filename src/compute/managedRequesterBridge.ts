@@ -201,8 +201,9 @@ const PARKED_REVIEW_CHECK_EVERY_MS = 10 * 60_000;
 const MAX_SUPERSESSIONS_PER_PASS = 3;
 /**
  * The refusals from a review route that say the attempt is no longer one this Node holds preparing: the backend has failed or
- * cancelled it (its state is no longer preparing), or it no longer has this Node's claim on it. The review is then nothing this
- * Node can apply, so the sweep releases it.
+ * cancelled it (its state is no longer preparing), or it no longer has this Node's claim on it. They are not review refusals, so
+ * reviewRefusal returns them as they are. Only the not-found one ends a review when it is asked (askReview, ruling 30): a state
+ * refusal is no answer about the review itself.
  */
 const ENDED_ATTEMPT_REFUSALS = new Set(['SPATIAL_RECONSTRUCTION_STATE_INVALID', 'SPATIAL_RECONSTRUCTION_NOT_FOUND']);
 /**
@@ -338,7 +339,7 @@ function isReviewTerminal(error: unknown): boolean {
  * review refusals and are returned as they are: a cancel (advance answers it) and the ended-attempt refusals (ENDED_ATTEMPT_REFUSALS):
  * the attempt is no longer preparing (`SPATIAL_RECONSTRUCTION_STATE_INVALID`, the backend has failed or cancelled it) or this Node no
  * longer holds it (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost). Neither is a failure of the review, so no failure is
- * reported and nothing is stored as one; the sweep releases what is held (see reviewEndedOnBackend). 5xx and network errors stay retryable.
+ * reported and nothing is stored as one; whether what is held is released is for askReview to decide (ruling 30). 5xx and network errors stay retryable.
  *
  * A 413 is named `mask_review_too_large`, so the artist is told the set is too big rather than
  * that the review failed. A 422 `SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE` is named `mask_review_unsupported`: the backend holds a picture
@@ -358,12 +359,13 @@ function reviewRefusal(error: unknown): unknown {
 }
 
 /**
- * True once this Node has posted its review set, so the backend holds a review for it. `collected` is the only state before the post:
- * the post is answered and recorded before `uploaded` is written, so every later state follows a post. Only then is the backend's
- * not-found for the review an end (see askReview).
+ * True once `ready` has been answered for the review set this Node posted: the record says `awaiting` (the artist has the set, and the
+ * attempt is parked) or `applied`. Ruling 30 makes the backend's not-found for the review an end only then. Before that, the set is
+ * `collected` (not posted) or `uploaded` (posted, `ready` not yet answered), and the not-found is no end: the set is kept until the
+ * attempt's own window, or until the backend answers again.
  */
-function reviewPosted(state: LocalState): boolean {
-  return state.maskReview !== undefined && state.maskReview.state !== 'collected';
+function reviewReadyAnswered(state: LocalState): boolean {
+  return state.maskReview?.state === 'awaiting' || state.maskReview?.state === 'applied';
 }
 
 /** True for the backend's answer that a review set was superseded: the upload names a digest the backend no longer holds. */
@@ -686,11 +688,9 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * Asks the backend whether the review this Node holds for an attempt has ended: the attempt is no longer one this Node holds
-   * preparing (a refusal that says so, see ENDED_ATTEMPT_REFUSALS), the review reads expired or closed, or the backend no longer holds
-   * the review this Node posted (see askReview). The question is asked at most once per `every` milliseconds (REVIEW_CHECK_EVERY_MS, or
-   * PARKED_REVIEW_CHECK_EVERY_MS for a parked review). Any other answer, a refusal that can clear, an untyped 404, or no answer at all,
-   * is not an end: the set is kept and the question is asked again later.
+   * Asks the backend whether the review this Node holds for an attempt has ended (askReview). The question is asked at most once per
+   * `every` milliseconds (REVIEW_CHECK_EVERY_MS, or PARKED_REVIEW_CHECK_EVERY_MS for a parked review). Any other answer, a refusal that
+   * can clear, an untyped 404, or no answer at all, is not an end: the set is kept and the question is asked again later.
    */
   private async reviewEndedOnBackend(nodeId: string, id: string, state: LocalState, every: number): Promise<boolean> {
     return (await this.askReview(nodeId, id, state, every)) === 'ended';
@@ -698,15 +698,19 @@ export class ManagedRequesterBridge {
 
   /**
    * Asks the backend what it holds for the review of an attempt this Node holds, at most once per `every` milliseconds (the
-   * question is shared by every check of the sweep, so one window asks once). Answers `ended` when the review has ended: it reads
-   * expired or closed, the attempt is no longer one this Node holds preparing, or the backend no longer holds the review this Node
-   * posted (SPATIAL_MASK_REVIEW_NOT_FOUND). Otherwise it answers the state and the digest of the set the backend holds.
+   * question is shared by every check of the sweep, so one window asks once). The answers that end it are the ones ruling 30 lists,
+   * and no others:
+   * - `expired` or `closed`, for a review this Node holds (a `closed` review belongs to an attempt that has ended);
+   * - the attempt-level not-found (`SPATIAL_RECONSTRUCTION_NOT_FOUND`): the attempt is unknown to the backend or not claimed by this Node.
+   *   This is the only end for an attempt without a review;
+   * - the review's not-found (`SPATIAL_MASK_REVIEW_NOT_FOUND`), once `ready` has been answered for the set (reviewReadyAnswered). Before
+   *   that the set is not yet posted, or posted and not yet with the artist, and the not-found is no end.
+   * A state refusal (`SPATIAL_RECONSTRUCTION_STATE_INVALID`) is not an end: it says nothing about the review.
+   * Otherwise it answers the state and the digest of the set the backend holds.
    *
    * Only the backend's typed answers say anything about the review. An untyped 404 comes from a route this backend does not serve, or
-   * from a proxy in front of it, so it is no answer. A set not yet posted (`collected`) has no review on the backend while the attempt
-   * is still being prepared, so the not-found answer is no end for it: the set is kept, as the attempt's own window decides.
-   * Undefined when the question was not asked in this window, or when no answer came (a refusal that can clear, an untyped 404, no answer
-   * at all): the set is then kept and the question is asked again later.
+   * from a proxy in front of it, so it is no answer. Undefined when the question was not asked in this window, or when no answer came
+   * (a refusal that can clear, an untyped 404, no answer at all): the set is then kept and the question is asked again later.
    */
   private async askReview(nodeId: string, id: string, state: LocalState, every: number): Promise<ReviewAnswer | undefined> {
     const last = this.reviewCheckedAt.get(id);
@@ -714,12 +718,12 @@ export class ManagedRequesterBridge {
     this.reviewCheckedAt.set(id, Date.now());
     try {
       const view = await this.deps.api.getMaskReview(id, nodeId);
-      if (view.state === 'expired' || view.state === 'closed') return 'ended';
+      if (state.maskReview !== undefined && (view.state === 'expired' || view.state === 'closed')) return 'ended';
       return { state: view.state, manifestSha256: view.manifestSha256 };
     } catch (error) {
       const code = bridgeCode(error);
-      if (code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code)) return 'ended';
-      if (code === 'SPATIAL_MASK_REVIEW_NOT_FOUND' && reviewPosted(state)) return 'ended';
+      if (code === 'SPATIAL_RECONSTRUCTION_NOT_FOUND') return 'ended';
+      if (code === 'SPATIAL_MASK_REVIEW_NOT_FOUND' && state.maskReview !== undefined && reviewReadyAnswered(state)) return 'ended';
       return undefined;
     }
   }

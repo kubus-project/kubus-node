@@ -1271,23 +1271,39 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test.each<[string, unknown]>([
-    ['the backend has failed the attempt, so its state is no longer preparing', new KubusApiError('ended', 409, { success: false, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' })],
-    ['the backend no longer has this Node\'s claim on it', new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' })],
-  ])('a sweep that the backend refuses, because %s, releases the review set well before the two-hour window', async (_label, refusal) => {
+  test('a sweep that the backend answers, because this Node no longer holds the attempt (attempt-level not found), releases the review set well before the two-hour window', async () => {
     // The backend fails an attempt whose lease lapsed while this Node was away, and the claim never hands that attempt back. The
     // review route says so when it is asked, and the set is released then rather than two hours after the Node last advanced it.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       await makeHarness().bridge.advance(nodeId, reviewAttempt());
       const second = makeHarness();
-      second.api.getMaskReview.mockRejectedValueOnce(refusal);
+      second.api.getMaskReview.mockRejectedValueOnce(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' }));
       vi.setSystemTime(Date.now() + 30 * 60_000);
       await second.bridge.sweep(nodeId);
       expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
       expect(await exists(path.join(root(), 'review'))).toBe(false);
       expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
       expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a sweep answered with the backend\'s state refusal (the attempt is no longer preparing) is no answer: the set is kept, nothing is reported', async () => {
+    // Ruling 30 lists the answers that end a review, and a state refusal is not one of them: it says nothing about the review itself.
+    // The set stays, and the question is asked again in a later window.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      second.api.getMaskReview.mockRejectedValueOnce(new KubusApiError('ended', 409, { success: false, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' }));
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+      expect(failures).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
@@ -1388,11 +1404,13 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('a set the Node posted that the backend no longer holds (not found) is released by the sweep', async () => {
-    // The Node posted this set, so the backend's not-found means the review has gone: the set is released, as an ended review is.
+  test('a set the Node posted and was answered ready for, that the backend no longer holds (not found), is released by the sweep', async () => {
+    // The set was posted and `ready` answered (the attempt is parked), so the backend's not-found means the review has gone: it is released,
+    // as an ended review is (ruling 30).
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      await holdUnparked(makeHarness().bridge);
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      expect((await readRecord()).maskReview).toMatchObject({ state: 'awaiting' });
       const second = makeHarness();
       second.api.getMaskReview.mockRejectedValueOnce(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_FOUND' }));
       vi.setSystemTime(Date.now() + 30 * 60_000);
@@ -1400,6 +1418,24 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
       expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
       expect(await exists(path.join(root(), 'review'))).toBe(false);
       expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a set posted whose ready was not answered is kept on the backend\'s not-found: ready has not been answered, so the review has not ended', async () => {
+    // Posted (`uploaded`) but not yet answered ready: ruling 30 makes the not-found an end only once ready was answered. The set stays.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await holdUnparked(makeHarness().bridge);
+      expect((await readRecord()).maskReview).toMatchObject({ state: 'uploaded' });
+      const second = makeHarness();
+      second.api.getMaskReview.mockRejectedValueOnce(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_FOUND' }));
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
     } finally {
       vi.useRealTimers();
     }
