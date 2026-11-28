@@ -70,7 +70,7 @@ def _input_feedback(inputs: list, registered: set | None, flagged: set | None = 
         reason = item.get("reason")
         if not reason and usable == 0:
             reason = "not_registered" if registered is not None else "no_usable_views"
-        entry = {"input": item["input"], "kind": item["kind"], "submittedViews": len(names),
+        entry = {"input": item["input"], "kind": item["kind"], "submittedViews": item.get("submittedViews", len(names)),
                  "usableViews": usable, "usable": usable > 0, "reason": reason if usable == 0 else None}
         # How many of the input's images the face masker flagged for a human look (absent when none), so the requester
         # can say which files the artist has to replace.
@@ -282,7 +282,9 @@ def _recomputed_inputs(previous: list, kept: list, registered: set) -> list:
         reason = entry.get("reason")
         if not names and entry.get("submittedViews"):
             reason = "left_out_by_review"  # every view of this input was left out by the artist
-        items.append({"input": entry["input"], "kind": entry["kind"], "names": names, "reason": reason})
+        # Stage A's count of the views it submitted stays as it was: leaving a view out does not unsubmit it.
+        items.append({"input": entry["input"], "kind": entry["kind"], "names": names, "reason": reason,
+                      "submittedViews": entry.get("submittedViews", 0)})
     return _input_feedback(items, registered)
 
 

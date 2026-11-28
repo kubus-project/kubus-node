@@ -317,7 +317,8 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         self.assertFalse((out / "dataset" / "images" / "photo_00005.jpg").exists())
         self.assertEqual(len(list((out / "dataset" / "images").glob("photo_*.jpg"))), 29)
         left = next(item for item in applied["inputs"] if item["input"] == "photos/IMG_6.jpg")
-        self.assertEqual((left["submittedViews"], left["usable"], left["reason"]), (0, False, "left_out_by_review"))
+        # submittedViews is stage A's count (one view was submitted); it was 0 before the fix, which counted the kept views.
+        self.assertEqual((left["submittedViews"], left["usable"], left["reason"]), (1, False, "left_out_by_review"))
         self.assertEqual(applied["maskReview"]["excludedImages"], 1)
         self.assertFalse((out / "dataset" / "colmap").exists())
 
@@ -411,6 +412,19 @@ class StageBForClips(MaskReviewCase):
             self.assertEqual(frame.read_bytes(), (work / "dataset" / "images" / frame.name).read_bytes())
         self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
         self.assertEqual([entry for entry in applied["inputs"] if "faceReview" in entry], [])
+
+    def test_a_frame_left_out_keeps_the_count_of_views_stage_a_submitted(self):
+        work = self.collect_clip("clip_left_out")
+        stage_a = json.loads((work / "dataset" / "prepared.json").read_text(encoding="utf-8"))
+        before = next(entry for entry in stage_a["inputs"] if entry["input"] == "videos/clip_00.mp4")
+        first = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))["images"][0]["name"]
+        decisions = {**self.show_every_flag(work), first: {"exclude": True}}
+        applied, _, runner = self.apply(work, decisions)
+        after = next(entry for entry in applied["inputs"] if entry["input"] == "videos/clip_00.mp4")
+        self.assertTrue(runner.calls)
+        self.assertGreater(before["submittedViews"], 1)
+        self.assertEqual(after["submittedViews"], before["submittedViews"])
+        self.assertEqual(after["usableViews"], before["submittedViews"] - 1)
 
     def test_a_frame_flag_masked_is_filled_flat_in_its_rebuilt_frame_and_the_poses_are_solved_again(self):
         work = self.collect_clip("clip_masked")
