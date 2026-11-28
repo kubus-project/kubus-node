@@ -621,6 +621,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a review the backend expired while the artist was deciding is released here, and the attempt is not touched again', async () => {
+    // Defensive: a claim does not carry an expired review today (the expiry fails the attempt, and a claim is for a preparing one). The
+    // route that does reach this Node is the sweep, which asks the backend (see the sweep tests below).
     const { bridge } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     review.state = 'expired';
@@ -634,6 +636,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a review the backend reports expired on the repost is released here too', async () => {
+    // Defensive: the repost of a manifest answers the stored state, and an expired review belongs to a failed attempt, which refuses it.
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
     await fs.rm(path.join(root(), 'stage-a'), { recursive: true, force: true });
@@ -649,6 +652,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a review the backend closed is released with no collect, upload or apply, even when the artist had decided', async () => {
     // The attempt failed or was cancelled on the backend while its review was open: every attempt view says `closed` (ruling 9).
+    // Defensive: a claim is for a preparing attempt, which such a review never belongs to, so the backend does not send this on a
+    // claim today. The route that reaches this Node is the sweep (see the sweep tests below).
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture());
@@ -667,6 +672,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a closed review on an attempt the artist cancelled is not cancelled on the backend a second time', async () => {
+    // Defensive, as the test above: the claim does not carry a closed review today.
     await makeHarness().bridge.advance(nodeId, reviewAttempt());
     calls.length = 0;
     await makeHarness().bridge.advance(nodeId, reviewAttempt({ cancelRequested: true, maskReview: { required: true, state: 'closed' } }));
@@ -678,6 +684,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a review the backend answers closed to the manifest is released after stage A, with nothing uploaded', async () => {
     // The claim showed the review open, so stage A runs; the backend has closed the review by the time the manifest is posted.
+    // Defensive: the manifest route answers the stored state, which is never `closed` (only an attempt view reads it that way).
     review = { state: 'closed', digest: canonicalSha256(manifestFixture()), images: new Map() };
     await makeHarness().bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'awaiting' } }));
     expect(runs).toHaveLength(1);
@@ -1016,6 +1023,96 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
       await second.bridge.sweep(nodeId);
       expect(await exists(path.join(root(), 'review'))).toBe(false);
       expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test.each<[string, unknown]>([
+    ['the backend has failed the attempt, so its state is no longer preparing', new KubusApiError('ended', 409, { success: false, code: 'SPATIAL_RECONSTRUCTION_STATE_INVALID' })],
+    ['the backend no longer has this Node\'s claim on it', new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' })],
+  ])('a sweep that the backend refuses, because %s, releases the review set well before the two-hour window', async (_label, refusal) => {
+    // The backend fails an attempt whose lease lapsed while this Node was away, and the claim never hands that attempt back. The
+    // review route says so when it is asked, and the set is released then rather than two hours after the Node last advanced it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      second.api.getMaskReview.mockRejectedValueOnce(refusal);
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a sweep that is answered the review has expired releases the set too', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      second.api.getMaskReview.mockResolvedValueOnce({ state: 'expired' });
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a sweep the backend answers with the review still open keeps the set, and asks again no more often than every five minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(2);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test.each<[string, unknown]>([
+    ['a server error', new KubusApiError('busy', 503, { success: false })],
+    ['a dropped connection', new Error('fetch failed')],
+  ])('a sweep that gets no answer because of %s keeps the set, and reports nothing', async (_label, failure) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      second.api.getMaskReview.mockRejectedValueOnce(failure);
+      vi.setSystemTime(Date.now() + 30 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).toHaveBeenCalledTimes(1);
+      expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
+      expect(calls.some(call => call.action === 'cleanup')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a sweep does not ask the backend about an attempt this Node advanced a few minutes ago', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await makeHarness().bridge.advance(nodeId, reviewAttempt());
+      const second = makeHarness();
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await second.bridge.sweep(nodeId);
+      expect(second.api.getMaskReview).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

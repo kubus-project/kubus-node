@@ -165,11 +165,26 @@ const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
  * claim an hour after its lease lapses (STALE_CLAIM_SECONDS), and until then it can hand the attempt back to this Node, so a
  * review set (the unmasked originals, and the stage B input made from them) must survive a restart inside that hour: a shorter
  * window would run stage A again on a resumed attempt, or leave a decided one with nothing to apply. Two hours covers that hour
- * and the lease it lapsed with. Once the backend has given the attempt up, nothing else releases the originals, so they go
- * then. This Node stamps an attempt it advances at most every five minutes, and a step that runs for hours renews a heartbeat
+ * and the lease it lapsed with. Once the backend has given the attempt up, the sweep asks it about the review (see
+ * REVIEW_CHECK_AFTER_MS) and releases the set when it is refused; this window is what holds the set while the backend cannot be
+ * asked. This Node stamps an attempt it advances at most every five minutes, and a step that runs for hours renews a heartbeat
  * (see withLease), so one still claimed never looks this idle, however long its pass is.
  */
 const DEFAULT_REVIEW_ABANDONED_AFTER_MS = 2 * 60 * 60_000;
+/**
+ * How long an unfinished attempt that holds a review may go unadvanced before the sweep asks the backend about the review. A live
+ * attempt is advanced every few minutes (the stamp, the heartbeat, and the claim that returns it on every tick), so an attempt this
+ * long without one is one the backend is no longer handing to this Node.
+ */
+const REVIEW_CHECK_AFTER_MS = 15 * 60_000;
+/** The least time between two questions to the backend about one attempt's review. */
+const REVIEW_CHECK_EVERY_MS = 5 * 60_000;
+/**
+ * The refusals from a review route that say the attempt is no longer one this Node holds preparing: the backend has failed or
+ * cancelled it (its state is no longer preparing), or it no longer has this Node's claim on it. The review is then nothing this
+ * Node can apply, so the sweep releases it.
+ */
+const ENDED_ATTEMPT_REFUSALS = new Set(['SPATIAL_RECONSTRUCTION_STATE_INVALID', 'SPATIAL_RECONSTRUCTION_NOT_FOUND']);
 const STAMP_EVERY_MS = 5 * 60_000;
 /**
  * The file a step's lease renewals write the time into (see withLease). It is kept apart from the record because the record is
@@ -315,6 +330,8 @@ export class ManagedRequesterBridge {
   private readonly capWarned = new Map<string, { at: number; quiet: number }>();
   /** Per attempt: when the lease was last renewed while the artist decides (at most every lease-renewal interval). */
   private readonly reviewRenewedAt = new Map<string, number>();
+  /** Per attempt: when the backend was last asked about a review this Node holds for it (see sweep). */
+  private readonly reviewCheckedAt = new Map<string, number>();
 
   constructor(private readonly deps: ManagedRequesterDeps) {}
 
@@ -476,9 +493,10 @@ export class ManagedRequesterBridge {
   /**
    * Cleans up attempts that need it without anything claiming them: a finished attempt whose cleanup was reported as
    * pending or failed (retried, and reported again once it changes), and one that was never finished but that this Node
-   * has not advanced for hours (for two hours when it holds a review set, see DEFAULT_REVIEW_ABANDONED_AFTER_MS). The
-   * backend fails such an attempt once its lease lapses and never hands it out again, so nothing else would remove its
-   * staged plaintext result or release its pins before retention.
+   * has not advanced for hours (for two hours when it holds a review set, see DEFAULT_REVIEW_ABANDONED_AFTER_MS). An attempt
+   * holding a review set is released sooner when the backend refuses the review (see reviewEndedOnBackend). The backend fails
+   * such an attempt once its lease lapses and never hands it out again, so nothing else would remove its staged plaintext
+   * result or release its pins before retention.
    */
   async sweep(nodeId: string): Promise<void> {
     const base = path.join(this.deps.dataRoot, 'private', 'reconstructions');
@@ -498,7 +516,12 @@ export class ManagedRequesterBridge {
       const idle = await this.idleMs(id, state);
       // A review set not yet applied holds the unmasked originals, so its attempt is swept on the shorter window.
       const holdsReview = await this.holdsUnappliedReview(id, state);
-      if (!finished && !(idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter))) continue;
+      const abandoned = idle > (holdsReview ? reviewAbandonedAfter : abandonedAfter);
+      // The backend fails an attempt whose lease lapsed and never hands it back, so the set this Node holds for it is not left to the
+      // window alone: once the attempt has gone unadvanced for a while, the backend is asked about the review, and a refusal releases it.
+      const ended = !finished && !abandoned && holdsReview && idle > REVIEW_CHECK_AFTER_MS && await this.reviewEndedOnBackend(nodeId, id);
+      if (!finished && !abandoned && !ended) continue;
+      this.reviewCheckedAt.delete(id);
       const outcome = await this.cleanupAttempt(id, state);
       if (outcome === state.requesterCleanup) continue;
       await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
@@ -506,6 +529,25 @@ export class ManagedRequesterBridge {
         .catch(error => this.deps.logger.warn({ code: 'managed_requester_cleanup_report_failed', error: String((error as Error).message) }, 'requester cleanup could not be reported'));
       // Retention already acknowledged this attempt and nothing lists it again: with its last pin released, the record goes.
       if (outcome === 'complete' && state.sourcesPurged) await fs.rm(this.root(id), { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Asks the backend whether the review this Node holds for an attempt has ended: the attempt is no longer one this Node holds
+   * preparing (a refusal that says so, see ENDED_ATTEMPT_REFUSALS), or the review itself reads expired or closed. The question is
+   * asked at most once per REVIEW_CHECK_EVERY_MS. Any other answer, a refusal that can clear, or no answer at all, is not an end:
+   * the set is kept and the question is asked again later.
+   */
+  private async reviewEndedOnBackend(nodeId: string, id: string): Promise<boolean> {
+    const last = this.reviewCheckedAt.get(id);
+    if (last !== undefined && Date.now() - last < REVIEW_CHECK_EVERY_MS) return false;
+    this.reviewCheckedAt.set(id, Date.now());
+    try {
+      const view = await this.deps.api.getMaskReview(id, nodeId);
+      return view.state === 'expired' || view.state === 'closed';
+    } catch (error) {
+      const code = bridgeCode(error);
+      return code !== undefined && ENDED_ATTEMPT_REFUSALS.has(code);
     }
   }
 
@@ -1700,6 +1742,7 @@ export class ManagedRequesterBridge {
    */
   private async finish(nodeId: string, id: string, captureId: string | undefined, job?: RemoteComputeJob): Promise<void> {
     this.reviewRenewedAt.delete(id);
+    this.reviewCheckedAt.delete(id);
     let outcome: CleanupOutcome = 'complete';
     try {
       // An input prepared for a provider but never held by a job has no job to release it: release it here.
