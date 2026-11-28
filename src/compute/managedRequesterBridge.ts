@@ -739,9 +739,11 @@ export class ManagedRequesterBridge {
    * Asks the backend what it holds for the review of an attempt this Node holds, at most once per `every` milliseconds (the
    * question is shared by every check of the sweep, so one window asks once). The answers that end it are the ones listed for a review,
    * and no others:
-   * - `expired` or `closed`, for a review this Node holds (a `closed` review belongs to an attempt that has ended);
+   * - `expired` or `closed`, whether or not this Node holds a review for the attempt. `closed` is the backend's answer for an attempt that
+   *   has ended or has a cancel requested, with or without a review row. A run that failed before its review was posted has no review
+   *   on the backend, so only this answer can end it;
    * - the attempt-level not-found (`SPATIAL_RECONSTRUCTION_NOT_FOUND`): the attempt is unknown to the backend or not claimed by this Node.
-   *   This is the only end for an attempt without a review;
+   *   For an attempt without a review, this and `closed` are the only ends;
    * - the review's not-found (`SPATIAL_MASK_REVIEW_NOT_FOUND`), once `ready` has been answered for the set (reviewReadyAnswered). Before
    *   that the set is not yet posted, or posted and not yet with the artist, and the not-found is no end.
    * A state refusal (`SPATIAL_RECONSTRUCTION_STATE_INVALID`) is not an end: it says nothing about the review.
@@ -757,7 +759,7 @@ export class ManagedRequesterBridge {
     this.reviewCheckedAt.set(id, Date.now());
     try {
       const view = await this.deps.api.getMaskReview(id, nodeId);
-      if (state.maskReview !== undefined && (view.state === 'expired' || view.state === 'closed')) return 'ended';
+      if (view.state === 'expired' || view.state === 'closed') return 'ended';
       return { state: view.state, manifestSha256: view.manifestSha256 };
     } catch (error) {
       const code = bridgeCode(error);
@@ -771,7 +773,7 @@ export class ManagedRequesterBridge {
    * Whether an attempt that owns a recorded worker run has ended on the backend. The run blocks every other attempt's run, so
    * the attempt is asked about when claim has not returned it for ten minutes while claim keeps answering (the last answer is recent). The
    * question is askReview's, so the answers that end it are the ones listed for a review, for an attempt with a review and for one without: for
-   * one without, only the attempt-level not-found ends it. The question is asked at most every ten minutes. The time since the attempt was
+   * one without, `closed` and the attempt-level not-found end it, and the review's not-found does not. The question is asked at most every ten minutes. The time since the attempt was
    * last served is the later of this process's last pass over it and the record's stamp. The stamp is written at most every five minutes, so
    * after a restart this can ask a little early, which costs one question and never releases a live attempt (an ended answer is the backend's).
    */
