@@ -27,7 +27,7 @@ async function fixture(createError?: unknown) {
   const store = new LocalStore(path.join(root, 'state.json'));
   await store.load();
   const api = {
-    createRemoteComputeJob: vi.fn(async (): Promise<unknown> => {
+    createRemoteComputeJob: vi.fn(async (_payload: Record<string, unknown>): Promise<unknown> => {
       if (createError !== undefined) throw createError;
       return { id: 'synthetic-job', state: 'PENDING' };
     }),
@@ -49,13 +49,13 @@ const request = (privateOutput: boolean | undefined) => ({
 describe('the generic compute route refuses private output', () => {
   it('a private-output job the backend refuses is a readable local error with its own code', async () => {
     const { runtime, api } = await fixture(new KubusApiError('Kubus API POST /api/compute/jobs failed with HTTP 403', 403, { success: false, code: 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED' }));
-    const failure = await runtime.requestJob(request(true) as never).catch(error => error as Error & { statusCode?: number; code?: string; details?: Record<string, unknown> });
+    const failure = await runtime.requestJob(request(true) as never).then(() => undefined, (error: unknown) => error) as (Error & { statusCode?: number; code?: string; details?: Record<string, unknown> }) | undefined;
     expect(api.createRemoteComputeJob).toHaveBeenCalledTimes(1);
     expect(api.createRemoteComputeJob.mock.calls[0]![0]).toMatchObject({ jobSpec: { outputMode: PRIVATE_OUTPUT_PROTOCOL } });
-    expect(failure.statusCode).toBe(403);
-    expect(failure.code).toBe('compute_reconstruction_attempt_required');
-    expect(failure.message).toBe('compute_reconstruction_attempt_required');
-    expect(failure.details).toMatchObject({ reason: expect.stringContaining('reconstruction attempt') });
+    expect(failure?.statusCode).toBe(403);
+    expect(failure?.code).toBe('compute_reconstruction_attempt_required');
+    expect(failure?.message).toBe('compute_reconstruction_attempt_required');
+    expect(failure?.details).toMatchObject({ reason: expect.stringContaining('reconstruction attempt') });
     expect(failure).not.toBeInstanceOf(KubusApiError);
   });
 
