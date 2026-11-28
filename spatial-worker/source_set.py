@@ -28,6 +28,7 @@ from face_mask import needs_look, summarise
 from mask_review import (
     ReviewCollector,
     copy_original,
+    fills_are_covered,
     fills_are_flat,
     read_apply,
     read_review,
@@ -386,14 +387,29 @@ def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
 def _check_fills(source: pathlib.Path, image: dict) -> None:
     """A rebuilt image's masked boxes must lie on the fills stage A wrote, in stage A's copy of the image.
 
-    Stage B fills each of these boxes from the unmasked original. A box the review moved, or edited, onto a region stage A
-    never filled would have that region written unmasked, so the run is refused before anything is written.
+    A masked box the artist shows is rebuilt from the unmasked original, so it reveals whatever lies under it. A box the
+    review moved, or edited, onto a region stage A never filled would unmask that region, so each box must lie on a flat
+    fill in the copy. The other direction, a fill that no box names, is `_check_covered`.
     """
     if not source.is_file():
         raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
     masked = [region["box"] for region in image["regions"] if region["kind"] == "masked"]
     if masked and not fills_are_flat(source, masked, image["width"], image["height"]):
         raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} does not hold the mask fills its review names", 422)
+
+
+def _check_covered(source: pathlib.Path, original: pathlib.Path, image: dict) -> None:
+    """Every fill stage A put in the copy must be named by a masked box of the review, or the rebuild unmasks it.
+
+    `_check_fills` cannot see this. A masked box moved off a face onto a flat wall lies on a fill, so it passes, but the
+    face then has no box, and the rebuild from the original writes it unmasked. The copy is compared with the review's
+    original here, pixel by pixel (`mask_review.fills_are_covered`), before anything is written.
+    """
+    if not original.is_file():
+        raise WorkerError("mask_review_invalid", "The review set has no unmasked original for an image that changed", 422)
+    masked = [region["box"] for region in image["regions"] if region["kind"] == "masked"]
+    if not fills_are_covered(original, source, masked, image["width"], image["height"]):
+        raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} has a fill its mask review does not name", 422)
 
 
 def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
@@ -421,8 +437,10 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     source_images = capture / "dataset" / "images"
     # Every image that will be rebuilt is checked before anything is written, so a refusal leaves no output behind.
     for image in kept:
-        if plans[image["name"]]["changed"]:
-            _check_fills(source_images / f"{image['name']}.jpg", image)
+        name = image["name"]
+        if plans[name]["changed"]:
+            _check_fills(source_images / f"{name}.jpg", image)
+            _check_covered(source_images / f"{name}.jpg", review_dir / "original" / f"{name}.jpg", image)
     dataset = work / "dataset"
     images = dataset / "images"
     shutil.rmtree(dataset, ignore_errors=True)
@@ -438,10 +456,7 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
         if not plans[name]["changed"]:
             shutil.copyfile(source, target)
             continue
-        original = review_dir / "original" / f"{name}.jpg"
-        if not original.is_file():
-            raise WorkerError("mask_review_invalid", "The review set has no unmasked original for an image that changed", 422)
-        rebuild_masked(original, source, target, plans[name]["masked"], image["width"], image["height"])
+        rebuild_masked(review_dir / "original" / f"{name}.jpg", source, target, plans[name]["masked"], image["width"], image["height"])
     if changed or left_out:
         kept_files = {f"{image['name']}.jpg" for image in kept}
         groups = []
