@@ -22,12 +22,12 @@ from source_set import apply_reviewed_set, prepare_source_set, read_prepared_rec
 from splat_variants import OUTPUT_PROTOCOL, OUTPUT_VARIANTS, convert_export
 from video_pipeline import WorkerError, prepare_video_dataset
 from worker_token import NonceCache, TokenError, mask_flags, request_mode, review_request, verify_token
+from worker_version import WORKER_VERSION
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 WORKER_AUTH_KEY_PATH = os.environ.get("WORKER_AUTH_KEY_PATH", "/var/lib/kubus-node/worker-auth.key")
 
 
-WORKER_VERSION = "kubus-spatial-worker/14"
 WORKER_INSTANCE_ID = str(uuid.uuid4())
 SHARED_ROOT = pathlib.Path("/var/lib/kubus-node").resolve()
 control = JobControl("/var/lib/kubus-node/private/worker-control", tree_root=SHARED_ROOT)

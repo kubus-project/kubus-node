@@ -30,12 +30,11 @@ import re
 from typing import Any
 
 from video_pipeline import WorkerError
+from worker_version import WORKER_VERSION
 
 REVIEW_SCHEMA = "kubus.mask-review-set/1"
 APPLY_SCHEMA = "kubus.mask-review-apply/1"
 SUMMARY_SCHEMA = "kubus.mask-review/1"
-# The worker that wrote a review set: the same string as server.py's WORKER_VERSION.
-REVIEW_WORKER_VERSION = "kubus-spatial-worker/14"
 MAX_REGIONS_PER_IMAGE = 64
 THUMB_LONG_SIDE = 1024
 CROP_LONG_SIDE = 512
@@ -128,7 +127,7 @@ class ReviewCollector:
     def write(self, groups: list) -> None:
         """`groups` is [(file names, one shared camera?)] as stage A solved them."""
         document = {
-            "schema": REVIEW_SCHEMA, "workerVersion": REVIEW_WORKER_VERSION,
+            "schema": REVIEW_SCHEMA, "workerVersion": WORKER_VERSION,
             "groups": [{"names": list(names), "sameCamera": bool(same)} for names, same in groups],
             "images": self.images,
         }

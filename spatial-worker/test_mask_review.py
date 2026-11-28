@@ -18,6 +18,7 @@ import mask_review as mr
 import source_set as ss
 import video_pipeline as vp
 import worker_token as wt
+import worker_version as wv
 from face_gate import flagged_images
 from face_mask import masking_provenance
 from test_face_mask import FakeMasker
@@ -131,6 +132,7 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
         self.assertEqual(review["schema"], "kubus.mask-review-set/1")
         self.assertEqual(review["workerVersion"], "kubus-spatial-worker/14")
+        self.assertEqual(review["workerVersion"], wv.WORKER_VERSION)  # the one constant /health and the records report
         self.assertEqual([image["name"] for image in review["images"]], [f"photo_{index:05d}" for index in range(30)])
         self.assertEqual(review["groups"], [{"names": [f"photo_{index:05d}.jpg" for index in range(30)], "sameCamera": False}])
         first = review["images"][0]
