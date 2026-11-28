@@ -488,6 +488,36 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
+  test('a lease renewal still in flight is finished before its step returns, and ready is never sent beside one', async () => {
+    // A renewal reports the stage of the step that runs it. One the backend takes after `ready` would put the collecting stage back over
+    // the awaiting one, so no renewal is in flight when `ready` is sent, and none outlives the pass. The renewals here are slow (40 ms) and
+    // the reports around them are slower than the lease timer (10 ms), so a renewal started by the timer while a step is still running is
+    // in flight when the next call starts. Without the wait, the check at `ready` and the check at the end both see one.
+    const { bridge, api } = makeHarness({ leaseRenewMs: 1 });
+    const answer = api.reconstructionCall.getMockImplementation()!;
+    let inFlight = 0;
+    const inFlightAtReady: number[] = [];
+    api.reconstructionCall.mockImplementation(async (id: string, action: string, body: Record<string, unknown>) => {
+      if (action === 'mask-review/ready') inFlightAtReady.push(inFlight);
+      if (action !== 'progress') return answer(id, action, body);
+      if (typeof body.stage !== 'string') {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        return answer(id, action, body);
+      }
+      inFlight += 1;
+      try {
+        await new Promise(resolve => setTimeout(resolve, 40));
+        return await answer(id, action, body);
+      } finally {
+        inFlight -= 1;
+      }
+    });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('awaiting');
+    expect(inFlightAtReady).toEqual([0]);
+    expect(inFlight).toBe(0);
+  });
+
   test('a restart in the gap after ready is answered, before awaiting is recorded, finds the review parked with the backend: the sweep records it and keeps the set', async () => {
     // The record says `uploaded` although the backend has parked the review (the answer to `ready` was not recorded here). Its attempt is
     // parked, so the two-hour window does not release the set; the backend's answer, for the set this Node uploaded, is what counts.
