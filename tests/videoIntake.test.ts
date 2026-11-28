@@ -262,6 +262,12 @@ describe('long worker request (N3)', () => {
     expect(typed.message).not.toContain('secret log text');
     expect(workerFailure({ detail: { code: 'made_up', message: 'x' } }, 422).code).toBe('worker_failed');
   });
+
+  it('keeps the two worker codes the local job path does not name as worker_failed, as before the mask review work', () => {
+    for (const code of ['no_usable_inputs', 'raw_frames_not_removed']) {
+      expect(workerFailure({ detail: { code, message: 'x' } }, 422).code).toBe('worker_failed');
+    }
+  });
 });
 
 describe('worker request ceiling', () => {

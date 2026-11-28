@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
-import { WORKER_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
+import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
 import { applyDocument, canonicalSha256, expectedReviewUploads, validateReviewManifest } from '../src/compute/maskReview.js';
 
 /**
@@ -34,7 +34,9 @@ describe('mask review: the shapes the worker and the Node share', () => {
     expect(Object.keys(record).sort()).toEqual(['addedMasks', 'decisionsSha256', 'excludedImages', 'reviewedImages', 'schema', 'shownRegions']);
   });
 
-  test('the typed codes the Node accepts from the worker are exactly the codes the worker raises', async () => {
-    expect([...WORKER_TYPED_ERROR_CODES].sort()).toEqual(await read<string[]>('worker-error-codes.json'));
+  test('the typed codes the Node names and the codes it passes on unnamed are exactly the codes the worker raises, each in one list', async () => {
+    const known = [...WORKER_TYPED_ERROR_CODES, ...WORKER_UNNAMED_TYPED_ERROR_CODES].sort();
+    expect(new Set(known).size).toBe(known.length);
+    expect(known).toEqual(await read<string[]>('worker-error-codes.json'));
   });
 });
