@@ -202,12 +202,13 @@ class ServerGateTests(unittest.TestCase):
     def test_the_review_request_must_be_the_one_the_token_names(self):
         collect = self.request.model_copy(update={"input": {"mode": "source_set", "maskReview": "collect"}})
         plain = self.request.model_copy(update={"input": {"mode": "source_set"}})
-        self.server.authorize_worker(token(mode="source_set", maskReview="collect"), collect, "process")
+        # The Node names the review request in the `review` claim (ruling 1); a token with the claim under another name binds nothing.
+        self.server.authorize_worker(token(mode="source_set", review="collect"), collect, "process")
         with self.assertRaises(self.http) as raised:
             self.server.authorize_worker(token(mode="source_set"), collect, "process")
         self.assertEqual(raised.exception.status_code, 401)
         with self.assertRaises(self.http) as raised:
-            self.server.authorize_worker(token(mode="source_set", maskReview="collect"), plain, "process")
+            self.server.authorize_worker(token(mode="source_set", review="collect"), plain, "process")
         self.assertEqual(raised.exception.status_code, 401)
 
     def test_a_review_request_is_refused_outside_source_set_and_for_unknown_values(self):
