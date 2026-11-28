@@ -249,6 +249,19 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         self.assertEqual(applied["sfm"], stage_a["sfm"])
         self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
         self.assertEqual(applied["faceMasking"]["photos"]["regions"], 30)
+        self.assertEqual([entry for entry in applied["inputs"] if "faceReview" in entry], [])
+
+    def test_the_inputs_have_one_shape_whether_or_not_the_poses_were_solved_again(self):
+        work, _ = self.collect()
+        unchanged, _, quiet = self.apply(work, self.shown_flagged_everywhere(self.names()))
+        solved, _, busy = self.apply(work, self.shown_flagged_everywhere(self.names(), photo_00005={"exclude": True}))
+        self.assertEqual((quiet.calls, bool(busy.calls)), ([], True))
+        self.assertEqual([entry for entry in unchanged["inputs"] + solved["inputs"] if "faceReview" in entry], [])
+        self.assertEqual({tuple(sorted(entry)) for entry in unchanged["inputs"]}, {tuple(sorted(entry)) for entry in solved["inputs"]})
+        by_input = {entry["input"]: entry for entry in unchanged["inputs"]}
+        for entry in solved["inputs"]:
+            if entry["input"] != "photos/IMG_6.jpg":  # the one input the artist left out
+                self.assertEqual(entry, by_input[entry["input"]])
 
     def test_a_shown_region_rebuilds_only_its_image_from_the_original_and_solves_the_poses_again(self):
         work, _ = self.collect()
