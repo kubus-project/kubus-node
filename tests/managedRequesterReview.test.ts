@@ -309,6 +309,19 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'review'))).toBe(false);
   });
 
+  test('a review set whose stage A dataset was lost is made again before anything is compared with the backend', async () => {
+    const first = makeHarness();
+    await first.bridge.advance(nodeId, reviewAttempt());
+    await fs.rm(path.join(root(), 'stage-a'), { recursive: true, force: true });
+    const second = makeHarness();
+    await second.bridge.advance(nodeId, reviewAttempt());
+    expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'collect' }]);
+    expect(await exists(path.join(root(), 'stage-a', 'dataset', 'prepared.json'))).toBe(true);
+    // The same manifest again: the backend answers with the review it holds, and nothing is uploaded a second time.
+    expect(review.state).toBe('awaiting');
+    expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+  });
+
   test('while the artist decides, each pass renews the lease only once in four minutes and does nothing else', async () => {
     const { bridge, prepare } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
