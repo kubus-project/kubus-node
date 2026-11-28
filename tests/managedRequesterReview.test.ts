@@ -20,6 +20,7 @@ import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../s
 const nodeId = '44444444-4444-4444-8444-444444444444';
 const reconstructionId = '9b6f6f0e-2d3c-4b8a-9a52-6c1f3e0d7a11';
 const providerA = '66666666-6666-4666-8666-666666666666';
+const providerB = '77777777-7777-4777-8777-777777777777';
 const jobId = '88888888-8888-4888-8888-888888888888';
 const PHOTO_ID = '11111111-1111-4111-8111-111111111111';
 const CLIP_ID = '22222222-2222-4222-8222-222222222222';
@@ -1880,6 +1881,94 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(failures).toEqual(['face_masking_failed']);
     expect(runs).toHaveLength(1);
     expect(actions()).not.toContain('mask-review');
+  });
+});
+
+describe('mask review: the job read of a reviewed attempt reads only a typed answer as no job', () => {
+  /** The next compute-job request creates the job and its answer is lost, so the input stays pinned for the job the Node never heard of. */
+  function loseComputeJobAnswer(api: ReturnType<typeof makeHarness>['api']): void {
+    const original = api.reconstructionCall.getMockImplementation()!;
+    api.reconstructionCall.mockImplementation(async (id: string, action: string, body: Record<string, unknown>) => {
+      const out = await original(id, action, body);
+      if (action !== 'compute-job') return out;
+      api.reconstructionCall.mockImplementation(original);
+      throw new KubusApiError('response lost', 503, { success: false });
+    });
+  }
+
+  /** A reviewed attempt applied and matched to provider A, whose compute-job answer was lost: the input is pinned for A and no call is recorded after it. */
+  async function pinnedInput(): Promise<ReturnType<typeof makeHarness>> {
+    const harness = makeHarness();
+    await harness.bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    loseComputeJobAnswer(harness.api);
+    await expect(harness.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('response lost');
+    expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1', providerNodeId: providerA } });
+    calls.length = 0;
+    return harness;
+  }
+
+  /** The only eligible provider from now on is B, so the next pass has to ask about the input pinned for A. */
+  function onlyProviderB(): void {
+    providers = [{ nodeId: providerB, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
+  }
+
+  test('an input the backend may hold is kept when the job read answers a 404 with no typed code, and the pass fails', async () => {
+    // A route this backend does not serve, or a proxy in front of it, answers an untyped 404. That says nothing about the jobs, so the
+    // input is not released as one no job holds: the pass fails, nothing new is sent, and the next pass asks again.
+    const { bridge, api, transport, remote } = await pinnedInput();
+    api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
+    onlyProviderB();
+    await expect(bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node' }))).rejects.toThrow('Cannot GET');
+    expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+    expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
+    expect(actions()).not.toContain('compute-job');
+    expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1' } });
+  });
+
+  test('the backend\'s typed no-job answer releases the stored input on a provider change, and the new input is sent to B', async () => {
+    const { bridge, api, transport, remote } = await pinnedInput();
+    api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' }));
+    transport.encryptCapture.mockResolvedValueOnce({ inputCid: 'bafyinput2', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 2 } });
+    onlyProviderB();
+    await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node' }));
+    expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
+    expect(transport.encryptCapture).toHaveBeenCalledTimes(2);
+    expect(calls.find(call => call.action === 'compute-job')!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+  });
+
+  test('a cancel whose job read answers a 404 with no typed code stops before it reports anything, and keeps the stored input', async () => {
+    const { bridge, api, remote } = await pinnedInput();
+    api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
+    await expect(bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node', cancelRequested: true }))).rejects.toThrow('Cannot GET');
+    expect(actions()).not.toContain('compute-job/cancel');
+    expect(actions()).not.toContain('cancelled');
+    expect(actions()).not.toContain('cleanup');
+    expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+    expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1' } });
+  });
+
+  test('a cancel the cleanup reads with an untyped 404 keeps the stored input, and the cleanup is reported failed', async () => {
+    // The cancel's own read finds no job (the typed answer), so the attempt is cancelled; the cleanup then reads the job again.
+    const { bridge, api, remote } = await pinnedInput();
+    api.getReconstructionComputeJob
+      .mockRejectedValueOnce(new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' }))
+      .mockRejectedValueOnce(new KubusApiError('Cannot GET', 404, undefined));
+    await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node', cancelRequested: true }));
+    expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
+    expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'failed' });
+    expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+    expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1' } });
+  });
+
+  test('a cancel the cleanup reads with the typed no-job answer releases the stored input, and the cleanup is reported complete', async () => {
+    const { bridge, api, remote } = await pinnedInput();
+    api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' }));
+    await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node', cancelRequested: true }));
+    expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
+    expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
+    expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'complete' });
+    expect(await readRecord()).not.toHaveProperty('pendingInput');
   });
 });
 
