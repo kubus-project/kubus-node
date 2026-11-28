@@ -850,7 +850,8 @@ describe('encrypted input reuse', () => {
     }
     /** The job the backend created from the first input, as the Node sees it when it asks. */
     const bound = (cid = 'bafyinput1') => ({ ...job('MATCHED' as never, providerA), inputCid: cid }) as RemoteComputeJob;
-    const notFound = () => new KubusApiError('no job', 404, { success: false });
+    // The backend's typed answer for an attempt with no job bound (the failure is a 404 and carries its code, as every backend refusal does).
+    const notFound = () => new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' });
 
     test('a provider change does not unpin the input of a job the backend already created, and the same job is bound', async () => {
       const { bridge, api, transport, remote } = makeBridge();
@@ -875,6 +876,20 @@ describe('encrypted input reuse', () => {
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
       expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
       expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+    });
+
+    test('a 404 with no typed code on the job read is no answer, so the input is kept, not released as unused', async () => {
+      // A route this backend does not serve, or a proxy in front of it, answers an untyped 404. That says nothing about the jobs, so
+      // the input is not released as one no job holds; the pass fails and the next one asks again.
+      const { bridge, api, transport, remote } = makeBridge();
+      failJobCalls(api, 1);
+      await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
+      api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
+      providers = [providerOf(providerB, 'key-b')];
+      await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }))).rejects.toThrow('Cannot GET');
+      expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+      expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
+      expect(await pending()).toMatchObject({ inputCid: 'bafyinput1' });
     });
 
     test('when the backend cannot say whether a job holds the input, nothing is released and nothing new is encrypted', async () => {

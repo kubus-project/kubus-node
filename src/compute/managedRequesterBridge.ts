@@ -205,6 +205,11 @@ const MAX_SUPERSESSIONS_PER_PASS = 3;
  * Node can apply, so the sweep releases it.
  */
 const ENDED_ATTEMPT_REFUSALS = new Set(['SPATIAL_RECONSTRUCTION_STATE_INVALID', 'SPATIAL_RECONSTRUCTION_NOT_FOUND']);
+/**
+ * The typed 404s of the attempt's compute-job read that say the backend holds no job for the attempt: none is bound
+ * (SPATIAL_RECONSTRUCTION_COMPUTE_MISSING), or this Node holds no claim on the attempt (SPATIAL_RECONSTRUCTION_NOT_FOUND).
+ */
+const NO_JOB_REFUSALS = new Set(['SPATIAL_RECONSTRUCTION_COMPUTE_MISSING', 'SPATIAL_RECONSTRUCTION_NOT_FOUND']);
 const STAMP_EVERY_MS = 5 * 60_000;
 /**
  * The file a step's lease renewals write the time into (see withLease). It is kept apart from the record because the record is
@@ -1673,14 +1678,16 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * The attempt's provider job when it was created from this input, otherwise null. Also null for a backend that has no
-   * job for the attempt (404). Any other failure propagates: whether a job holds the input is then unknown, and an
-   * input is released only when it is known that none does.
+   * The attempt's provider job when it was created from this input, otherwise null. Also null for the backend's typed answer that it
+   * has no job for the attempt (NO_JOB_REFUSALS). A 404 with no typed code is no answer: it comes from a route this backend does not
+   * serve, or from a proxy in front of it, and it says nothing about the jobs. Any other failure propagates: whether a job holds the
+   * input is then unknown, and an input is released only when it is known that none does.
    */
   private async jobHoldingInput(nodeId: string, id: string, inputCid: string): Promise<RemoteComputeJob | null> {
     let held: RemoteComputeJob | null | undefined;
     try { held = await this.deps.api.getReconstructionComputeJob(id, nodeId); } catch (error) {
-      if (error instanceof KubusApiError && error.status === 404) return null;
+      const code = bridgeCode(error);
+      if (error instanceof KubusApiError && error.status === 404 && code !== undefined && NO_JOB_REFUSALS.has(code)) return null;
       throw error;
     }
     return held && typeof held.inputCid === 'string' && held.inputCid === inputCid ? held : null;
