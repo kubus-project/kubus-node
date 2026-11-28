@@ -145,6 +145,12 @@ interface LocalState {
    * the backend has been told. `manifestSha256` is the digest of the manifest as it was posted.
    */
   maskReview?: { state: 'collected' | 'uploaded' | 'awaiting' | 'applied'; manifestSha256: string; decisionsSha256?: string };
+  /**
+   * A reviewed attempt that failed on this Node, kept until the backend has accepted the failure report. The review files were
+   * removed before the report was sent, so a report the backend refuses is sent again by each pass, and nothing is run again.
+   * Cleared when the attempt's work is purged, which follows the accepted report.
+   */
+  reviewFailure?: { code: string; feedback: Record<string, unknown> };
 }
 
 /** The backend refuses a lightweight companion for a full file at or under this size; the full file serves as its own preview. */
@@ -527,13 +533,14 @@ export class ManagedRequesterBridge {
         await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'requester_unavailable' });
         return;
       }
-      // A reviewed attempt whose review cannot be carried on fails here, once, and its review files are removed with the
-      // rest of what it holds (contract 2.7). Rethrowing would fail every pass until the lease lapsed, with the unmasked
-      // originals still on this Node. The attempt is reported as failed and no provider is asked for it.
+      // A reviewed attempt whose review cannot be carried on fails here, and its review files are removed with the rest of what
+      // it holds (contract 2.7). Rethrowing would fail every pass until the lease lapsed, with the unmasked originals still on
+      // this Node. The attempt is reported as failed and no provider is asked for it; a report the backend refuses is sent again
+      // by the next pass (see failReviewed).
       if (attempt.maskReview?.required === true && isReviewTerminal(error)) {
         const captureId = (await this.readState(attempt.id)).captureId;
         this.deps.logger.warn({ code: 'managed_requester_mask_review_failed', reconstructionId: attempt.id, reason: (error as { code?: string }).code }, 'the mask review cannot be carried on; the attempt fails and its review files are removed');
-        await this.failPrepared(nodeId, attempt, 'mask_review_failed', [], {}, captureId);
+        await this.failReviewed(nodeId, attempt, 'mask_review_failed', [], {}, captureId);
         return;
       }
       throw error;
@@ -627,9 +634,31 @@ export class ManagedRequesterBridge {
     try { return await work(); } finally { clearInterval(timer); }
   }
 
-  /** Reports a prepared set that must not be sent, drops what was prepared, and reports the requester cleanup. */
+  /**
+   * Reports a prepared set that must not be sent, drops what was prepared, and reports the requester cleanup. A reviewed attempt
+   * fails through failReviewed instead, which removes the review files before the report.
+   */
   private async failPrepared(nodeId: string, attempt: ManagedReconstruction, code: string, inputs: InputFeedback[], details: Record<string, unknown>, captureId?: string): Promise<void> {
     await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code, feedback: this.feedback(inputs, details) });
+    await this.finish(nodeId, attempt.id, captureId);
+  }
+
+  /**
+   * Fails a reviewed attempt. The failure is kept in the record first, then the review files (the unmasked originals among them)
+   * are removed and the failure is reported. A report the backend refuses leaves the failure on this Node: the next pass sends
+   * the same report again (see prepare) and runs nothing, so a refusal never makes stage A or stage B run again over the same
+   * images. Without the record, the files would be removed by a report that never went through, or stage A would run again.
+   */
+  private async failReviewed(nodeId: string, attempt: ManagedReconstruction, code: string, inputs: InputFeedback[], details: Record<string, unknown>, captureId?: string): Promise<void> {
+    const failure = { code, feedback: this.feedback(inputs, details) };
+    await this.writeState(attempt.id, { ...(await this.readState(attempt.id)), reviewFailure: failure });
+    await this.reportReviewFailure(nodeId, attempt, failure, captureId);
+  }
+
+  /** Removes the review files of a reviewed attempt that failed, reports the failure, and releases what the attempt holds. */
+  private async reportReviewFailure(nodeId: string, attempt: ManagedReconstruction, failure: NonNullable<LocalState['reviewFailure']>, captureId?: string): Promise<void> {
+    await this.removeReview(attempt.id);
+    await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: failure.code, feedback: failure.feedback });
     await this.finish(nodeId, attempt.id, captureId);
   }
 
@@ -673,6 +702,12 @@ export class ManagedRequesterBridge {
       // capture but not the acknowledgement comes here first.
       if (attempt.maskReview?.required === true) await this.recordApplied(nodeId, attempt, state);
       return true;
+    }
+    if (state.reviewFailure) {
+      // A reviewed attempt that failed here: its review files were removed before the failure was reported, and a report the
+      // backend refused is sent again. Nothing is run again (see failReviewed).
+      await this.reportReviewFailure(nodeId, attempt, state.reviewFailure, state.captureId);
+      return false;
     }
     if (state.prepareJobId) {
       // A run an earlier process started and never saw end may still be writing into the work directory: it is stopped
@@ -864,12 +899,12 @@ export class ManagedRequesterBridge {
     await fs.mkdir(work, { recursive: true, mode: 0o700 });
     const outcome = await this.runPrepare(nodeId, attempt, 'solving_poses', jobId => this.deps.prepare({ jobId, captureDirectory: set, outputDirectory: work, fileIds, review: { kind: 'collect' } }));
     if (!outcome.ok) {
-      await this.failPrepared(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
+      await this.failReviewed(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
       return null;
     }
     if ((await this.faceGate(outcome.datasetDirectory)).kind === 'unverified') {
       this.deps.logger.warn({ code: 'managed_requester_face_masking_unverified', reconstructionId: id }, 'prepared dataset is not sent');
-      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      await this.failReviewed(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return null;
     }
     const reviewDirectory = path.join(work, 'review');
@@ -883,7 +918,7 @@ export class ManagedRequesterBridge {
       // artist is told the right cause. Any other set that cannot be read is a masking that did not produce its review.
       const code = manifestHasTooManyRegions(raw) ? 'mask_review_too_many_regions' : 'face_masking_failed';
       this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id, reason: code }, 'the worker did not write a readable review set; the attempt ends');
-      await this.failPrepared(nodeId, attempt, code, outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      await this.failReviewed(nodeId, attempt, code, outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return null;
     }
     const base = this.root(id);
@@ -898,7 +933,7 @@ export class ManagedRequesterBridge {
     const missing = await this.missingReviewFiles(base, manifest);
     if (missing.length) {
       this.deps.logger.warn({ code: 'managed_requester_review_set_incomplete', reconstructionId: id, missing: missing.length }, 'the worker did not write every file its review set names; the attempt ends');
-      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      await this.failReviewed(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return null;
     }
     await this.writeState(id, { ...(await this.readState(id)), maskReview: { state: 'collected', manifestSha256: canonicalSha256(manifest) } });
@@ -989,14 +1024,14 @@ export class ManagedRequesterBridge {
     // with the rest: nothing is kept, reported as applied or failed for an attempt the artist has cancelled. Stage A checks alike.
     if (attempt.cancelRequested) return false;
     if (!outcome.ok) {
-      await this.failPrepared(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
+      await this.failReviewed(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
       return false;
     }
     const gate = await this.faceGate(outcome.datasetDirectory);
     if (gate.kind !== 'clean') {
       this.deps.logger.warn({ code: gate.kind === 'flagged' ? 'managed_requester_face_review_required' : 'managed_requester_face_masking_unverified', reconstructionId: id }, 'prepared dataset is not sent');
       const details = { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews };
-      await this.failPrepared(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(outcome.inputs) : outcome.inputs, details);
+      await this.failReviewed(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(outcome.inputs) : outcome.inputs, details);
       return false;
     }
     // The worker's record must name these decisions, or nothing is kept from this run. A run that cannot be trusted is a
@@ -1004,7 +1039,7 @@ export class ManagedRequesterBridge {
     const record = await this.maskReviewRecord(outcome.datasetDirectory);
     if (!record || record.decisionsSha256 !== decisionsSha256) {
       this.deps.logger.warn({ code: 'managed_requester_mask_review_record_mismatch', reconstructionId: id }, 'the worker did not record the decisions it was given; the dataset is not kept');
-      await this.failPrepared(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
+      await this.failReviewed(nodeId, attempt, 'face_masking_failed', outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
       return false;
     }
     await this.storeCapture(attempt, outcome.datasetDirectory, work, await this.readState(id));
@@ -1696,8 +1731,8 @@ export class ManagedRequesterBridge {
     }
     // The attempt's record stays (provider statements, cleanup outcome) but no longer names a prepared capture or a review.
     const kept = await this.readState(id);
-    if (kept.captureId || kept.inputBytes !== undefined || kept.maskReview) {
-      const { captureId: _captureId, inputBytes: _inputBytes, maskReview: _maskReview, ...rest } = kept;
+    if (kept.captureId || kept.inputBytes !== undefined || kept.maskReview || kept.reviewFailure) {
+      const { captureId: _captureId, inputBytes: _inputBytes, maskReview: _maskReview, reviewFailure: _reviewFailure, ...rest } = kept;
       await this.writeState(id, rest);
     }
   }
