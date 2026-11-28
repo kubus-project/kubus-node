@@ -118,8 +118,9 @@ function isDimension(value: unknown): boolean {
 }
 
 /**
- * True when a parsed manifest has an image with more regions than the backend takes: the worker's own limit (contract 1.1,
- * `mask_review_too_many_regions`), told apart from the other reasons a manifest is invalid so the artist is given the right cause.
+ * True when a parsed manifest has an image with more regions than the backend takes (64, contract 1.1). That is a set too large
+ * (ruling 17). The worker refuses such a set first, with `mask_review_too_many_regions`, and the reviewed route names that code the
+ * same way. This check is told apart from the other reasons a manifest is invalid so the artist is given the right cause.
  */
 export function manifestHasTooManyRegions(raw: unknown): boolean {
   const images = raw && typeof raw === 'object' ? (raw as { images?: unknown }).images : undefined;

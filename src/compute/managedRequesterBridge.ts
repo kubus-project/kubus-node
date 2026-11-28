@@ -228,11 +228,20 @@ const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_too_large',
 ]);
 /**
- * The worker's typed codes that only the review stages raise and that contract section 7 (ruling 6) does not name: a review set
- * the worker cannot write or record, and a stage B record that does not match its set. On the reviewed route each is reported as
- * `mask_review_failed`, which the contract does name. The other worker codes keep their names, as they always have.
+ * The worker's typed codes that the reviewed route reports under another name. The worker keeps its own codes (contract 1.1), so
+ * this map is where they are named for the attempt:
+ * - `mask_review_too_many_regions`, a region count over the backend's 64 in one image, is a set too large (contract section 8,
+ *   ruling 17): `mask_review_too_large`. A set over that limit is named the same way when the Node measures it itself (maskReview.ts).
+ * - `mask_review_write_failed`, `review_hold_failed` and `prepared_dataset_invalid` are the worker's review internals: a review set it
+ *   cannot write or record, and a stage B record that does not match its set. They are `mask_review_failed`, which the contract names.
+ * The other worker codes keep their names, as they always have.
  */
-const REVIEW_INTERNAL_WORKER_CODES = new Set(['mask_review_write_failed', 'review_hold_failed', 'prepared_dataset_invalid']);
+const REVIEW_WORKER_CODE_NAMES = new Map<string, string>([
+  ['mask_review_too_many_regions', 'mask_review_too_large'],
+  ['mask_review_write_failed', 'mask_review_failed'],
+  ['review_hold_failed', 'mask_review_failed'],
+  ['prepared_dataset_invalid', 'mask_review_failed'],
+]);
 /** The provider worker refused a dataset flagged for a face review; the requester's attempt ends, no other provider is tried. */
 const PROVIDER_FACE_REVIEW = 'provider_face_review_required';
 export const DEFAULT_PROVIDER_EXCLUSION_MS = 10 * 60_000;
@@ -1222,8 +1231,9 @@ export class ManagedRequesterBridge {
       manifest = validateReviewManifest(raw);
     } catch {
       // A set over a backend limit that this Node measures (more images than the backend takes, or more regions in one image) is named
-      // `mask_review_too_large` (ruling 17). The worker refuses its own region limit before this point, with its own code. Any other
-      // set that cannot be read or does not validate is a masking that did not produce its review, so the artist is told that.
+      // `mask_review_too_large` (ruling 17). The worker refuses its own region limit before this point, with its own code, which
+      // workerPrepare names the same way. Any other set that cannot be read or does not validate is a masking that did not produce
+      // its review, so the artist is told that.
       const code = manifestHasTooManyRegions(raw) || manifestHasTooManyImages(raw) ? 'mask_review_too_large' : 'face_masking_failed';
       this.deps.logger.warn({ code: 'managed_requester_review_set_unreadable', reconstructionId: id, reason: code }, 'the worker did not write a readable review set; the attempt ends');
       await this.failReviewed(nodeId, attempt, code, outcome.inputs, { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews });
@@ -2101,7 +2111,7 @@ export function workerPrepare(deps: { workerUrl: string; workerAuth: WorkerAuthS
     if (!response.ok) {
       const typed = body.detail && typeof body.detail === 'object' ? body.detail : undefined;
       const code = typeof typed?.code === 'string' && /^[a-z_]{1,60}$/.test(typed.code) ? typed.code : workerFailure(body, response.status).code;
-      const reported = review && REVIEW_INTERNAL_WORKER_CODES.has(code) ? 'mask_review_failed' : code;
+      const reported = review ? (REVIEW_WORKER_CODE_NAMES.get(code) ?? code) : code;
       return { ok: false, code: reported, inputs: mapInputs(typed?.details?.inputs), details: typed?.details ?? {} };
     }
     const relative = String(body.prepared?.path || '');

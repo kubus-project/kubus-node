@@ -1450,6 +1450,25 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('the worker refuses a set with more than 64 regions with its own code, and the attempt is named as too large, with nothing sent', async () => {
+    // The real worker refuses the set at collect with `mask_review_too_many_regions` (mask_review.py, region_fractions; contract 1.1).
+    // The reviewed route names that refusal `mask_review_too_large` (contract section 8, ruling 17). This goes through the real adapter,
+    // with the worker's answer mocked, so the code the bridge sees is the one the adapter returns.
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
+      ? new Response(JSON.stringify({ status: 'ready', inputModes: ['source_set', 'reviewed_set'], faceMasking: true, workerInstanceId: 'w1', maskReview: 1 }))
+      : new Response(JSON.stringify({ detail: { code: 'mask_review_too_many_regions', message: 'An image has 65 regions; the review takes at most 64', details: { regions: 65 } } }), { status: 422 })));
+    try {
+      const { bridge } = makeHarness({ prepare: workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never }) });
+      await bridge.advance(nodeId, reviewAttempt());
+      expect(failures).toEqual(['mask_review_too_large']);
+      expect(actions()).not.toContain('mask-review');
+      expect(puts).toHaveLength(0);
+      expect(await exists(path.join(root(), 'review'))).toBe(false);
+      expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+      expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+    } finally { fetchMock.mockRestore(); }
+  });
+
   test('a fresh set that lacks a crop its manifest names fails before anything is sent, and stage A is not run again on each pass', async () => {
     const { bridge } = makeHarness();
     worker.missingCrop = true;
@@ -1831,6 +1850,7 @@ describe('mask review: the requester side of the worker', () => {
     ['mask_review_write_failed', 'mask_review_failed'],
     ['review_hold_failed', 'mask_review_failed'],
     ['mask_review_invalid', 'mask_review_invalid'],
+    ['mask_review_too_many_regions', 'mask_review_too_large'],
     ['no_usable_inputs', 'no_usable_inputs'],
   ])('a typed worker failure %s is reported as %s on the reviewed route', async (workerCode, reported) => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
