@@ -19,6 +19,12 @@ const NAMED_INTERNAL = [
   'mask_review_capture_unreviewed', 'mask_review_file_missing',
 ];
 
+/**
+ * The one code outside the review's list that a failure call site may name. A requester whose record cannot be read reports it on a
+ * reviewed attempt as on a plain one: the reason is not about the review, so the review does not rename it.
+ */
+const PASSED_THROUGH = ['requester_unavailable'];
+
 /** Every review reason the bridge source names as a code or an error, so a reason added later is enumerated too. */
 const bridgeSource = readFileSync(new URL('../src/compute/managedRequesterBridge.ts', import.meta.url), 'utf8');
 const SOURCE_REASONS = [...new Set([...bridgeSource.matchAll(/(?:\bcode: |new Error\(')(mask_review_[a-z_]+)'/g)].map(match => match[1]!))];
@@ -38,7 +44,7 @@ describe('mask review: the codes a requester Node reports', () => {
     }
   });
 
-  test('every code the bridge names literally at a failure call site is one the review lists', () => {
+  test('every code the bridge names literally at a failure call site is one the review lists, or one that passes through unchanged', () => {
     // The call sites that give a code as a literal: a reviewed failure (failReviewed) and a failure report (the failure route). A
     // literal internal reason at either would reach the backend as that reason. The codes held in a variable are checked where they
     // are sent (reportReviewFailure holds every reviewed failure to the sendable set, and the flow tests drive that path). Every code is
@@ -49,7 +55,7 @@ describe('mask review: the codes a requester Node reports', () => {
       return [];
     });
     expect(literals.length).toBeGreaterThan(2);
-    for (const code of literals) expect(LISTED, `call site code ${code}`).toContain(code);
+    for (const code of literals) expect([...LISTED, ...PASSED_THROUGH], `call site code ${code}`).toContain(code);
   });
 
   test('a listed code is reported as itself, and any other reason as mask_review_failed', () => {

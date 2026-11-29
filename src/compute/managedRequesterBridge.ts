@@ -851,7 +851,7 @@ export class ManagedRequesterBridge {
         this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: attempt.id }, 'attempt record cannot be read; the attempt is reported as failed');
         // The review files go before the failure is reported, as on every other failure of the reviewed route. The code is the one an
         // unreviewed attempt gets, on a reviewed attempt too: an unreadable record is no reason about the review itself, so it is not one
-        // of the review's codes (ruling 29). reportedReviewCode is for the review's own reasons only.
+        // of the review's codes, and such codes pass through unchanged on a reviewed attempt. reportedReviewCode is for the review's own reasons only.
         await this.removeReview(attempt.id);
         await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'requester_unavailable' });
         return;
@@ -1475,13 +1475,13 @@ export class ManagedRequesterBridge {
     // Stage B is a worker run, so it waits while another attempt's run is recorded. The check comes before the decisions are read,
     // so a waiting pass makes no call for the attempt at all.
     if (await this.otherRunRecorded(id)) return false;
-    // The read is a GET of the review route, so ruling 30 says what it ends. The review's not-found ends it once `ready` has been answered,
-    // which holds here: this is only entered with the set `awaiting` (prepareReviewed and offerReview both record that first). The
-    // attempt-level not-found ends it too, since the attempt is no longer this Node's. `closed` and `expired` end it as well. Each end
-    // releases the set as an ended review is released (releaseEndedReview). Nothing is failed or applied for it: the review the artist
-    // decided on has gone, so a claim that hands the attempt back collects a set again. A refusal here is not what these answers say.
-    // Any other answer, an untyped 404 (a route this backend does not serve, or a proxy in front of it) included, is no answer: it is
-    // thrown as it is, nothing is stored or reported, and the next pass reads the decision again.
+    // The read is a GET of the review route, and the answers that end a review are the same on every read of that route. The review's
+    // not-found ends it once `ready` has been answered, which holds here: this is only entered with the set `awaiting` (prepareReviewed
+    // and offerReview both record that first). The attempt-level not-found ends it too, since the attempt is no longer this Node's.
+    // `closed` and `expired` end it as well. Each end releases the set as an ended review is released (releaseEndedReview). Nothing is
+    // failed or applied for it: the review the artist decided on has gone, so a claim that hands the attempt back collects a set again.
+    // A refusal here is not what these answers say. Any other answer, an untyped 404 (a route this backend does not serve, or a proxy in
+    // front of it) included, is no answer: it is thrown as it is, nothing is stored or reported, and the next pass reads the decision again.
     const view = await this.deps.api.getMaskReview(id, nodeId).catch(error => {
       const reason = bridgeCode(error);
       if (reason === 'SPATIAL_MASK_REVIEW_NOT_FOUND' || reason === 'SPATIAL_RECONSTRUCTION_NOT_FOUND') return null;

@@ -325,7 +325,7 @@ describe('mask review: parked attempts on a Node that holds several', () => {
   });
 
   test('a decision read the backend answers with a typed not-found releases the set as an ended review: nothing is failed or applied, and the cleanup is reported', async () => {
-    // Ruling 30: the review's not-found ends the review once `ready` has been answered, and the decision read is a read of the same route
+    // The review's not-found ends the review once `ready` has been answered, and the decision read is a read of the same route
     // as the sweep's. The set is released as an expired review is. The backend holds no review to decide on any more, so nothing is failed.
     const { api, bridgeWith } = harness();
     const bridge = bridgeWith();
@@ -349,7 +349,7 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     ['expired', { state: 'expired' }],
     ['the attempt-level not-found (this Node no longer holds the attempt)', new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' })],
   ])('a decision read that answers %s ends the review: the set is released, nothing is failed or applied, and the cleanup is reported', async (_label, answer) => {
-    // Ruling 30 lists these as ends for any read of the review route, and the decision read is one. The release is the one an
+    // These answers end the review on any read of the review route, and the decision read is one. The release is the one an
     // expired review gets on the sweep, so the attempt is not failed and nothing is applied for it.
     const { api, bridgeWith } = harness();
     const bridge = bridgeWith();

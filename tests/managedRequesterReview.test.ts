@@ -1830,7 +1830,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const second = makeHarness();
     await second.bridge.advance(nodeId, reviewAttempt());
     // An unreadable record is no reason about the review itself, so it is not one of the review's codes: a reviewed attempt reports the
-    // code an unreviewed one does (ruling 29, which passes these codes through unchanged on a reviewed attempt).
+    // code an unreviewed one does, since these codes pass through unchanged on a reviewed attempt.
     expect(failures).toEqual(['requester_unavailable']);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
