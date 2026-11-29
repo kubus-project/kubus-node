@@ -19,8 +19,9 @@ the masker's own review output (`face_mask.FaceMasker.find_regions`); nothing is
 
 Stage B is the `reviewed_set` mode. The Node assembles the stage A dataset, the review set and the artist's
 `apply.json`. The worker rebuilds only the images whose masking changed, from their unmasked originals, filling every
-box that is still masked with the same flat fill as stage A. Stage B never runs the detector, and nothing unmasked is
-written to its output.
+box that is still masked with the same flat fill as stage A. Stage B never runs the detector. It writes an unmasked pixel
+only inside a region the artist chose to show: every other pixel of every region is filled, and outside every region the
+picture is the original, as stage A wrote it.
 
 Nothing here imports torch, FastAPI or NumPy at import time.
 """
