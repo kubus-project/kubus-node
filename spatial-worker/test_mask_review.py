@@ -412,7 +412,8 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         real_save = Image.Image.save
 
         def partial_copy_then_encoder_error(image, target, *args, **kwargs):
-            if "original" in pathlib.Path(target).parts and pathlib.Path(target).name == "photo_00000.jpg":
+            # Only the review copy is a file path; the encoder also writes to memory buffers, which pass through untouched.
+            if isinstance(target, (str, os.PathLike)) and pathlib.Path(target).parent.name == "original" and pathlib.Path(target).name == "photo_00000.jpg":
                 pathlib.Path(target).write_bytes(b"partial")
                 raise ValueError("synthetic encoder failure")
             return real_save(image, target, *args, **kwargs)
