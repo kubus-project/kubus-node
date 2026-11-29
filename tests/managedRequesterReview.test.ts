@@ -1823,15 +1823,15 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'state.json'))).toBe(true);
   });
 
-  test('an attempt whose record cannot be read is reported as failed, and its review files are removed before the report', async () => {
+  test('an attempt whose record cannot be read is reported as requester_unavailable, as an unreviewed one is, and its review files are removed before the report', async () => {
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
     await fs.writeFile(path.join(root(), 'state.json'), '');
     const second = makeHarness();
     await second.bridge.advance(nodeId, reviewAttempt());
-    // A reviewed attempt reports only the codes the review names, so an unreadable record is `mask_review_failed` here (it was
-    // `requester_unavailable` before the review route named its codes).
-    expect(failures).toEqual(['mask_review_failed']);
+    // An unreadable record is no reason about the review itself, so it is not one of the review's codes: a reviewed attempt reports the
+    // code an unreviewed one does (ruling 29, which passes these codes through unchanged on a reviewed attempt).
+    expect(failures).toEqual(['requester_unavailable']);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
   });
