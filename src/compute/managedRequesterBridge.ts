@@ -849,11 +849,11 @@ export class ManagedRequesterBridge {
       // platform failure the operator may retry) instead of failing every claim until the lease lapses. The file stays.
       if ((error as { code?: string })?.code === 'reconstruction_state_unreadable') {
         this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: attempt.id }, 'attempt record cannot be read; the attempt is reported as failed');
-        // The review files go before the failure is reported, as on every other failure of the reviewed route. The reviewed route
-        // reports only the codes the review names, so an unreadable record there is `mask_review_failed`.
+        // The review files go before the failure is reported, as on every other failure of the reviewed route. The code is the one an
+        // unreviewed attempt gets, on a reviewed attempt too: an unreadable record is no reason about the review itself, so it is not one
+        // of the review's codes (ruling 29). reportedReviewCode is for the review's own reasons only.
         await this.removeReview(attempt.id);
-        const code = attempt.maskReview?.required === true ? reportedReviewCode('reconstruction_state_unreadable') : 'requester_unavailable';
-        await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code });
+        await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: 'requester_unavailable' });
         return;
       }
       // A reviewed attempt whose review cannot be carried on fails here, and its review files are removed with the rest of what
