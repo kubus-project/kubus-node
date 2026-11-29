@@ -397,6 +397,17 @@ export function isRequesterDailyCapRefusal(error: unknown): boolean {
   return error instanceof KubusApiError && error.status === 429 && bridgeCode(error) === 'COMPUTE_RATE_LIMITED';
 }
 
+/**
+ * True when the backend refused a matching step because a provider job of the attempt has not ended yet (a 409
+ * `SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE`). It answers a compute-job request while the job already bound to the attempt is still
+ * running, and a `waiting_for_node` report while that job is. The attempt is not failed by it: it holds its job until the job
+ * ends (a provider finishes it, or its expiry does), so the Node waits and the next tick asks again. Any other 409 is not this
+ * refusal, and reaches the tick as an error like before.
+ */
+export function isComputeActiveRefusal(error: unknown): boolean {
+  return error instanceof KubusApiError && error.status === 409 && bridgeCode(error) === 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE';
+}
+
 /** A capped attempt is retried every tick; the warning is given when it enters the wait and then at most this often. */
 export const DAILY_CAP_REMINDER_MS = 30 * 60_000;
 
@@ -1751,8 +1762,12 @@ export class ManagedRequesterBridge {
     const provider = (Array.isArray(nodes) ? nodes : []).find(node =>
       node.privateOutputProtocol === PRIVATE_OUTPUT_PROTOCOL && node.spatialOutputProtocol === SPATIAL_OUTPUT_PROTOCOL);
     if (!provider) {
-      // Also renews the lease while no eligible provider has capacity.
-      await this.progress(nodeId, attempt, 'waiting_for_node', 'waiting_for_node');
+      // Also renews the lease while no eligible provider has capacity. The backend refuses this report while a job bound to the
+      // attempt has not ended (isComputeActiveRefusal): that is the same wait as the compute-job refusal below, not a failure.
+      await this.progress(nodeId, attempt, 'waiting_for_node', 'waiting_for_node').catch(error => {
+        if (!isComputeActiveRefusal(error)) throw error;
+        this.noteComputeActive(attempt.id);
+      });
       return;
     }
     const encrypted = await this.inputFor(nodeId, attempt.id, state, provider, attempt.maskReview?.required === true);
@@ -1767,14 +1782,31 @@ export class ManagedRequesterBridge {
     } catch (error) {
       // The cap is a wait, not a failure: the backend already shows the attempt as waiting and renewed its lease, the
       // prepared input stays for the next try, and the next tick asks again.
-      if (!isRequesterDailyCapRefusal(error)) throw error;
-      this.noteDailyCap(attempt.id);
-      return;
+      if (isRequesterDailyCapRefusal(error)) {
+        this.noteDailyCap(attempt.id);
+        return;
+      }
+      // A job of the attempt that has not ended holds the attempt (isComputeActiveRefusal): the same wait, and the same
+      // treatment of the prepared input, which no job holds. Rethrowing here would fail the tick on every pass until that job ends.
+      if (isComputeActiveRefusal(error)) {
+        this.noteComputeActive(attempt.id);
+        return;
+      }
+      throw error;
     }
     this.capWarned.delete(attempt.id);
     // The job holds the input now (and releases it with the job); it is no longer an unused one.
     await this.clearPendingInput(attempt.id, encrypted.inputCid);
     attempt.state = 'processing';
+  }
+
+  /**
+   * Records a pass that waits for a provider job of the attempt to end. It is debug only, unlike the daily cap: waiting for a
+   * running job is the expected state, so an operator has nothing to act on, and a warning on every pass would read as the
+   * attempt failing.
+   */
+  private noteComputeActive(reconstructionId: string): void {
+    this.deps.logger.debug({ code: 'managed_requester_compute_active', reconstructionId, status: 409, backendCode: 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE' }, 'a provider job of this attempt has not ended; the attempt waits for it');
   }
 
   /** Names the daily cap once per entry into the wait (and as a reminder), and keeps the repeats at debug level. */
