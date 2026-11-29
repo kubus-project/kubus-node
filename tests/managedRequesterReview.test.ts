@@ -621,7 +621,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const { bridge, api } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture());
-    api.getMaskReview.mockResolvedValueOnce({ state: 'decided', decisions: decisionsFixture(), decisionsSha256: canonicalSha256(decisionsFixture()) });
+    api.getMaskReview.mockResolvedValueOnce({ state: 'decided', manifestSha256: undefined, decisions: decisionsFixture(), decisionsSha256: canonicalSha256(decisionsFixture()) });
     await bridge.advance(nodeId, reviewAttempt());
     expect(runs).toHaveLength(1);
     expect(failures).toEqual(['mask_review_failed']);
