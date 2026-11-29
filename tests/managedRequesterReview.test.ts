@@ -1673,6 +1673,25 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(actions()).toContain('compute-job');
   });
 
+  test('a review this Node holds is removed when the attempt goes on without its review, and nothing unmasked survives the plain route', async () => {
+    // Stage A kept a review set while the review was required, and the review was then switched off. The plain route does not use that
+    // set: its unmasked originals, stage A's dataset and the record of the review go before the plain route runs.
+    await makeHarness().bridge.advance(nodeId, reviewAttempt());
+    expect(await exists(path.join(root(), 'review', 'original', 'photo_00000.jpg'))).toBe(true);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(true);
+    const { bridge, prepare } = makeHarness();
+    await bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-b'))).toBe(false);
+    expect((await readRecord()).maskReview).toBeUndefined();
+    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    expect((await listTree(path.join(root(), 'capture'))).some(file => file.includes('original') || file.startsWith('review'))).toBe(false);
+    expect(actions()).toContain('compute-job');
+  });
+
   test('a backend that predates the review field is the same as required false', async () => {
     const { bridge, prepare } = makeHarness();
     await bridge.advance(nodeId, attempt());
