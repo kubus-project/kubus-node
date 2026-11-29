@@ -254,6 +254,8 @@ async function listTree(root: string, prefix = ''): Promise<string[]> {
 }
 
 const exists = (file: string) => fs.stat(file).then(() => true, () => false);
+const PRIVATE_MODES_NOT_KEPT = 'managed_requester_private_modes_not_kept';
+const privateModeWarnings = () => (logger as unknown as { warn: ReturnType<typeof vi.fn> }).warn;
 
 /** `prepared.json` as the worker writes it; `pointCloud` is the worker's own record of whether it wrote `sparse_pc.ply`. */
 function prepared(flagged: boolean, maskReview?: Record<string, unknown>, pointCloud = true): string {
@@ -1671,6 +1673,38 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(actions()).not.toContain('mask-review');
     expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
     expect(actions()).toContain('compute-job');
+  });
+
+  test.skipIf(process.platform === 'win32')('the review and stage A trees are read back private, directories 0700 and files 0600, with no warning', async () => {
+    // Windows keeps no POSIX modes, so this runs where the host keeps them; the next test covers a host that does not.
+    const warn = privateModeWarnings();
+    warn.mockClear();
+    const { bridge } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('awaiting');
+    expect((await fs.stat(path.join(root(), 'review'))).mode & 0o777).toBe(0o700);
+    expect((await fs.stat(path.join(root(), 'review', 'review.json'))).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(path.join(root(), 'review', 'original', 'photo_00000.jpg'))).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(path.join(root(), 'stage-a'))).mode & 0o777).toBe(0o700);
+    expect(warn.mock.calls.filter(([fields]) => (fields as { code?: string })?.code === PRIVATE_MODES_NOT_KEPT)).toEqual([]);
+  });
+
+  test('a host that keeps no private modes is warned once for the start, naming the review directory, and the attempt is not refused', async () => {
+    // The modes are not kept (the chmod calls do nothing), as on Windows. The review tree and stage A's tree both read back wrong, and
+    // only the first one is named: one warning per start, and the attempt goes on to the backend as it would on any other host.
+    const warn = privateModeWarnings();
+    warn.mockClear();
+    const chmod = vi.spyOn(fs, 'chmod').mockResolvedValue(undefined);
+    try {
+      const { bridge } = makeHarness();
+      await bridge.advance(nodeId, reviewAttempt());
+      expect(review.state).toBe('awaiting');
+      expect(failures).toEqual([]);
+      const named = warn.mock.calls.filter(([fields]) => (fields as { code?: string })?.code === PRIVATE_MODES_NOT_KEPT);
+      expect(named).toEqual([[{ code: PRIVATE_MODES_NOT_KEPT, directory: path.join(root(), 'review') }, expect.any(String)]]);
+    } finally {
+      chmod.mockRestore();
+    }
   });
 
   test('a review this Node holds is removed when the attempt goes on without its review, and nothing unmasked survives the plain route', async () => {

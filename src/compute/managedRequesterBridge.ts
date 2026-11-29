@@ -426,14 +426,33 @@ async function linkTree(source: string, target: string): Promise<void> {
   }
 }
 
-/** Directories 0700 and files 0600 under a tree (POSIX modes; Windows keeps only the read-only bit, so this is a no-op there). */
-async function restrictTree(directory: string): Promise<void> {
-  await fs.chmod(directory, 0o700).catch(() => undefined);
+/**
+ * Sets a mode and reads it back: true when the platform kept it. Windows keeps only the read-only bit, and a bind mount from a
+ * Windows path may keep none, so the read-back is what tells the Node whether the mode is the protection or the data directory is.
+ */
+async function setMode(target: string, mode: number): Promise<boolean> {
+  await fs.chmod(target, mode).catch(() => undefined);
+  return fs.stat(target).then(stat => (stat.mode & 0o777) === mode, () => false);
+}
+
+/**
+ * Directories 0700 and files 0600 under a tree, each read back. True when every mode was kept. A tree whose modes are not kept is
+ * still used, and the attempt is not refused: the access control of the Node's data directory is the protection there (see
+ * warnPrivateModes).
+ */
+async function restrictTree(directory: string): Promise<boolean> {
+  let kept = await setMode(directory, 0o700);
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
     const target = path.join(directory, entry.name);
-    if (entry.isDirectory()) await restrictTree(target);
-    else if (entry.isFile()) await fs.chmod(target, 0o600).catch(() => undefined);
+    if (entry.isDirectory()) {
+      const inner = await restrictTree(target);
+      kept = kept && inner;
+    } else if (entry.isFile()) {
+      const file = await setMode(target, 0o600);
+      kept = kept && file;
+    }
   }
+  return kept;
 }
 
 export class ManagedRequesterBridge {
@@ -441,6 +460,8 @@ export class ManagedRequesterBridge {
   private running = false;
   private lastRetentionAt = 0;
   private lastSweepAt = 0;
+  /** Set once this start has named a directory whose private modes the host did not keep (warnPrivateModes). */
+  private privateModesWarned = false;
   /** Per attempt: when the daily-cap warning was last given and how many refusals have followed it quietly. */
   private readonly capWarned = new Map<string, { at: number; quiet: number }>();
   /** Per attempt: when the backend was last asked about a review this Node holds for it (see sweep). */
@@ -1403,8 +1424,9 @@ export class ManagedRequesterBridge {
     await fs.rename(reviewDirectory, path.join(base, 'review'));
     await fs.rename(outcome.datasetDirectory, path.join(base, 'stage-a', 'dataset'));
     await fs.rm(work, { recursive: true, force: true });
-    await restrictTree(path.join(base, 'review'));
-    await restrictTree(path.join(base, 'stage-a'));
+    for (const tree of ['review', 'stage-a']) {
+      if (!(await restrictTree(path.join(base, tree)))) this.warnPrivateModes(path.join(base, tree));
+    }
     const missing = await this.missingReviewFiles(base, manifest);
     if (missing.length) {
       this.deps.logger.warn({ code: 'managed_requester_review_set_incomplete', reconstructionId: id, missing: missing.length }, 'the worker did not write every file its review set names; the attempt ends');
@@ -1622,6 +1644,16 @@ export class ManagedRequesterBridge {
     await this.removeReview(id);
     const { maskReview: _maskReview, ...rest } = await this.readState(id);
     await this.writeState(id, rest);
+  }
+
+  /**
+   * Names, once per start, a review tree whose private modes this host did not keep. The review set and stage A's dataset are then
+   * protected by the access control of the data directory alone, which the pilot accepts, so the attempt goes on.
+   */
+  private warnPrivateModes(directory: string): void {
+    if (this.privateModesWarned) return;
+    this.privateModesWarned = true;
+    this.deps.logger.warn({ code: 'managed_requester_private_modes_not_kept', directory }, 'this host does not keep the private modes of a mask review set (directories 0700, files 0600); the access control of the data directory is the protection');
   }
 
   /** Records the review's state on this Node. */
