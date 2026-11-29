@@ -354,7 +354,7 @@ function isReviewTerminal(error: unknown): boolean {
  * review refusals and are returned as they are: a cancel (advance answers it) and the ended-attempt refusals (ENDED_ATTEMPT_REFUSALS):
  * the attempt is no longer preparing (`SPATIAL_RECONSTRUCTION_STATE_INVALID`, the backend has failed or cancelled it) or this Node no
  * longer holds it (`SPATIAL_RECONSTRUCTION_NOT_FOUND`, the claim was lost). Neither is a failure of the review, so no failure is
- * reported and nothing is stored as one; whether what is held is released is for askReview to decide. 5xx and network errors stay retryable.
+ * reported and nothing is stored as one; whether what is held is released is for the review reads to decide (askReview, and the decision read in applyReview). 5xx and network errors stay retryable.
  *
  * A 413 is named `mask_review_too_large`, so the artist is told the set is too big rather than
  * that the review failed. A 422 `SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE` is named `mask_review_unsupported`: the backend holds a picture
