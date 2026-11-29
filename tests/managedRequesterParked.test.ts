@@ -324,9 +324,9 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     expect(failures).toEqual([]);
   });
 
-  test('a decision read the backend answers with a typed not-found fails the attempt as a refused review, and removes the set', async () => {
-    // The attempt is still this Node's preparing attempt, so the not-found cannot be released (the claim would hand it back on every pass):
-    // it is the review's own failure, reported under the code the review names.
+  test('a decision read the backend answers with a typed not-found releases the set as an ended review: nothing is failed or applied, and the cleanup is reported', async () => {
+    // Ruling 30: the review's not-found ends the review once `ready` has been answered, and the decision read is a read of the same route
+    // as the sweep's. The set is released as an expired review is. The backend holds no review to decide on any more, so nothing is failed.
     const { api, bridgeWith } = harness();
     const bridge = bridgeWith();
     claims.push(A);
@@ -336,10 +336,62 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     api.getMaskReview.mockRejectedValueOnce(new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_MASK_REVIEW_NOT_FOUND' }));
     claims.push(A);
     await bridge.tick();
-    expect(failures).toEqual([{ id: A, code: 'mask_review_failed' }]);
+    expect(failures).toEqual([]);
     expect(await exists(path.join(root(A), 'review'))).toBe(false);
     expect(await exists(path.join(root(A), 'stage-a'))).toBe(false);
     expect(actionsFor(A)).not.toContain('mask-review/applied');
+    expect(actionsFor(A)).not.toContain('failure');
+    expect(calls.at(-1)).toEqual({ id: A, action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test.each<[string, unknown]>([
+    ['closed', { state: 'closed' }],
+    ['expired', { state: 'expired' }],
+    ['the attempt-level not-found (this Node no longer holds the attempt)', new KubusApiError('gone', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_NOT_FOUND' })],
+  ])('a decision read that answers %s ends the review: the set is released, nothing is failed or applied, and the cleanup is reported', async (_label, answer) => {
+    // Ruling 30 lists these as ends for any read of the review route, and the decision read is one. The release is the one an
+    // expired review gets on the sweep, so the attempt is not failed and nothing is applied for it.
+    const { api, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    review(A).state = 'decided';
+    Object.assign(review(A), { decisions: DECISIONS, decisionsSha256: canonicalSha256(DECISIONS) });
+    if (answer instanceof Error) api.getMaskReview.mockRejectedValueOnce(answer);
+    else api.getMaskReview.mockResolvedValueOnce(answer as never);
+    claims.push(A);
+    await bridge.tick();
+    expect(failures).toEqual([]);
+    expect(await exists(path.join(root(A), 'review'))).toBe(false);
+    expect(await exists(path.join(root(A), 'stage-a'))).toBe(false);
+    expect(actionsFor(A)).not.toContain('mask-review/applied');
+    expect(actionsFor(A)).not.toContain('failure');
+    expect(calls.at(-1)).toEqual({ id: A, action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a decision read that answers closed for a cancel the artist has just asked for leaves the cancel to the next pass, which reports it once', async () => {
+    // advance() carries a cancel out before anything else, so a release here would leave the attempt cancel-requested on the backend.
+    const { api, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    claims.push(A);
+    await bridge.tick();
+    review(A).state = 'decided';
+    Object.assign(review(A), { decisions: DECISIONS, decisionsSha256: canonicalSha256(DECISIONS) });
+    // The artist cancels between the claim and the read: the backend answers closed, and the claim that follows carries the request.
+    api.getMaskReview.mockImplementationOnce(async () => {
+      cancelled.add(A);
+      return { state: 'closed' } as never;
+    });
+    claims.push(A);
+    await bridge.tick();
+    expect(actionsFor(A)).not.toContain('cleanup');
+    expect(actionsFor(A)).not.toContain('failure');
+    expect(await exists(path.join(root(A), 'review', 'review.json'))).toBe(true);
+    claims.push(A);
+    await bridge.tick();
+    expect(actionsFor(A).filter(action => action === 'cancelled')).toHaveLength(1);
+    expect(calls.at(-1)).toEqual({ id: A, action: 'cleanup', body: { nodeId, state: 'complete' } });
+    expect(failures).toEqual([]);
   });
 
   test('a restarted Node with A parked and B mid-run keeps A parked, and stops B\'s recorded run before B runs again', async () => {
