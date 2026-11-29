@@ -594,6 +594,38 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
+  test('decisions the backend reads back for another review set are never applied, even when their own digest holds, and the attempt fails with its review files removed', async () => {
+    // The decisions are valid for their own digest, but the decided view names a set other than the one this Node posted (the backend
+    // holds another set, so the regions the decisions describe are not the regions held here). Nothing is applied for it.
+    const { bridge, api, transport } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    api.getMaskReview.mockResolvedValueOnce({
+      state: 'decided', manifestSha256: 'e'.repeat(64), decisions: decisionsFixture(), decisionsSha256: canonicalSha256(decisionsFixture()),
+    });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs).toHaveLength(1);
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions()).not.toContain('mask-review/applied');
+    expect(actions()).not.toContain('compute-job');
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'capture'))).toBe(false);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a decided view that names no set digest is refused the same way: nothing is applied, and the attempt fails closed', async () => {
+    const { bridge, api } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    decide(decisionsFixture());
+    api.getMaskReview.mockResolvedValueOnce({ state: 'decided', decisions: decisionsFixture(), decisionsSha256: canonicalSha256(decisionsFixture()) });
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(runs).toHaveLength(1);
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(actions()).not.toContain('mask-review/applied');
+  });
+
   test('a capture kept without a review is never sent: a waiting attempt fails before any provider is asked', async () => {
     // A capture kept while the review was not required (before the backend required it).
     await makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));

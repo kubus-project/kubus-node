@@ -15,7 +15,7 @@ const LISTED = [
 /** The internal reasons the bridge gives to a failure of its own review steps, as the review's design lists them. */
 const NAMED_INTERNAL = [
   'mask_review_refused', 'mask_review_state_unexpected', 'mask_review_state_missing', 'mask_review_decisions_missing',
-  'mask_review_decisions_mismatch', 'mask_review_not_ready', 'mask_review_record_mismatch', 'mask_review_missing_unknown',
+  'mask_review_decisions_mismatch', 'mask_review_set_mismatch', 'mask_review_not_ready', 'mask_review_record_mismatch', 'mask_review_missing_unknown',
   'mask_review_capture_unreviewed', 'mask_review_file_missing',
 ];
 

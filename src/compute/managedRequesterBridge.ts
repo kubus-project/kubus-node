@@ -150,8 +150,8 @@ interface LocalState {
    * see sweep); `awaiting`: `ready` has been answered, so the attempt is parked with the backend while the artist decides (see
    * isParked), or the decisions are being applied (`decisionsSha256` is set from the moment they are applied); `applied`: the
    * backend has been told. `manifestSha256` is this Node's own digest of the manifest it holds, for resume only.
-   * `backendManifestSha256` is the digest the backend returned for the set it holds, which every image upload names;
-   * the two digests are never compared with each other.
+   * `backendManifestSha256` is the digest the backend returned for the set it holds, which every image upload names and which
+   * the decided view must name too (a decision is applied only to that set); the two digests are never compared with each other.
    */
   maskReview?: { state: 'collected' | 'uploaded' | 'awaiting' | 'applied'; manifestSha256: string; backendManifestSha256?: string; decisionsSha256?: string };
   /**
@@ -228,7 +228,8 @@ const HEARTBEAT = 'heartbeat';
 const SWEEP_EVERY_MS = 60_000;
 const ACK_BATCH = 100;
 /**
- * The reviewed route's failures that no retry can fix: a decision or a record that cannot be reconciled with what was sent,
+ * The reviewed route's failures that no retry can fix: a decision, or a decided set that is not the one this Node posted, or a record
+ * that cannot be reconciled with what was sent,
  * a local state that cannot be carried on, a backend that refuses the review's content or lists files it does not know, a
  * review the backend never reports ready, a set the backend refuses for its size (`mask_review_too_large`), and a picture the
  * backend refuses as larger than the worker's limit (`mask_review_unsupported`). The attempt fails, reported under the code that
@@ -241,7 +242,7 @@ const ACK_BATCH = 100;
 const REVIEW_TERMINAL_CODES = new Set([
   'mask_review_capture_unreviewed', 'mask_review_decisions_missing', 'mask_review_decisions_mismatch', 'mask_review_not_ready',
   'mask_review_record_mismatch', 'mask_review_refused', 'mask_review_missing_unknown', 'mask_review_state_missing', 'mask_review_state_unexpected',
-  'mask_review_too_large', 'mask_review_unsupported',
+  'mask_review_too_large', 'mask_review_unsupported', 'mask_review_set_mismatch',
 ]);
 /**
  * The codes a failed mask review is reported under: the only review codes the backend, the app and the admin know. Any other
@@ -1511,6 +1512,13 @@ export class ManagedRequesterBridge {
     const decisionsSha256 = view.decisionsSha256;
     const current = await this.readState(id);
     if (!current.maskReview) throw Object.assign(new Error('mask_review_state_missing'), { code: 'mask_review_state_missing' });
+    // Decisions are made on one review set, and only that set may take them: their region indexes and boxes describe the set they
+    // were made on. The backend names the set by the digest it returned when this Node posted it, and the decided view must name the same
+    // one. The check fails closed: a view that names no digest, or another one, is refused before anything is stored or started.
+    const posted = current.maskReview.backendManifestSha256;
+    if (typeof posted !== 'string' || view.manifestSha256 !== posted) {
+      throw Object.assign(new Error('mask_review_set_mismatch'), { code: 'mask_review_set_mismatch' });
+    }
     await this.writeState(id, { ...current, maskReview: { ...current.maskReview, state: 'awaiting', decisionsSha256 } });
     const base = this.root(id);
     // Stage B's input is assembled fresh every time from links to stage A's dataset and the review set.
