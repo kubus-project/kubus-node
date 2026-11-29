@@ -88,6 +88,17 @@ def _flagged_names(names: list, reviews: list) -> set:
     return {name for name, review in zip(names, reviews) if isinstance(review, dict) and (review.get("weakExcluded") or review.get("largeBelowCertain"))}
 
 
+def _drop_photo(dataset_image: pathlib.Path, original: pathlib.Path | None) -> None:
+    """A photo that does not make the dataset leaves nothing behind: neither its dataset copy nor its unmasked review copy.
+
+    The review copy is written after the dataset copy, so a failure while it is written can leave a partial file that no
+    manifest entry names. The Node uploads only named files, so such a file would stay on the Node until the review is gone.
+    """
+    dataset_image.unlink(missing_ok=True)
+    if original is not None:
+        original.unlink(missing_ok=True)
+
+
 def prepare_source_set(
     runner: Runner,
     capture: pathlib.Path,
@@ -143,12 +154,12 @@ def prepare_source_set(
             try:
                 facts = prepare_photo(path, images / name, masker=masker if mask else None, original=original)
             except FaceMaskingError:
-                (images / name).unlink(missing_ok=True)
+                _drop_photo(images / name, original)
                 raise
             except WorkerError:
                 raise  # a review copy that could not be written: the photo was fine, so it is not counted as unreadable
             except Exception:  # decoder errors come in many types
-                (images / name).unlink(missing_ok=True)
+                _drop_photo(images / name, original)
                 entry["reason"] = "unreadable"
                 continue
             entry["names"].append(name)

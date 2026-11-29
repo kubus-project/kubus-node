@@ -404,6 +404,33 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertEqual(raised.exception.code, "mask_review_write_failed")
         self.assertFalse((work / "review" / "original" / "photo_00000.jpg").exists())
 
+    def test_a_review_copy_that_fails_without_an_os_error_takes_its_photo_and_its_partial_copy_with_it(self):
+        """An encoder error other than an OS error is an unreadable photo, as before, and its partial review copy goes with the
+        dataset copy. Every file left under review/original is one the review manifest names, so nothing unnamed stays on the Node."""
+        capture = self.capture(30)
+        work = self.root / "work_partial_copy"
+        real_save = Image.Image.save
+
+        def partial_copy_then_encoder_error(image, target, *args, **kwargs):
+            if "original" in pathlib.Path(target).parts and pathlib.Path(target).name == "photo_00000.jpg":
+                pathlib.Path(target).write_bytes(b"partial")
+                raise ValueError("synthetic encoder failure")
+            return real_save(image, target, *args, **kwargs)
+
+        with mock.patch.object(Image.Image, "save", partial_copy_then_encoder_error):
+            result = ss.prepare_source_set(FakeColmap(), capture, work, self.progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
+                                           convert=fake_convert(first_n(10_000)), review_dir=work / "review")
+        dropped = [item for item in result["inputs"] if item.get("reason") == "unreadable"]
+        self.assertEqual(len(dropped), 1)
+        self.assertFalse((work / "dataset" / "images" / "photo_00000.jpg").exists())
+        self.assertFalse((work / "review" / "original" / "photo_00000.jpg").exists())
+        manifest = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
+        names = {image["name"] for image in manifest["images"]}
+        self.assertNotIn("photo_00000", names)
+        self.assertEqual(len(names), 29)
+        originals = {path.name for path in (work / "review" / "original").iterdir()}
+        self.assertEqual(originals, {f"{name}.jpg" for name in names})
+
     def test_a_review_original_of_another_size_is_a_worker_fault_not_an_artist_error(self):
         masked, original = self.root / "masked.jpg", self.root / "original.jpg"
         Image.new("RGB", (10, 10)).save(masked, "JPEG")
