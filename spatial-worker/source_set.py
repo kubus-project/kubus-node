@@ -443,8 +443,9 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     Only images whose masking changed are rebuilt (from their unmasked originals, every box still masked filled with the
     same flat fill as stage A). Unchanged images are copied byte-identical. When nothing changed and nothing was left out,
     the poses are copied and COLMAP does not run; otherwise they are solved again on the final images. This never runs the
-    detector and writes no unmasked pixel to `work/dataset`. Returns the parts of the prepared record; the caller adds the
-    worker version and writes `prepared.json`.
+    detector. It writes an unmasked pixel to `work/dataset` only inside a region the artist chose to show; every other pixel
+    of every region is filled. Returns the parts of the prepared record; the caller adds the worker version and writes
+    `prepared.json`.
     """
     _refuse_shared_directory(capture, work)
     review_dir = capture / "review"

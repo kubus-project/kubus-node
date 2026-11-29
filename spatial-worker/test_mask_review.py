@@ -589,9 +589,13 @@ class StageBAppliesTheDecisions(MaskReviewCase):
                 self.assertEqual(raised.exception.code, "mask_review_invalid")
                 self.assertFalse((self.root / "out_b" / "dataset").exists())
 
-    def test_stage_b_never_runs_the_detector_and_writes_no_unmasked_pixel(self):
+    def test_stage_b_never_runs_the_detector_and_unmasks_a_pixel_only_inside_a_region_the_artist_shows(self):
+        """Stage B runs no detector. An unmasked pixel reaches its output only inside a region the artist shows: a shown region
+        is the original, and every other pixel of every region is filled (a masked region kept masked, a flagged region masked).
+        Outside every region the picture is the original, as stage A wrote it."""
         work, _ = self.collect()
-        decisions = self.shown_flagged_everywhere(self.names(), photo_00004={"regions": {"1": "mask"}})
+        decisions = self.shown_flagged_everywhere(self.names(), photo_00003={"regions": {"0": "show", "1": "mask"}},
+                                                  photo_00004={"regions": {"1": "mask"}})
         never = mock.Mock(side_effect=AssertionError("the detector and its pipelines must not run in stage B"))
         with mock.patch.multiple(fm.FaceMasker, __init__=never, detect=never, detect_detailed=never, find_regions=never, mask_array=never):
             with mock.patch.object(fm, "mask_frame_sequence", never), mock.patch.object(ss, "prepare_photo", never):
@@ -604,6 +608,21 @@ class StageBAppliesTheDecisions(MaskReviewCase):
             self.assertNotIn(written.read_bytes(), originals)
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
         self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))[y0:y1, x0:x1]))
+        # photo_00003: its masked region is shown, so that box is the original; its flagged region is masked, so that box is a fill.
+        width, height = 640, 480
+        shown = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, width, height), width, height), width, height)
+        filled = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, width, height), width, height), width, height)
+        original = np.asarray(Image.open(work / "review" / "original" / "photo_00003.jpg").convert("RGB")).astype(np.int16)
+        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB")).astype(np.int16)
+        sx0, sy0, sx1, sy1 = shown
+        mx0, my0, mx1, my1 = filled
+        self.assertLess(float(np.abs(rebuilt - original)[sy0:sy1, sx0:sx1].mean()), 4.0)
+        self.assertTrue(is_flat(rebuilt[my0:my1, mx0:mx1]))
+        # Outside both regions the rebuilt picture is the original (the same pixels, encoded once more).
+        outside = np.ones((height, width), dtype=bool)
+        outside[sy0:sy1, sx0:sx1] = False
+        outside[my0:my1, mx0:mx1] = False
+        self.assertLess(float(np.abs(rebuilt - original)[outside].mean()), 4.0)
 
     def test_the_provider_gate_refuses_stage_a_flags_and_accepts_the_reviewed_record(self):
         work, stage_a = self.collect()
