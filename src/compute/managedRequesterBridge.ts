@@ -1115,6 +1115,13 @@ export class ManagedRequesterBridge {
     // The plain route starts a worker run, so it waits while another attempt's run is recorded: nothing is reported for it on this
     // pass, and the claim returns it again (see otherRunRecorded).
     if (await this.otherRunRecorded(attempt.id)) return false;
+    // A review this Node still holds for the attempt was collected while the review was required, and the review has been switched
+    // off since. The plain route does not use it: its unmasked originals, stage A's dataset and the local record go first, as a
+    // purge would remove them, so nothing unmasked outlives the route that made it.
+    if (state.maskReview !== undefined || await this.holdsUnappliedReview(attempt.id, state)) {
+      await this.dropReviewHold(attempt.id);
+      state = await this.readState(attempt.id);
+    }
     await this.progress(nodeId, attempt, 'preparing', 'downloading_sources');
     const { set, fileIds } = await this.withLease(nodeId, attempt, 'downloading_sources', () => this.download(nodeId, attempt));
     await this.progress(nodeId, attempt, 'preparing', 'solving_poses');
@@ -1603,6 +1610,16 @@ export class ManagedRequesterBridge {
     for (const entry of await fs.readdir(base).catch(() => [] as string[])) {
       if (/^(apply|prepare)-[0-9]+$/.test(entry)) await fs.rm(path.join(base, entry), { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Gives up what this Node holds for an attempt's review, and the local record of it: the files (removeReview) and the `maskReview`
+   * entry, as purgeWork leaves them. Used when the attempt goes on without its review.
+   */
+  private async dropReviewHold(id: string): Promise<void> {
+    await this.removeReview(id);
+    const { maskReview: _maskReview, ...rest } = await this.readState(id);
+    await this.writeState(id, rest);
   }
 
   /** Records the review's state on this Node. */
