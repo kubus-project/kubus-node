@@ -758,9 +758,10 @@ export class ManagedRequesterBridge {
    *   has ended or has a cancel requested, with or without a review row. A run that failed before its review was posted has no review
    *   on the backend, so only this answer can end it;
    * - the attempt-level not-found (`SPATIAL_RECONSTRUCTION_NOT_FOUND`): the attempt is unknown to the backend or not claimed by this Node.
-   *   For an attempt without a review, this and `closed` are the only ends;
+   *   It ends an attempt with a review and one without alike;
    * - the review's not-found (`SPATIAL_MASK_REVIEW_NOT_FOUND`), once `ready` has been answered for the set (reviewReadyAnswered). Before
-   *   that the set is not yet posted, or posted and not yet with the artist, and the not-found is no end.
+   *   that the set is not yet posted, or posted and not yet with the artist, and the not-found is no end. An attempt without a review
+   *   has no set at all, so for it the not-found is never an end.
    * A state refusal (`SPATIAL_RECONSTRUCTION_STATE_INVALID`) is not an end: it says nothing about the review.
    * Otherwise it answers the state and the digest of the set the backend holds.
    *
@@ -787,8 +788,9 @@ export class ManagedRequesterBridge {
   /**
    * Whether an attempt that owns a recorded worker run has ended on the backend. The run blocks every other attempt's run, so
    * the attempt is asked about when claim has not returned it for ten minutes while claim keeps answering (the last answer is recent). The
-   * question is askReview's, so the answers that end it are the ones listed for a review, for an attempt with a review and for one without: for
-   * one without, `closed` and the attempt-level not-found end it, and the review's not-found does not. The question is asked at most every ten minutes. The time since the attempt was
+   * question is askReview's, so the answers that end it are the ones askReview lists, for an attempt with a review and for one without alike.
+   * The review's not-found ends a run only once `ready` has been answered for its set, as askReview says. The question is asked at most
+   * every ten minutes. The time since the attempt was
    * last served is the later of this process's last pass over it and the record's stamp. The stamp is written at most every five minutes, so
    * after a restart this can ask a little early, which costs one question and never releases a live attempt (an ended answer is the backend's).
    */

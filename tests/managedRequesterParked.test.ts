@@ -708,7 +708,8 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
   });
 
   test('a plain attempt whose review is not found is not ended by that answer: its run is left running, and the backend is asked every ten minutes', async () => {
-    // An attempt without a review has no review on the backend, so a review not-found is no end for it (only the attempt-level not-found is).
+    // An attempt without a review has no set for the backend to report missing, so its review not-found is no end. Closed, expired and
+    // the attempt-level not-found end a run whether or not the attempt has a review (the tests above and below say so).
     const { api, cancelPrepare, bridgeWith } = harness();
     const bridge = bridgeWith();
     vi.useFakeTimers({ toFake: ['Date'] });
@@ -782,6 +783,22 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
     await minutesIdle(bridge, start, 12);
     expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(1);
     expect(cancelPrepare).toHaveBeenCalledWith('b-run-of-a-closed-plain-attempt');
+    expect(await readRecord(B)).not.toHaveProperty('prepareJobId');
+    expect(calls.filter(call => call.id === B && call.action === 'cleanup')).toEqual([{ id: B, action: 'cleanup', body: { nodeId, state: 'complete' } }]);
+    expect(failures).toEqual([]);
+  });
+
+  test('a plain attempt whose run is recorded and whose backend answer is expired is stopped and cleaned up: expired ends a run with or without a review', async () => {
+    // The run owner check asks every attempt the same question, so an expired answer ends a plain run as it ends a reviewed one.
+    const { api, cancelPrepare, bridgeWith } = harness();
+    const bridge = bridgeWith();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    await leaveRecord(B, { prepareJobId: 'b-run-of-an-expired-plain-attempt', lastAdvancedAt: new Date(start).toISOString() });
+    api.getMaskReview.mockResolvedValueOnce({ state: 'expired' });
+    await minutesIdle(bridge, start, 12);
+    expect(api.getMaskReview.mock.calls.filter(call => call[0] === B)).toHaveLength(1);
+    expect(cancelPrepare).toHaveBeenCalledWith('b-run-of-an-expired-plain-attempt');
     expect(await readRecord(B)).not.toHaveProperty('prepareJobId');
     expect(calls.filter(call => call.id === B && call.action === 'cleanup')).toEqual([{ id: B, action: 'cleanup', body: { nodeId, state: 'complete' } }]);
     expect(failures).toEqual([]);
