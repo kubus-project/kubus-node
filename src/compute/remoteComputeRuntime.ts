@@ -86,15 +86,24 @@ function isReconstructionAttemptRefusal(error: unknown): boolean {
 }
 
 /**
- * The backend refuses a private-output job (`kubus.private-output/1`) from the generic compute route with 403
- * COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED: those jobs are made by reconstruction attempts only, where the mask review gates them.
- * The refusal is given to the local caller as a readable local error, not as the backend's text. Any other error is returned as it is.
+ * The local error for a job that asks for private output (`kubus.private-output/1`): those jobs are made by reconstruction attempts
+ * only, where the mask review gates them, and the generic compute route never makes one.
  */
-export function reconstructionAttemptRefusal(error: unknown): unknown {
-  if (!isReconstructionAttemptRefusal(error)) return error;
+function reconstructionAttemptRequired() {
   return localError(403, 'compute_reconstruction_attempt_required', {
     reason: 'a job that asks for private output is made by a reconstruction attempt, not by the generic compute route',
   });
+}
+
+/**
+ * The backend refuses a private-output job (`kubus.private-output/1`) from the generic compute route with 403
+ * COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED. This Node does not send one there (requestJob refuses the request first), but a refusal
+ * with that code is still given to the local caller as the same readable local error, not as the backend's text. Any other error is
+ * returned as it is.
+ */
+export function reconstructionAttemptRefusal(error: unknown): unknown {
+  if (!isReconstructionAttemptRefusal(error)) return error;
+  return reconstructionAttemptRequired();
 }
 
 export class RemoteComputeRuntime {
@@ -310,11 +319,12 @@ export class RemoteComputeRuntime {
 
   async requestJob(input: { authorization: string; captureId: string; provider: ComputeCandidate; requirements: Record<string, unknown>; type?: string; privateOutput?: boolean }): Promise<RemoteComputeJob> {
     requireUserAuthorization(input.authorization);
+    // A private-output request is refused here, before the capture is encrypted and pinned: the generic route would refuse the job
+    // anyway, and only after the pin was taken. The review that gates private output belongs to a reconstruction attempt, which
+    // makes its own job (reconstructionCall, compute-job).
+    if (input.privateOutput) throw reconstructionAttemptRequired();
     await this.deps.gate.assertUsefulOperation('remote_compute_submission');
     if (!input.provider?.nodeId || !input.provider.encryptionPublicKey) throw localError(400, 'compute_provider_invalid');
-    if (input.privateOutput && input.provider.privateOutputProtocol !== PRIVATE_OUTPUT_PROTOCOL) {
-      throw localError(409, 'private_output_provider_protocol_required');
-    }
     // The pin owner is chosen before the ciphertext is made, so whatever this submission pins is found by its owner however the
     // submission ends before the backend has answered. Nothing was sent when encryption fails, so nothing can hold that pin.
     const pinOwner = `requester-input:${crypto.randomUUID()}`;
@@ -326,8 +336,8 @@ export class RemoteComputeRuntime {
         requesterNodeId: this.deps.store.snapshot().nodeId,
         type: input.type || 'spatial.reconstruct',
         requirements: input.requirements,
+        // No output mode is set here: requestJob refuses private output before this point, so a job on this route has the ordinary output.
         ...encrypted,
-        jobSpec: { ...encrypted.jobSpec, ...(input.privateOutput ? { outputMode: PRIVATE_OUTPUT_PROTOCOL } : {}) },
       }, input.authorization);
       await this.deps.store.update((state) => {
         (state.remoteJobs ??= {})[job.id] = { backendJobId: job.id, role: 'requester', state: job.state, updatedAt: new Date().toISOString() } satisfies RemoteRuntimeRecord;
