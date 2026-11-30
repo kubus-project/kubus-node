@@ -1,0 +1,20 @@
+[
+  "face_masking_failed",
+  "face_review_images_unavailable",
+  "frames_too_blurry",
+  "mask_review_failed",
+  "mask_review_incomplete",
+  "mask_review_invalid",
+  "mask_review_too_many_regions",
+  "mask_review_write_failed",
+  "no_usable_inputs",
+  "output_conversion_failed",
+  "photos_unreadable",
+  "prepared_dataset_invalid",
+  "provider_face_review_required",
+  "raw_frames_not_removed",
+  "review_hold_failed",
+  "sfm_failed",
+  "video_too_short",
+  "video_unreadable"
+]
