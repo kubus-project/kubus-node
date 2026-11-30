@@ -1,0 +1,22 @@
+{
+  "decisionsSha256": "6b92798aa624e929f3fb214e68ac98d68717ce12e63796626dec8aaa97597a1b",
+  "images": {
+    "photo_00000": {
+      "exclude": false,
+      "regions": {
+        "0": "show",
+        "1": "mask"
+      }
+    },
+    "photo_00001": {
+      "exclude": true
+    },
+    "video_00000": {
+      "exclude": false,
+      "regions": {
+        "0": "show"
+      }
+    }
+  },
+  "schema": "kubus.mask-review-apply/1"
+}

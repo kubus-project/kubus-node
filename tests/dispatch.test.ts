@@ -144,6 +144,20 @@ describe('dispatchLocalRequest', () => {
     ).rejects.toMatchObject({ statusCode: 401, code: 'local_credential_required' });
   });
 
+  it('hands a private-output job request to the runtime with the flag, so the runtime refuses it before anything is pinned', async () => {
+    // The refusal itself is the runtime's (computeReconstructionAttemptRefusal.test.ts runs the real one). Here the route must
+    // pass privateOutput on as asked: a route that dropped the flag would create an ordinary job the operator did not ask for.
+    const refusal = Object.assign(new Error('compute_reconstruction_attempt_required'), { statusCode: 403, code: 'compute_reconstruction_attempt_required' });
+    const requestJob = vi.fn(async () => { throw refusal; });
+    deps.remoteCompute = { requestJob } as never;
+    await expect(dispatchLocalRequest(request({
+      method: 'POST', path: '/local/v1/compute/jobs', credential: token,
+      body: jsonBody({ backendAuthorization: 'Bearer x', captureId: 'c1', provider: {}, privateOutput: true }),
+    }), deps)).rejects.toMatchObject({ statusCode: 403, code: 'compute_reconstruction_attempt_required' });
+    expect(requestJob).toHaveBeenCalledTimes(1);
+    expect(requestJob).toHaveBeenCalledWith(expect.objectContaining({ captureId: 'c1', privateOutput: true }));
+  });
+
   it('retains credential-protected private result access when network participation expires', async () => {
     deps.participationGate = { assertUsefulOperation: async () => { throw new Error('backend offline'); } } as never;
     deps.jobs = { get: () => ({ id: 'j1', state: 'completed', output: { spatialId: 's1' } }) } as never;

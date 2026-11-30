@@ -1,0 +1,78 @@
+{
+  "groups": [
+    {
+      "names": [
+        "photo_00000.jpg",
+        "photo_00001.jpg"
+      ],
+      "sameCamera": false
+    },
+    {
+      "names": [
+        "video_00000.jpg"
+      ],
+      "sameCamera": true
+    }
+  ],
+  "images": [
+    {
+      "height": 1200,
+      "input": "photos/0f1e2d3c.jpg",
+      "kind": "photo",
+      "name": "photo_00000",
+      "regions": [
+        {
+          "box": [
+            0.1,
+            0.2,
+            0.3,
+            0.4
+          ],
+          "index": 0,
+          "kind": "masked"
+        },
+        {
+          "box": [
+            0.5,
+            0.5,
+            0.75,
+            0.9
+          ],
+          "index": 1,
+          "kind": "flagged"
+        }
+      ],
+      "width": 1600
+    },
+    {
+      "height": 1600,
+      "input": "photos/4b5a6978.jpg",
+      "kind": "photo",
+      "name": "photo_00001",
+      "regions": [],
+      "width": 1200
+    },
+    {
+      "height": 1080,
+      "input": "videos/clip.mp4",
+      "kind": "frame",
+      "name": "video_00000",
+      "regions": [
+        {
+          "box": [
+            0.25,
+            0.25,
+            0.5,
+            0.5
+          ],
+          "index": 0,
+          "kind": "masked"
+        }
+      ],
+      "seconds": 3.2,
+      "width": 1920
+    }
+  ],
+  "schema": "kubus.mask-review-set/1",
+  "workerVersion": "kubus-spatial-worker/14"
+}

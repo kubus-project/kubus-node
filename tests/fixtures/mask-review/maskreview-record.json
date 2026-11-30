@@ -1,0 +1,8 @@
+{
+  "addedMasks": 1,
+  "decisionsSha256": "6b92798aa624e929f3fb214e68ac98d68717ce12e63796626dec8aaa97597a1b",
+  "excludedImages": 1,
+  "reviewedImages": 3,
+  "schema": "kubus.mask-review/1",
+  "shownRegions": 2
+}

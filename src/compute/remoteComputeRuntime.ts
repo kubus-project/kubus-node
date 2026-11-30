@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import stableStringify from 'json-stable-stringify';
 import path from 'node:path';
-import type { KubusApiClient } from '../backend/kubusApiClient.js';
+import { KubusApiError, type KubusApiClient } from '../backend/kubusApiClient.js';
 import type { ComputeCandidate, RemoteComputeJob } from '../backend/models.js';
 import type { CaptureRecord, CaptureStore } from '../captures/captureStore.js';
 import type { AppConfig } from '../config/schema.js';
@@ -74,6 +74,37 @@ const POLL_INTERVAL_MS = 5000;
 const POLL_MAX_BACKOFF_MS = 60000;
 /** Re-emit a "still failing" summary at most this often, instead of one warning per tick. */
 const FAILURE_SUMMARY_INTERVAL_MS = 60000;
+
+/**
+ * Whether the backend gave the attempt-only refusal. The backend gives it before it creates the job, so it is a definite refusal and not
+ * an ambiguous submission: there is no committed job for a reconciliation to find.
+ */
+function isReconstructionAttemptRefusal(error: unknown): boolean {
+  if (!(error instanceof KubusApiError) || error.status !== 403) return false;
+  const details = error.details as { code?: unknown; errorCode?: unknown } | undefined;
+  return (details?.code ?? details?.errorCode) === 'COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED';
+}
+
+/**
+ * The local error for a job that asks for private output (`kubus.private-output/1`): those jobs are made by reconstruction attempts
+ * only, where the mask review gates them, and the generic compute route never makes one.
+ */
+function reconstructionAttemptRequired() {
+  return localError(403, 'compute_reconstruction_attempt_required', {
+    reason: 'a job that asks for private output is made by a reconstruction attempt, not by the generic compute route',
+  });
+}
+
+/**
+ * The backend refuses a private-output job (`kubus.private-output/1`) from the generic compute route with 403
+ * COMPUTE_RECONSTRUCTION_ATTEMPT_REQUIRED. This Node does not send one there (requestJob refuses the request first), but a refusal
+ * with that code is still given to the local caller as the same readable local error, not as the backend's text. Any other error is
+ * returned as it is.
+ */
+export function reconstructionAttemptRefusal(error: unknown): unknown {
+  if (!isReconstructionAttemptRefusal(error)) return error;
+  return reconstructionAttemptRequired();
+}
 
 export class RemoteComputeRuntime {
   private timer?: NodeJS.Timeout;
@@ -288,20 +319,25 @@ export class RemoteComputeRuntime {
 
   async requestJob(input: { authorization: string; captureId: string; provider: ComputeCandidate; requirements: Record<string, unknown>; type?: string; privateOutput?: boolean }): Promise<RemoteComputeJob> {
     requireUserAuthorization(input.authorization);
+    // A private-output request is refused here, before the capture is encrypted and pinned: the generic route would refuse the job
+    // anyway, and only after the pin was taken. The review that gates private output belongs to a reconstruction attempt, which
+    // makes its own job (reconstructionCall, compute-job).
+    if (input.privateOutput) throw reconstructionAttemptRequired();
     await this.deps.gate.assertUsefulOperation('remote_compute_submission');
     if (!input.provider?.nodeId || !input.provider.encryptionPublicKey) throw localError(400, 'compute_provider_invalid');
-    if (input.privateOutput && input.provider.privateOutputProtocol !== PRIVATE_OUTPUT_PROTOCOL) {
-      throw localError(409, 'private_output_provider_protocol_required');
-    }
-    const encrypted = await this.deps.transport.encryptCapture(input.captureId, input.provider.nodeId, input.provider.encryptionPublicKey);
+    // The pin owner is chosen before the ciphertext is made, so whatever this submission pins is found by its owner however the
+    // submission ends before the backend has answered. Nothing was sent when encryption fails, so nothing can hold that pin.
+    const pinOwner = `requester-input:${crypto.randomUUID()}`;
+    const encrypted = await this.deps.transport.encryptCapture(input.captureId, input.provider.nodeId, input.provider.encryptionPublicKey, { pinOwner })
+      .catch(async (error: unknown) => { await this.releaseSubmissionPin(pinOwner); throw error; });
     try {
       const job = await this.deps.api.createRemoteComputeJob({
         providerNodeId: input.provider.nodeId,
         requesterNodeId: this.deps.store.snapshot().nodeId,
         type: input.type || 'spatial.reconstruct',
         requirements: input.requirements,
+        // No output mode is set here: requestJob refuses private output before this point, so a job on this route has the ordinary output.
         ...encrypted,
-        jobSpec: { ...encrypted.jobSpec, ...(input.privateOutput ? { outputMode: PRIVATE_OUTPUT_PROTOCOL } : {}) },
       }, input.authorization);
       await this.deps.store.update((state) => {
         (state.remoteJobs ??= {})[job.id] = { backendJobId: job.id, role: 'requester', state: job.state, updatedAt: new Date().toISOString() } satisfies RemoteRuntimeRecord;
@@ -310,15 +346,29 @@ export class RemoteComputeRuntime {
       });
       return job;
     } catch (error) {
-      // The backend may have committed the job before its response was lost.
-      // Retain the encrypted input for reconciliation rather than destroying
-      // an active provider's reference after an ambiguous submission failure.
-      await this.deps.store.update(state => {
-        const record = state.privateComputeCids?.[encrypted.inputCid];
-        if (record) { record.submissionState = 'unconfirmed'; record.submissionReconciliationRequired = true; }
-      }).catch(() => this.deps.logger.warn({ code: 'requester_submission_reconciliation_journal_failed' }, 'requester input remains retained for reconciliation'));
-      throw error;
+      // A refusal the backend gave before it created the job means no job holds the input, and nothing will reconcile it later.
+      // The pin this submission took is released now, rather than left pinned under a record nothing counts.
+      // Any other failure may follow a job the backend committed before its response was lost: the encrypted input is retained
+      // for reconciliation rather than destroyed, because an active provider's reference may depend on it.
+      if (isReconstructionAttemptRefusal(error)) {
+        await this.releaseSubmissionPin(pinOwner);
+      } else {
+        await this.deps.store.update(state => {
+          const record = state.privateComputeCids?.[encrypted.inputCid];
+          if (record) { record.submissionState = 'unconfirmed'; record.submissionReconciliationRequired = true; }
+        }).catch(() => this.deps.logger.warn({ code: 'requester_submission_reconciliation_journal_failed' }, 'requester input remains retained for reconciliation'));
+      }
+      throw reconstructionAttemptRefusal(error);
     }
+  }
+
+  /**
+   * Releases the input pins one submission took under its own owner. A release that fails is not thrown at the caller, who has
+   * an error of their own to report. The pin stays listed in the managed pin state (`release_pending` or `release_uncertain`),
+   * which `cleanupDiagnostics` counts and the reconcile pass tries again, so it is never left unrecorded.
+   */
+  private async releaseSubmissionPin(pinOwner: string): Promise<void> {
+    await this.releaseInputsOwnedBy(pinOwner).catch(() => this.deps.logger.warn({ code: 'requester_input_release_retry_required' }, 'an encrypted input of a refused or failed submission remains pinned until its release is retried'));
   }
 
   async getRequesterJob(jobId: string, authorization: string): Promise<RemoteComputeJob> {

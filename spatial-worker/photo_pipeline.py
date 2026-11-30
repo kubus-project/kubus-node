@@ -25,13 +25,14 @@ Every external tool runs through the injected `runner(command, timeout)` so the
 job's cancellation machinery owns the processes and tests can substitute fakes.
 """
 import json
+import os
 import pathlib
 import re
 import shutil
 import struct
 from typing import Any, Callable
 
-from face_mask import FaceMaskingError, FaceMasker, to_srgb
+from face_mask import FaceMaskingError, FaceMasker, review_counts, to_srgb
 from video_pipeline import (
     MIN_REGISTRATION_RATIO,
     MIN_VIEWS_FOR_RECONSTRUCTION,
@@ -92,11 +93,20 @@ def _text(value: Any) -> str:
     return str(value).strip().strip("\x00")[:60] if value is not None else ""
 
 
-def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int = PHOTO_MAX_LONG_SIDE, masker: FaceMasker | None = None) -> dict:
+def prepare_photo(
+    source: pathlib.Path,
+    target: pathlib.Path,
+    max_long_side: int = PHOTO_MAX_LONG_SIDE,
+    masker: FaceMasker | None = None,
+    original: pathlib.Path | None = None,
+) -> dict:
     """Decode `source`, bake its EXIF orientation, mask faces when asked to, downscale, and write a clean JPEG to `target`.
 
     Masking runs on the full-resolution upright pixels, before the downscale, so no unmasked pixel is ever
     written to the job's image folder. A masking failure is an error, never a skipped image.
+
+    With `original` (the mask review's private copy, never the dataset) the unmasked pixels are written there, at the
+    same size as `target` (the same downscale, the same EXIF) and JPEG quality 95.
     """
     from PIL import Image, ImageOps  # present in the worker image; imported lazily so the module imports anywhere
 
@@ -115,6 +125,7 @@ def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int
         image, _ = to_srgb(upright.convert("RGB"), icc)  # a Display P3 photo is read as sRGB by everything downstream
     regions = 0
     review: dict = {}
+    unmasked = image  # kept (never written to the dataset) for the review's original, when one is asked for
     if masker is not None:
         import numpy as np
 
@@ -125,8 +136,9 @@ def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int
         image = Image.fromarray(masked)
     width, height = image.size
     factor = min(1.0, max_long_side / max(width, height))
-    if factor < 1.0:
-        image = image.resize((max(1, round(width * factor)), max(1, round(height * factor))), Image.LANCZOS)
+    size = (max(1, round(width * factor)), max(1, round(height * factor))) if factor < 1.0 else None
+    if size is not None:
+        image = image.resize(size, Image.LANCZOS)
     clean = Image.Exif()
     if make:
         clean[TAG_MAKE] = make
@@ -139,7 +151,17 @@ def prepare_photo(source: pathlib.Path, target: pathlib.Path, max_long_side: int
         prior[TAG_FOCAL_LENGTH_35] = int(focal35)
     if prior:
         clean[TAG_EXIF_IFD] = prior  # assigned whole: Pillow drops a sub-IFD edited in place
-    image.save(target, "JPEG", quality=95, exif=clean.tobytes())
+    exif_bytes = clean.tobytes()
+    image.save(target, "JPEG", quality=95, exif=exif_bytes)
+    if original is not None:
+        # The same downscale as the masked copy, applied to the unmasked upright pixels.
+        try:
+            (unmasked.resize(size, Image.LANCZOS) if size is not None else unmasked).save(original, "JPEG", quality=95, exif=exif_bytes)
+            os.chmod(original, 0o600)  # the unmasked photograph is the worker user's alone, as the review set's folder is
+        except OSError as error:
+            # A full disk is not an unreadable photo: the caller must stop, not drop the photo. The partial copy goes first.
+            original.unlink(missing_ok=True)
+            raise WorkerError("mask_review_write_failed", "The unmasked review copy of a photo could not be written", 500) from error
     return {
         "width": image.size[0], "height": image.size[1],
         "sourceWidth": width, "sourceHeight": height,
@@ -154,8 +176,9 @@ def prepare_photos(paths: list, destination: pathlib.Path, prefix: str = "photo"
     """Prepare every photo; returns (names written, statistics). Unreadable files are dropped and counted.
 
     With a `masker`, the statistics carry `maskedRegions` (the region count of each written photo, in order) and
-    `maskedReview` (what a human has to look at in each, see `face_mask.FaceMasker.find_regions`) and
-    `maskedPositions` (each written photo's number among the submitted ones).
+    `maskedReview` (what a human has to look at in each, as counts: the boxes stay in the mask review set, see
+    `face_mask.review_counts`) and `maskedPositions` (each written photo's number among the submitted ones). These
+    statistics are returned as the job's provenance, so nothing that locates a face may be in them.
     """
     destination.mkdir(parents=True, exist_ok=True)
     names: list = []
@@ -178,7 +201,7 @@ def prepare_photos(paths: list, destination: pathlib.Path, prefix: str = "photo"
             continue
         names.append(name)
         regions.append(facts["maskedRegions"])
-        reviews.append(facts["maskReview"])
+        reviews.append(review_counts(facts["maskReview"]))
         positions.append(position)  # the photo's number in the capture (photos/00001.jpg is 1), kept when others are dropped
         rotated += 1 if facts["orientationApplied"] else 0
         cameras[facts["camera"]] = cameras.get(facts["camera"], 0) + 1

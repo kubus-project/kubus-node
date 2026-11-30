@@ -84,6 +84,31 @@ export const WORKER_TYPED_ERROR_CODES = new Set([
   'face_review_images_unavailable',
   'provider_face_review_required',
   'output_conversion_failed',
+  // The mask review stages: a region count over the limit (the reviewed route names it `mask_review_too_large`), a
+  // decision that is missing, and an `apply.json` that does not match the set (422 each). Stage A also raises
+  // `mask_review_failed` (422) for an unmasked picture still over its byte limit at the lowest quality the worker tries.
+  'mask_review_too_many_regions',
+  'mask_review_failed',
+  'mask_review_incomplete',
+  'mask_review_invalid',
+  // Raised while the review set is written or recorded (500), and by a stage B record that does not match its set (422). The
+  // reviewed route reports these as `mask_review_failed` (see reviewedRouteCode in managedRequesterBridge.ts).
+  'mask_review_write_failed',
+  'review_hold_failed',
+  'prepared_dataset_invalid',
+]);
+
+/**
+ * Typed codes the worker raises that the local job path does not name, so they reach it as `worker_failed`, as they did before the
+ * mask review work. `no_usable_inputs` and `raw_frames_not_removed` are raised on a route with no review too: naming them above would
+ * change the failure code of an ordinary photo or video job, and nothing has approved that. The managed bridge passes on the code of any
+ * typed failure it is sent (`workerPrepare` in managedRequesterBridge.ts), so these two keep their names on the route without review.
+ * On the reviewed route `no_usable_inputs` keeps its name, and `raw_frames_not_removed` is `mask_review_failed` (reviewedRouteCode).
+ * The shared fixture checks that this list and WORKER_TYPED_ERROR_CODES together are every code the worker raises.
+ */
+export const WORKER_UNNAMED_TYPED_ERROR_CODES = new Set([
+  'no_usable_inputs',
+  'raw_frames_not_removed',
 ]);
 
 /**
