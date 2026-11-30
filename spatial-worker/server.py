@@ -1,11 +1,11 @@
 import glob
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
+import logging
 import os
 import pathlib
+import shutil
+import threading
 import time
 import uuid
 from typing import Any
@@ -15,19 +15,61 @@ from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel
 
 from gpu_tier import classify_vram_tier
-from job_control import JobControl, JobCancelled, hand_back_ownership
+from job_control import JobControl, JobCancelled
+from mask_review import ReviewHolds, review_hold_seconds
+from face_gate import PROVIDER_FACE_REVIEW_CODE, flagged_images
 from face_mask import FaceMaskingError, masking_provenance, missing_review_files
 from photo_pipeline import prepare_photo_dataset
 from scene_frame import analyse_dataset
+from source_set import apply_reviewed_set, prepare_source_set, read_prepared_record, write_prepared_record
+from splat_variants import OUTPUT_PROTOCOL, OUTPUT_VARIANTS, convert_export
 from video_pipeline import WorkerError, prepare_video_dataset
+from worker_token import NonceCache, TokenError, mask_flags, request_mode, review_request, verify_token
+from worker_version import WORKER_VERSION
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 WORKER_AUTH_KEY_PATH = os.environ.get("WORKER_AUTH_KEY_PATH", "/var/lib/kubus-node/worker-auth.key")
 
 
-WORKER_VERSION = "kubus-spatial-worker/10"
 WORKER_INSTANCE_ID = str(uuid.uuid4())
-control = JobControl("/var/lib/kubus-node/private/worker-control")
+SHARED_ROOT = pathlib.Path("/var/lib/kubus-node").resolve()
+control = JobControl("/var/lib/kubus-node/private/worker-control", tree_root=SHARED_ROOT)
+
+
+def recover_after_restart(job_control: JobControl) -> bool:
+    """Before this process serves anything: clean up after an earlier worker process that died mid-job.
+
+    First end a training process group it left running, then (only once nothing can still write) give the Node back the
+    job trees it died in: root-owned files the unprivileged Node cannot delete. Returns whether every job was settled."""
+    job_control.reap_orphans()
+    job_control.finish_pending_hand_backs()
+    return not job_control.unreaped
+
+
+# Reported in /health: true when this worker ended every training group its predecessors left (worker 13 onward, and
+# none stayed alive) and handed back every tree it could read a record for. The Node infers "the replaced worker's
+# processes are gone" only from a worker that says so.
+REAPS_ORPHANS = recover_after_restart(control)
+# Every token nonce this worker accepted, until the token expires: a captured header is good once.
+TOKEN_NONCES = NonceCache()
+log = logging.getLogger("kubus.worker.server")
+# The unmasked review sets a finished collect keeps on this host until the Node takes them (mask_review.ReviewHolds).
+REVIEW_HOLDS = ReviewHolds(control.root / "review-holds", containment=SHARED_ROOT, hold_seconds=review_hold_seconds())
+REVIEW_SWEEP_SECONDS = 600
+
+
+def sweep_review_holds_forever(holds: ReviewHolds, interval: float) -> None:
+    """Sweeps the held review sets now and then every `interval` seconds, for as long as this process lives."""
+    while True:
+        try:
+            holds.sweep()
+        except Exception:  # a failed sweep is retried at the next tick; it must not end the sweeping
+            log.exception("the mask review sweep failed")
+        time.sleep(interval)
+
+
+# A daemon thread: it ends with the worker. The first sweep runs at once, so sets a predecessor left behind go too.
+threading.Thread(target=sweep_review_holds_forever, args=(REVIEW_HOLDS, REVIEW_SWEEP_SECONDS), name="review-hold-sweep", daemon=True).start()
 
 
 class JobRequest(BaseModel):
@@ -71,6 +113,7 @@ def health() -> dict[str, Any]:
             "version": WORKER_VERSION,
             "cleanupProtocol": 1,
             "workerInstanceId": WORKER_INSTANCE_ID,
+            "reapsOrphans": REAPS_ORPHANS,
             "detail": "A CUDA-capable NVIDIA GPU is required for local reconstruction",
         }
     return {
@@ -78,15 +121,27 @@ def health() -> dict[str, Any]:
         "gpu": gpu,
         "capabilities": ["spatial.reconstruct", "spatial.gaussianSplat"],
         # Input modes `spatial.reconstruct` accepts: posed frames, one video, still photos, or photos plus one video.
-        "inputModes": ["frames", "video", "photos", "mixed"],
+        # `source_set` (photos and any number of clips) prepares a masked, posed dataset and stops before training;
+        # `reviewed_set` applies the artist's mask review decisions to such a dataset and stops before training too;
+        # `prepared` trains such a dataset, as a remote provider does for the managed requester.
+        "inputModes": ["frames", "video", "photos", "mixed", "source_set", "reviewed_set", "prepared"],
+        # The mask review (`input.maskReview: "collect"` on `source_set`, then `reviewed_set`; see mask_review.py).
+        "maskReview": 1,
         # Face masking of photos and video frames before reconstruction (`input.maskFaces`); see face_mask.py.
         "faceMasking": True,
         # The images face masking flags carry `file` (and a frame's `seconds`) in `needsLook.items`, so the Node can keep
         # a masked copy for the operator to look at before the job's working directory is removed.
         "faceReviewImages": True,
+        # A prepared (managed) job yields a full render derivative (`spatial_mobile`) and, when that is over the byte
+        # budget, a lightweight preview (`spatial_preview`); never the raw training PLY. See splat_variants.py.
+        "outputVariants": OUTPUT_VARIANTS,
+        "outputProtocol": OUTPUT_PROTOCOL,
         "version": WORKER_VERSION,
         "cleanupProtocol": 1,
+        # Tokens are single use and bound to the endpoint, the directories, the input mode and the masking request.
+        "tokenProtocol": 2,
         "workerInstanceId": WORKER_INSTANCE_ID,
+        "reapsOrphans": REAPS_ORPHANS,
     }
 
 
@@ -97,32 +152,26 @@ def ensure_child(root: pathlib.Path, candidate: str) -> pathlib.Path:
     return resolved
 
 
-def decode_urlsafe(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-def authorize_worker(token: str | None, request: JobRequest) -> None:
-    if not token or "." not in token:
-        raise HTTPException(status_code=401, detail="worker_authorization_required")
+def authorize_worker(token: str | None, request: JobRequest, purpose: str) -> None:
+    """Accepts a token only for this job, endpoint and (for `process`) these directories, mode and masking; once."""
     try:
-        payload_raw, signature = token.split(".", 1)
         secret = pathlib.Path(WORKER_AUTH_KEY_PATH).read_bytes()
-        expected = base64.urlsafe_b64encode(hmac.new(secret, payload_raw.encode(), hashlib.sha256).digest()).decode().rstrip("=")
-        if not hmac.compare_digest(signature, expected):
-            raise ValueError("signature")
-        payload = json.loads(decode_urlsafe(payload_raw))
-        if payload.get("jobId") != request.jobId or payload.get("type") != request.type:
-            raise ValueError("binding")
-        now = int(__import__("time").time())
-        if int(payload.get("exp", 0)) < now or int(payload.get("iat", now + 1)) > now + 30:
-            raise ValueError("expiry")
-    except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        bound: dict[str, Any] = {}
+        if purpose == "process":
+            bound = {
+                "capture_directory": request.captureDirectory, "output_directory": request.outputDirectory,
+                "mode": request_mode(request.input), "mask": mask_flags(request.input), "review": review_request(request.input),
+            }
+        verify_token(token, secret, job_id=request.jobId, type_=request.type, purpose=purpose, seen=TOKEN_NONCES, **bound)
+    except TokenError as error:
+        raise HTTPException(status_code=401, detail="worker_authorization_required" if error.reason == "missing" else "worker_authorization_invalid")
+    except OSError:
         raise HTTPException(status_code=401, detail="worker_authorization_invalid")
 
 
 @app.post("/v1/process")
 def process(request: ProcessRequest, x_kubus_worker_authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    authorize_worker(x_kubus_worker_authorization, request)
+    authorize_worker(x_kubus_worker_authorization, request, "process")
     if request.workerInstanceId != WORKER_INSTANCE_ID:
         raise HTTPException(status_code=409, detail="worker_instance_changed")
     try:
@@ -142,7 +191,7 @@ def process(request: ProcessRequest, x_kubus_worker_authorization: str | None = 
 
 @app.post("/v1/jobs/cancel")
 async def cancel(request: JobRequest, x_kubus_worker_authorization: str | None = Header(default=None)):
-    authorize_worker(x_kubus_worker_authorization, request)
+    authorize_worker(x_kubus_worker_authorization, request, "cancel")
     if request.workerInstanceId != WORKER_INSTANCE_ID:
         raise HTTPException(status_code=409, detail="worker_instance_changed")
     try:
@@ -188,10 +237,17 @@ def wants_floater_crop(request: ProcessRequest) -> bool:
 
 def process_owned(request: ProcessRequest):
     try:
+        output = str(ensure_child(SHARED_ROOT, request.outputDirectory))
+    except HTTPException:
+        # Outside the shared runtime: run_reconstruction rejects it; nothing is recorded or handed back for it.
+        return run_reconstruction(request)
+    # Recorded first, so a replacement worker can finish the hand-back if this process is killed mid-job.
+    control.pend_hand_back(request.jobId, output)
+    try:
         return run_reconstruction(request)
     finally:
         # Success, failure or cancellation: the Node must be able to delete what this root process wrote.
-        hand_back_ownership(request.outputDirectory)
+        control.settle_hand_back(request.jobId, output)
 
 
 def require_review_files(output: pathlib.Path, masked: dict | None) -> None:
@@ -206,17 +262,78 @@ def require_review_files(output: pathlib.Path, masked: dict | None) -> None:
         )
 
 
+def require_no_face_review(record: dict) -> None:
+    """A provider never trains on images the requester's face masker flagged for a human look (or on unchecked ones)."""
+    flagged = flagged_images(record)
+    if flagged is None:
+        raise WorkerError(PROVIDER_FACE_REVIEW_CODE, "The prepared dataset does not show that its faces were masked and checked; the run stops before training", 422)
+    if flagged:
+        raise WorkerError(PROVIDER_FACE_REVIEW_CODE, f"{flagged} image(s) of the prepared dataset were flagged for a face review; the run stops before training", 422, {"count": flagged})
+
+
+def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, mask: bool, review_dir: pathlib.Path | None = None) -> dict[str, Any]:
+    """The managed requester's stage: a masked, posed dataset and per-input feedback, without training.
+
+    With `review_dir` (`maskReview: "collect"`) the unmasked review set goes there, beside the dataset and never into it.
+    It is kept only by a run that finishes, where the Node then takes it. run_reconstruction records the collect before
+    this runs (`begin_review_hold`), so a worker that dies here leaves a record the sweep (mask_review.ReviewHolds) acts on.
+    A run that fails, or is cancelled, removes the set here: the unmasked originals must not stay on this host because
+    the Node's cleanup did not reach this directory."""
+    finished = False
+    try:
+        prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
+        masked = masking_provenance(prepared["masking"])
+        require_review_files(output, masked)
+        dataset = prepared["dataset"]
+        # COLMAP's database and binary model are not needed to train and would only enlarge what leaves this Node.
+        shutil.rmtree(dataset / "colmap", ignore_errors=True)
+        record = {"workerVersion": WORKER_VERSION, "sfm": prepared["sfm"], "inputs": prepared["inputs"], "faceMasking": masked}
+        write_prepared_record(dataset, record)
+        progress("prepared", {"views": prepared["sfm"].get("registeredViews")})
+        finished = True
+        return {"prepared": {"path": str(dataset.relative_to(output)), **record}}
+    finally:
+        if review_dir is not None and not finished:
+            shutil.rmtree(review_dir, ignore_errors=True)
+
+
+def begin_review_hold(job_id: str, review_dir: pathlib.Path) -> None:
+    """Records a collect before its first unmasked write, so a worker that dies mid-collect leaves a record for the sweep.
+
+    A collect that cannot be recorded writes nothing: the run stops here, before any unmasked pixel reaches the host.
+    """
+    try:
+        REVIEW_HOLDS.begin(job_id, review_dir)
+    except (OSError, ValueError) as error:
+        shutil.rmtree(review_dir, ignore_errors=True)
+        raise WorkerError("review_hold_failed", "The mask review set could not be recorded for the Node; the run stops", 500) from error
+
+
+def hold_review_set(job_id: str, review_dir: pathlib.Path) -> None:
+    """Records a finished collect's review set, so the sweep removes it if the Node never takes it.
+
+    A set that cannot be recorded goes now, with its record: an unmasked set this worker cannot account for must not stay on the host.
+    """
+    try:
+        REVIEW_HOLDS.hold(job_id, review_dir)
+    except (OSError, ValueError) as error:
+        REVIEW_HOLDS.discard(job_id, review_dir)
+        raise WorkerError("review_hold_failed", "The mask review set could not be recorded for the Node; the run stops", 500) from error
+
+
 def run_reconstruction(request: ProcessRequest):
     if not torch.cuda.is_available():
         raise HTTPException(status_code=503, detail="gpu_unsupported")
-    shared_root = pathlib.Path("/var/lib/kubus-node").resolve()
-    capture = ensure_child(shared_root, request.captureDirectory)
-    output = ensure_child(shared_root, request.outputDirectory)
+    capture = ensure_child(SHARED_ROOT, request.captureDirectory)
+    output = ensure_child(SHARED_ROOT, request.outputDirectory)
     if request.type != "spatial.reconstruct":
         raise HTTPException(status_code=422, detail="job_type_not_supported_by_worker")
     mode = request.input.get("mode") or "frames"
-    if mode not in ("frames", "video", "photos", "mixed"):
+    if mode not in ("frames", "video", "photos", "mixed", "source_set", "reviewed_set", "prepared"):
         raise HTTPException(status_code=422, detail="input_mode_not_supported_by_worker")
+    review_value = request.input.get("maskReview")
+    if review_value is not None and (mode != "source_set" or review_value != "collect"):
+        raise WorkerError("mask_review_invalid", "maskReview is 'collect' and only applies to the source_set mode", 422)
     output.mkdir(parents=True, exist_ok=True)
     provenance: dict[str, Any] = {}
     timings: dict[str, float] = {}
@@ -226,6 +343,31 @@ def run_reconstruction(request: ProcessRequest):
     mask = request.input.get("maskFaces")
     mask_photos = isinstance(mask, dict) and mask.get("photos") is True
     mask_video = isinstance(mask, dict) and mask.get("video") is True
+    if mode == "source_set":
+        collecting = review_value == "collect"
+        if collecting and not (mask_photos or mask_video):
+            raise WorkerError("mask_review_invalid", "A mask review needs face masking of the photos or the video", 422)
+        review_dir = output / "review" if collecting else None
+        if review_dir is not None:
+            begin_review_hold(request.jobId, review_dir)  # recorded before the first unmasked write
+        try:
+            result = prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video, review_dir=review_dir)
+        except BaseException:
+            if review_dir is not None:
+                REVIEW_HOLDS.discard(request.jobId, review_dir)
+            raise
+        if review_dir is not None:
+            hold_review_set(request.jobId, review_dir)
+        return result
+    if mode == "reviewed_set":
+        applied = apply_reviewed_set(runner, capture, output, progress)
+        record = {"workerVersion": WORKER_VERSION, "sfm": applied["sfm"], "inputs": applied["inputs"],
+                  "faceMasking": applied["faceMasking"], "maskReview": applied["maskReview"]}
+        # Same checks and record as the other prepared stage; the dataset carries no flags, so nothing is left to keep.
+        require_review_files(output, applied["faceMasking"])
+        write_prepared_record(applied["dataset"], record)
+        progress("prepared", {"views": applied["sfm"].get("registeredViews")})
+        return {"prepared": {"path": str(applied["dataset"].relative_to(output)), **record}}
     if mode == "video":
         prepared = prepare_video_dataset(runner, capture, output, progress, mask_video=mask_video)
         dataset = prepared["dataset"]
@@ -245,6 +387,16 @@ def run_reconstruction(request: ProcessRequest):
         if prepared["video"]:
             provenance["video"] = prepared["video"]
             provenance["frames"] = prepared["frames"]
+    elif mode == "prepared":
+        dataset = capture / "dataset"
+        if not (dataset / "transforms.json").is_file():
+            raise HTTPException(status_code=422, detail="capture_requires_nerfstudio_transforms_json")
+        record = read_prepared_record(dataset)
+        require_no_face_review(record)
+        # The requester masked and posed these images on its own worker; say so, with its counts, never its images.
+        provenance = {"kind": "prepared", "preparedBy": {
+            "workerVersion": record.get("workerVersion"), "sfm": record.get("sfm"), "faceMasking": record.get("faceMasking"),
+        }}
     else:
         dataset = capture
         if not (dataset / "transforms.json").is_file():
@@ -316,16 +468,27 @@ def run_reconstruction(request: ProcessRequest):
     splats = ply_vertex_count(chosen)
     if splats is not None:
         provenance["splatCount"] = splats
-    candidates = [chosen]
-    result: dict[str, Any] = {
-        "variants": [{
+    if mode == "prepared":
+        # The raw `ns-export` PLY is a provider intermediate: it is never a variant and never leaves this work
+        # directory. A malformed export fails the job (`output_conversion_failed`); it is not shipped as is.
+        write_progress(output, "converting", {})
+        converted = convert_export(chosen, output)
+        variants = converted["variants"]
+        lightweight = converted["lightweight"]
+        viewer_defaults = {"quality": "mobile"}
+    else:
+        variants = [{
             "role": "spatial_archive",
-            "path": str(candidates[-1].relative_to(output)),
+            "path": str(chosen.relative_to(output)),
             "mimeType": "application/octet-stream",
             "format": "ply",
             "storageClass": "cold",
-        }],
-        "viewerDefaults": {"quality": "archive"},
+        }]
+        lightweight = None
+        viewer_defaults = {"quality": "archive"}
+    result: dict[str, Any] = {
+        "variants": variants,
+        "viewerDefaults": viewer_defaults,
         "processing": {
             "protocol": "kubus.spatial-job/1",
             "workerVersion": WORKER_VERSION,
@@ -337,6 +500,9 @@ def run_reconstruction(request: ProcessRequest):
             },
         },
     }
+    if mode == "prepared":
+        # `null` when the full file is already within the budget and serves as its own preview.
+        result["processing"]["lightweight"] = lightweight
     if analysis:
         result["transform"] = {"matrix": analysis["matrix"], "matrixOrder": "column-major", "up": analysis["up"], "method": analysis["orientation"]["method"], "rotationApplied": analysis["orientation"]["rotationApplied"]}
         result["processing"]["orientation"] = analysis["orientation"]
