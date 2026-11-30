@@ -334,7 +334,10 @@ class Masking(unittest.TestCase):
 
         review = {}
         Looks([]).mask_array(noisy(), review=review)
-        self.assertEqual(review, {"weakExcluded": 0, "largeBelowCertain": 2})
+        # The counts as before. The review also carries the boxes it is built from (`filled`, `flagged`) for the mask
+        # review set; this fake reports no boxes, so they are empty.
+        self.assertEqual({key: review[key] for key in ("weakExcluded", "largeBelowCertain")}, {"weakExcluded": 0, "largeBelowCertain": 2})
+        self.assertEqual((review["filled"], review["flagged"]), ([], []))
 
     def test_a_face_that_only_overlaps_an_exclude_box_is_still_masked(self):
         # Centre outside, or less than half of the face inside, so a person beside a painted head is not swallowed.
@@ -573,7 +576,9 @@ class JobPath(unittest.TestCase):
                 Image.fromarray(noisy(320, 240)).save(root / name, "JPEG")
             review = []
             fm.mask_frame_sequence(Flags(), root, names, review=review)
-            self.assertEqual(review, [{"weakExcluded": 0, "largeBelowCertain": 2}] * 2)
+            # The counts as before; each frame's `filled` (its own regions plus the neighbour check's) is added for the review set.
+            self.assertEqual([{key: item[key] for key in ("weakExcluded", "largeBelowCertain")} for item in review], [{"weakExcluded": 0, "largeBelowCertain": 2}] * 2)
+            self.assertEqual([item["filled"] for item in review], [[], []])
         self.assertIsNone(fm.masking_provenance({"photos": None, "video": None, "version": None}))
 
     def test_mask_files_masks_in_place_and_keeps_the_dataset_dimensions(self):

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiError } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
-import { DAILY_CAP_REMINDER_MS, DEFAULT_LEASE_RENEW_MS, LIGHTWEIGHT_MAX_BYTES, ManagedRequesterBridge, isRequesterDailyCapRefusal, workerCancelPrepare, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome } from '../src/compute/managedRequesterBridge.js';
+import { DAILY_CAP_REMINDER_MS, DEFAULT_LEASE_RENEW_MS, LIGHTWEIGHT_MAX_BYTES, ManagedRequesterBridge, isComputeActiveRefusal, isRequesterDailyCapRefusal, workerCancelPrepare, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome } from '../src/compute/managedRequesterBridge.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
 import { PROVIDER_CLEANUP_SCHEMA, cleanupAttestationMessage, type ProviderCleanupPayload } from '../src/compute/providerCleanupAttestation.js';
 
@@ -396,6 +396,92 @@ describe('managed requester bridge', () => {
       expect(isRequesterDailyCapRefusal(capRefusal())).toBe(true);
       expect(isRequesterDailyCapRefusal(new KubusApiError('x', 429, { success: false, errorCode: 'COMPUTE_RATE_LIMITED', errorId: 'e1' }))).toBe(true);
       expect(capLogs()).toHaveLength(0);
+    });
+  });
+
+  describe('an active provider job of the attempt', () => {
+    // The live body of a refused job step: the bridge router answers { success: false, code } for each typed error.
+    const activeRefusal = () => new KubusApiError('Provider job still active', 409, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE' });
+    const debugLogs = () => (logger as unknown as { debug: ReturnType<typeof vi.fn> }).debug.mock.calls
+      .filter(([fields]) => (fields as { code?: string }).code === 'managed_requester_compute_active');
+    const tickFailures = () => warned().mock.calls.filter(([fields]) => (fields as { code?: string }).code === 'managed_requester_tick_failed');
+    const stateOnDisk = async () => JSON.parse(await fs.readFile(path.join(root(), 'state.json'), 'utf8')) as Record<string, any>;
+    /**
+     * Makes the next `count` calls of one action that `when` accepts fail with `error`, and answers every other call as the bridge
+     * does. A refused call is recorded the way a served one is, so the actions list shows each attempt the Node made.
+     */
+    function refuseSteps(api: ReturnType<typeof makeBridge>['api'], action: string, error: () => Error, count = Infinity, when: (body: Record<string, unknown>) => boolean = () => true) {
+      const original = api.reconstructionCall.getMockImplementation()!;
+      let left = count;
+      api.reconstructionCall.mockImplementation(async (id: string, name: string, body: Record<string, unknown>) => {
+        if (name === action && left > 0 && when(body)) { left -= 1; calls.push({ action: name, body }); throw error(); }
+        return original(id, name, body);
+      });
+    }
+    beforeEach(() => {
+      warned().mockClear();
+      (logger as unknown as { debug: ReturnType<typeof vi.fn> }).debug.mockClear();
+    });
+
+    test('a compute-job refused for an active job ends each pass quietly, reports no failure, and the next pass asks again with the kept input', async () => {
+      const { bridge, api, transport } = makeBridge();
+      refuseSteps(api, 'compute-job', activeRefusal);
+      await expect(bridge.advance(nodeId, attempt())).resolves.toBeUndefined();
+      await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }))).resolves.toBeUndefined();
+      expect(calls.filter(call => call.action === 'compute-job').map(call => call.body.inputCid)).toEqual(['bafyinput1', 'bafyinput1']);
+      // No job holds the input after a refusal, so the same ciphertext is kept and nothing is encrypted again.
+      expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
+      expect(actions()).not.toContain('failure');
+      expect(actions()).not.toContain('cleanup');
+      expect(warned()).not.toHaveBeenCalled();
+      expect(debugLogs()).toHaveLength(2);
+      expect(debugLogs()[0]?.[0]).toEqual({ code: 'managed_requester_compute_active', reconstructionId, status: 409, backendCode: 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE' });
+    });
+
+    test('a tick that meets the refusal is not a failed tick', async () => {
+      const { bridge, api } = makeBridge();
+      refuseSteps(api, 'compute-job', activeRefusal);
+      api.claimReconstruction.mockResolvedValueOnce(attempt());
+      await expect(bridge.tick()).resolves.toBeUndefined();
+      expect(actions()).toContain('compute-job');
+      expect(tickFailures()).toHaveLength(0);
+    });
+
+    test('a pass after the job has ended sends the kept input, and the input is no longer pending', async () => {
+      const { bridge, api } = makeBridge();
+      refuseSteps(api, 'compute-job', activeRefusal, 1);
+      await bridge.advance(nodeId, attempt());
+      expect((await stateOnDisk()).pendingInput).toMatchObject({ inputCid: 'bafyinput1' });
+      await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
+      expect(calls.filter(call => call.action === 'compute-job')).toHaveLength(2);
+      expect((await stateOnDisk()).pendingInput).toBeUndefined();
+      expect(debugLogs()).toHaveLength(1);
+    });
+
+    test('a waiting report refused for an active job ends the pass quietly when no provider is eligible', async () => {
+      const { bridge, api } = makeBridge();
+      providers = [];
+      refuseSteps(api, 'progress', activeRefusal, Infinity, body => body.state === 'waiting_for_node');
+      await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }))).resolves.toBeUndefined();
+      expect(calls.filter(call => call.action === 'progress' && call.body.state === 'waiting_for_node')).toHaveLength(1);
+      expect(actions()).not.toContain('failure');
+      expect(tickFailures()).toHaveLength(0);
+      expect(debugLogs()).toHaveLength(1);
+    });
+
+    test('any other refusal of the same step still reaches the tick as an error', async () => {
+      const { bridge, api } = makeBridge();
+      refuseSteps(api, 'compute-job', () => new KubusApiError('Mask review required', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_REQUIRED' }));
+      await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('Mask review required');
+      expect(debugLogs()).toHaveLength(0);
+    });
+
+    test('only a 409 carrying the active-job code is the refusal, in either body shape', () => {
+      expect(isComputeActiveRefusal(activeRefusal())).toBe(true);
+      expect(isComputeActiveRefusal(new KubusApiError('x', 409, { success: false, errorCode: 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE', errorId: 'e1' }))).toBe(true);
+      expect(isComputeActiveRefusal(new KubusApiError('x', 500, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE' }))).toBe(false);
+      expect(isComputeActiveRefusal(new KubusApiError('x', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_REQUIRED' }))).toBe(false);
+      expect(isComputeActiveRefusal(new Error('SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE'))).toBe(false);
     });
   });
 
@@ -850,6 +936,8 @@ describe('encrypted input reuse', () => {
     }
     /** The job the backend created from the first input, as the Node sees it when it asks. */
     const bound = (cid = 'bafyinput1') => ({ ...job('MATCHED' as never, providerA), inputCid: cid }) as RemoteComputeJob;
+    // The backend's no-job answer for an attempt with no job bound. An unreviewed attempt reads any 404 on its job as no job; the typed
+    // answers that a reviewed attempt needs are tested with the reviewed route.
     const notFound = () => new KubusApiError('no job', 404, { success: false });
 
     test('a provider change does not unpin the input of a job the backend already created, and the same job is bound', async () => {
@@ -874,6 +962,20 @@ describe('encrypted input reuse', () => {
       providers = [providerOf(providerB, 'key-b')];
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
       expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
+      expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+    });
+
+    test('a 404 with no typed code on the job read of an unreviewed attempt means no job, so the input is released as it always was', async () => {
+      // An unreviewed attempt keeps the reading it has always had: any 404 on its job is no job. The typed-only reading belongs to the
+      // reviewed route, and the reviewed route's test is in the mask review suite.
+      const { bridge, api, transport, remote } = makeBridge();
+      failJobCalls(api, 1);
+      await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
+      api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
+      providers = [providerOf(providerB, 'key-b')];
+      await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
+      expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
+      expect(transport.encryptCapture).toHaveBeenCalledTimes(2);
       expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
     });
 
@@ -1034,6 +1136,20 @@ describe('encrypted input reuse', () => {
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node', cancelRequested: true }));
+      expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
+      expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
+      expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'complete' });
+      expect(await pending()).toBeUndefined();
+    });
+
+    test('cancelled, with an untyped 404 on the job read of an unreviewed attempt: no job, so the stored input is released', async () => {
+      // The cancel and the cleanup both read the job; an unreviewed attempt reads the untyped 404 as no job in each, as it always has.
+      const { bridge, api, remote } = makeBridge();
+      failJobCalls(api, 1);
+      await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
+      api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
+      await bridge.advance(nodeId, attempt({ state: 'waiting_for_node', cancelRequested: true }));
+      expect(actions()).not.toContain('compute-job/cancel');
       expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
       expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
       expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'complete' });
@@ -1662,6 +1778,62 @@ describe('retention purge', () => {
     const purged = await bridge.purgeExpired(nodeId);
     expect(purged).toEqual(ids);
     expect(api.ackReconstructionRetention.mock.calls.map(call => call[1].length)).toEqual([100, 20]);
+  });
+});
+
+describe('the retention pass in a tick', () => {
+  const retentionLogs = () => warned().mock.calls.filter(call => (call[0] as { code?: string })?.code === 'managed_requester_retention_pass_failed');
+
+  beforeEach(() => { warned().mockClear(); });
+
+  test('a retention listing that fails is logged, and the claim still runs on the same pass', async () => {
+    const { bridge, api, prepareFn } = makeBridge();
+    api.reconstructionRetention.mockRejectedValueOnce(new KubusApiError('unavailable', 503, { success: false }));
+    api.claimReconstruction.mockResolvedValueOnce(attempt());
+    await expect(bridge.tick()).resolves.toBeUndefined();
+    expect(retentionLogs()).toHaveLength(1);
+    expect(api.claimReconstruction).toHaveBeenCalledWith(nodeId);
+    // The claimed attempt is served on that same pass, so a failing listing costs the Node no claim.
+    expect(prepareFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('the attestation scan and the sweep that run before the claim cannot stop it either', async () => {
+    const { bridge, api, prepareFn } = makeBridge();
+    vi.spyOn(bridge, 'collectAttestations').mockRejectedValueOnce(new Error('scan broke'));
+    vi.spyOn(bridge, 'sweep').mockRejectedValueOnce(new Error('sweep broke'));
+    api.claimReconstruction.mockResolvedValueOnce(attempt());
+    await expect(bridge.tick()).resolves.toBeUndefined();
+    expect(api.claimReconstruction).toHaveBeenCalledWith(nodeId);
+    expect(prepareFn).toHaveBeenCalledTimes(1);
+  });
+
+  test('a retention answer without a purge list is logged the same way, and the claim still runs', async () => {
+    const { bridge, api } = makeBridge();
+    api.reconstructionRetention.mockResolvedValueOnce({} as { purge: string[] });
+    await expect(bridge.tick()).resolves.toBeUndefined();
+    expect(retentionLogs()).toHaveLength(1);
+    expect(api.claimReconstruction).toHaveBeenCalledWith(nodeId);
+  });
+
+  test('a listing that keeps failing is asked again after ten minutes, not on every tick', async () => {
+    const { bridge, api } = makeBridge();
+    api.reconstructionRetention.mockRejectedValue(new KubusApiError('unavailable', 503, { success: false }));
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(start);
+      await bridge.tick();
+      clock.mockReturnValue(start + 15_000);
+      await bridge.tick();
+      clock.mockReturnValue(start + 10 * 60_000);
+      await bridge.tick();
+      expect(api.reconstructionRetention).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(start + 10 * 60_000 + 1);
+      await bridge.tick();
+      expect(api.reconstructionRetention).toHaveBeenCalledTimes(2);
+      // Every tick still claimed, whatever the listing did.
+      expect(api.claimReconstruction).toHaveBeenCalledTimes(4);
+    } finally { clock.mockRestore(); }
   });
 });
 
