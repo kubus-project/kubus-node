@@ -62,7 +62,6 @@ try {
 }
 console.log(`npm package contract passed: ${tarball}`);
 
-
 function argument(name) { const index = process.argv.indexOf(name); return index >= 0 ? process.argv[index + 1] : undefined; }
 function tarPath(file) { return relative(process.cwd(), file).replaceAll('\\', '/'); }
 function writePackageJson(directory) {
