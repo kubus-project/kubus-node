@@ -19,7 +19,7 @@ const output = resolve(options.output ?? join(root, 'release', 'npm'));
 const stage = join(output, 'package');
 await rm(output, { recursive: true, force: true });
 await mkdir(join(stage, 'runtime'), { recursive: true });
-for (const entry of ['dist', 'README.md', 'LICENSE', 'version.json', 'package.json']) await cp(join(root, entry), join(stage, entry), { recursive: true });
+for (const entry of ['dist', 'README.md', 'LICENSE', 'version.json', 'package.json', 'package-lock.json']) await cp(join(root, entry), join(stage, entry), { recursive: true });
 const compose = (await readFile(join(root, 'docker-compose.release.template.yml'), 'utf8'))
   .replaceAll('__KUBUS_NODE_IMAGE__', nodeImage)
   .replaceAll('__KUBUS_SPATIAL_WORKER_IMAGE__', workerImage);
@@ -32,6 +32,12 @@ await writeFile(join(stage, 'runtime', 'release-manifest.json'), `${JSON.stringi
   workerImage,
   compose,
 }), null, 2)}\n`);
+const installed = npm(['ci', '--omit=dev'], stage);
+if (installed.status !== 0) throw new Error(installed.error?.message || installed.stderr || installed.stdout);
+const stagedPackagePath = join(stage, 'package.json');
+const stagedPackage = JSON.parse(await readFile(stagedPackagePath, 'utf8'));
+stagedPackage.bundleDependencies = ['socket.io-client'];
+await writeFile(stagedPackagePath, `${JSON.stringify(stagedPackage, null, 2)}\n`, 'utf8');
 const packed = npm(['pack', '--json'], stage);
 if (packed.status !== 0) throw new Error(packed.error?.message || packed.stderr || packed.stdout);
 const [result] = JSON.parse(packed.stdout);
