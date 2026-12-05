@@ -428,7 +428,7 @@ def run_reconstruction(request: ProcessRequest):
             raise WorkerError("mask_review_invalid", "A mask review needs face masking of the photos or the video", 422)
         review_dir = output / "review" if collecting else None
         if review_dir is not None:
-        begin_review_hold(request.jobId, review_dir)  # recorded before the first review artifact is written
+            begin_review_hold(request.jobId, review_dir)  # recorded before the first review artifact is written
         try:
             result = prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video, review_dir=review_dir)
         except BaseException:

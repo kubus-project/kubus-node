@@ -3,7 +3,7 @@
 Stage A is `source_set` with `input.maskReview: "collect"`. Beside the masked dataset it keeps a private review set in
 the job's output directory:
 
-    review/thumb/<name>.jpg            every image with all reported regions blurred, long side 1024
+    review/thumb/<name>.jpg            every image with all reported regions blurred, long side at most 1024
     review/review.json                 image dimensions, region count and position, and the exact blurred artifact list
 
 No original, face crop or unblurred thumbnail is written to the review set. Stage B copies only the already blurred
@@ -173,9 +173,23 @@ def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path) 
     """Write the blurred review thumbnail from the already blurred dataset image."""
     from PIL import Image
 
-    with Image.open(masked_path) as opened:
-        masked = opened.convert("RGB")
-    _save_private(_resized(masked, THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", THUMB_QUALITY)
+    target = root / "thumb" / f"{name}.jpg"
+    try:
+        with Image.open(masked_path) as opened:
+            masked = opened.convert("RGB")
+        _save_private(_resized(masked, THUMB_LONG_SIDE), target, THUMB_QUALITY)
+    except OSError as error:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            raise WorkerError("mask_review_write_failed", "An incomplete blurred review thumbnail could not be removed", 500) from cleanup_error
+        raise WorkerError("mask_review_write_failed", "The blurred review thumbnail could not be written", 500) from error
+    except Exception:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            raise WorkerError("mask_review_write_failed", "An incomplete blurred review thumbnail could not be removed", 500) from cleanup_error
+        raise
 
 
 # ---- the review sets a collect keeps on this host until the Node takes them -------------------------------------

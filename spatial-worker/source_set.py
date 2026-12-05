@@ -153,18 +153,28 @@ def prepare_source_set(
                 _drop_photo(images / name)
                 entry["reason"] = "unreadable"
                 continue
+            if review is not None:
+                # Boxes are fractions of the upright photo as it was decoded (before the downscale).
+                regions = region_fractions(facts["maskReview"].get("filled", []), facts["maskReview"].get("flagged", []),
+                                           facts["sourceWidth"], facts["sourceHeight"])
+                try:
+                    write_derivatives(review.root, pathlib.Path(name).stem, images / name)
+                except WorkerError:
+                    _drop_photo(images / name)
+                    raise
+                except Exception:
+                    # A photo-specific encoder failure makes this review copy unusable; the writer removes its partial
+                    # file, and the source is omitted without leaving a thumbnail that the manifest cannot authorize.
+                    _drop_photo(images / name)
+                    entry["reason"] = "unreadable"
+                    continue
+                review.add(pathlib.Path(name).stem, input_path=entry["input"], kind="photo",
+                           width=facts["width"], height=facts["height"], regions=regions)
             entry["names"].append(name)
             photo_names.append(name)
             photo_regions.append(facts["maskedRegions"])
             photo_review.append(facts["maskReview"])
             photo_positions.append(position)
-            if review is not None:
-                # Boxes are fractions of the upright photo as it was decoded (before the downscale).
-                regions = region_fractions(facts["maskReview"].get("filled", []), facts["maskReview"].get("flagged", []),
-                                           facts["sourceWidth"], facts["sourceHeight"])
-                review.add(pathlib.Path(name).stem, input_path=entry["input"], kind="photo",
-                           width=facts["width"], height=facts["height"], regions=regions)
-                write_derivatives(review.root, pathlib.Path(name).stem, images / name)
         if photo_names:
             groups.append((photo_names, False))
 
