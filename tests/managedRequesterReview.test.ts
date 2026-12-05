@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
 import { ManagedRequesterBridge, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
-import { canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
+import { backendReviewManifest, canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewFileRefusal, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
 import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
 
@@ -31,27 +31,26 @@ const logger = { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } 
 const providerKey = crypto.generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
 const BINDING = 'c'.repeat(64);
 
-/** What the manifest of the fixture set says: one photo with one masked region, so three uploads are expected. */
+/** What the manifest of the blurred-only fixture says: one blurred thumbnail is expected. */
 const EXPECTED_UPLOADS = [
   { kind: 'thumb', name: 'photo_00000' },
-  { kind: 'original', name: 'photo_00000' },
-  { kind: 'crop', name: 'photo_00000.0' },
 ];
-const UNMASKED_FULL = 'UNMASKED FULL RESOLUTION';
 const FIXTURE_FILES: Record<string, string> = {
-  'review/original/photo_00000.jpg': UNMASKED_FULL,
-  'review/thumb/photo_00000.jpg': 'thumb, masked',
-  'review/thumb-original/photo_00000.jpg': 'thumb, unmasked source',
-  'review/crop/photo_00000.0.jpg': 'crop, unmasked',
+  'review/thumb/photo_00000.jpg': 'thumb, blurred',
 };
-/** The review set's files as stage A writes them; `missingCrop` leaves out the one crop the manifest names. */
+/** The review set's files as stage A writes them; `missingThumb` leaves out its blurred thumbnail. */
 function reviewFiles(): Record<string, string> {
-  const files = worker.missingCrop ? Object.fromEntries(Object.entries(FIXTURE_FILES).filter(([relative]) => relative !== 'review/crop/photo_00000.0.jpg')) : FIXTURE_FILES;
+  const files = worker.missingThumb ? {} : FIXTURE_FILES;
   // A thumbnail one byte over the backend's 1 MiB image limit.
-  return worker.oversizeThumb ? { ...files, 'review/thumb/photo_00000.jpg': 'x'.repeat(1024 * 1024 + 1) } : files;
+  return {
+    ...files,
+    ...(worker.oversizeThumb ? { 'review/thumb/photo_00000.jpg': 'x'.repeat(1024 * 1024 + 1) } : {}),
+    ...(worker.unexpectedReviewFile ? { 'review/crop/photo_00000.0.jpg': 'legacy unblurred crop' } : {}),
+  };
 }
 const manifestFixture = () => ({
-  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/14',
+  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/16', artifactPolicy: 'blurred-only/1',
+  artifacts: [{ kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' }],
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
   images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });
@@ -67,6 +66,7 @@ const manyImagesFixture = () => {
   manifest.images = Array.from({ length: 1201 }, (_, index) => ({
     name: `photo_${String(index).padStart(5, '0')}`, input: `photos/IMG_${index}.jpg`, kind: 'photo', width: 1600, height: 1200, regions: [],
   }));
+  manifest.artifacts = manifest.images.map(image => ({ kind: 'thumb', name: image.name, relative: `thumb/${image.name}.jpg` }));
   return manifest;
 };
 const decisionsFixture = () => ({ images: { photo_00000: { exclude: false, regions: { 0: 'show' } } } });
@@ -83,7 +83,7 @@ let putCount: number;
 let failPutAt: number | null;
 let failNextApplied: boolean;
 let providers: Array<{ nodeId: string; encryptionPublicKey: string; privateOutputProtocol: string | null; spatialOutputProtocol?: string | null }>;
-let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingCrop: boolean; noPointCloud: boolean; manyRegions: boolean; manyImages: boolean; oversizeThumb: boolean; oversizeManifest: boolean; sharedRecord: boolean };
+let worker: { flaggedStageA: boolean; flaggedStageB: boolean; wrongRecordDigest: boolean; unsupported: boolean; invalidReviewSet: boolean; unverifiedStageA: boolean; missingThumb: boolean; unexpectedReviewFile: boolean; noPointCloud: boolean; manyRegions: boolean; manyImages: boolean; oversizeThumb: boolean; oversizeManifest: boolean; sharedRecord: boolean };
 /** The literal files the worker and the Node share (tests/fixtures/mask-review), read the same way by both suites. */
 const sharedFixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mask-review');
 const sharedFixture = async <T>(name: string): Promise<T> => JSON.parse(await fs.readFile(path.join(sharedFixtures, name), 'utf8')) as T;
@@ -98,8 +98,9 @@ let cancelOnStage: string | null;
 let cancelNow: boolean;
 let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
 let failures: string[];
-/** How many `ready` calls the backend refuses as incomplete, naming a crop it lacks, before it accepts them. */
+/** How many `ready` calls the backend refuses as incomplete, naming a blurred thumbnail it lacks, before it accepts them. */
 let readyRefusals: number;
+let readyMissing: { kind: string; name: string };
 /** Whether the backend refuses the manifest as too large (422). */
 let refuseManifest: boolean;
 /** How many failure reports the backend refuses (422, as for a code its failure route does not take) before it accepts one. */
@@ -156,7 +157,7 @@ function reviewRoute(action: string, body: Record<string, unknown>): unknown {
     if (review.state === 'awaiting') return { state: 'awaiting' };
     if (readyRefusals > 0) {
       readyRefusals -= 1;
-      throw new KubusApiError('incomplete', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_INCOMPLETE', missing: [{ kind: 'crop', name: 'photo_00000.0' }] });
+      throw new KubusApiError('incomplete', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_INCOMPLETE', missing: [readyMissing] });
     }
     const lacking = missingUploads();
     if (lacking.length) throw new KubusApiError('incomplete', 409, { success: false, code: 'SPATIAL_MASK_REVIEW_INCOMPLETE', missing: lacking });
@@ -344,12 +345,13 @@ beforeEach(async () => {
   failNextApplied = false;
   failures = [];
   readyRefusals = 0;
+  readyMissing = { kind: 'thumb', name: 'photo_00000' };
   refuseManifest = false;
   refuseFailures = 0;
   supersessions = 0;
   review = { state: null, digest: null, images: new Map() };
   providers = [{ nodeId: providerA, encryptionPublicKey: 'key', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingCrop: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false, sharedRecord: false };
+  worker = { flaggedStageA: false, flaggedStageB: false, wrongRecordDigest: false, unsupported: false, invalidReviewSet: false, unverifiedStageA: false, missingThumb: false, unexpectedReviewFile: false, noPointCloud: false, manyRegions: false, manyImages: false, oversizeThumb: false, oversizeManifest: false, sharedRecord: false };
   refuseRoute = null;
   cancelOnStage = null;
   cancelNow = false;
@@ -366,9 +368,11 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
     expect(review.state).toBe('awaiting');
     expect(actions()).toEqual(expect.arrayContaining(['mask-review', 'mask-review/ready']));
-    // Every expected image was sent, the unmasked full-resolution originals never were, and nothing was kept as a capture yet.
+    // Only the blurred thumbnail is sent, and nothing is kept as a capture yet.
     expect(puts.map(put => `${put.kind}/${put.name}`).sort()).toEqual(EXPECTED_UPLOADS.map(item => `${item.kind}/${item.name}`).sort());
-    expect(puts.some(put => put.bytes.toString() === UNMASKED_FULL)).toBe(false);
+    expect(puts.every(put => put.kind === 'thumb')).toBe(true);
+    expect(calls.find(call => call.action === 'mask-review')!.body.manifest).not.toHaveProperty('artifactPolicy');
+    expect(calls.find(call => call.action === 'mask-review')!.body.manifest).not.toHaveProperty('artifacts');
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
     expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
     expect(api.getMaskReview).not.toHaveBeenCalled();
@@ -379,8 +383,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     await bridge.advance(nodeId, reviewAttempt());
     expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'apply' }]);
     expect(runs[1]!.apply).toEqual(applyDocument(canonicalSha256(decisionsFixture()), decisionsFixture().images));
-    // Stage B saw the stage A dataset, the review set with its unmasked originals, and the apply file.
-    expect(runs[1]!.seen).toEqual(expect.arrayContaining(['apply.json', 'dataset/prepared.json', 'review/review.json', 'review/original/photo_00000.jpg']));
+    // Stage B saw stage A's blurred dataset, the blurred thumbnail and the apply file.
+    expect(runs[1]!.seen).toEqual(expect.arrayContaining(['apply.json', 'dataset/prepared.json', 'review/review.json', 'review/thumb/photo_00000.jpg']));
+    expect(runs[1]!.seen.some(file => /(?:^|\/)(?:original|crop|thumb-original)(?:\/|$)/.test(file))).toBe(false);
     // The backend hears that the decisions are applied before the attempt is matched to a provider.
     expect(actions().indexOf('mask-review/applied')).toBeGreaterThan(-1);
     expect(actions().indexOf('mask-review/applied')).toBeLessThan(actions().indexOf('compute-job'));
@@ -414,11 +419,11 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a restart after stage A resumes at the upload, without running stage A again', async () => {
     const first = makeHarness();
-    failPutAt = 2;
+    failPutAt = 1;
     await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('connection reset');
     expect(runs).toHaveLength(1);
-    // The second image went wrong: the first one is with the backend, the attempt is still `collected` here.
-    expect(review.images.size).toBe(1);
+    // The only blurred thumbnail upload failed: the backend has none, and the attempt is still `collected` here.
+    expect(review.images.size).toBe(0);
     const second = makeHarness();
     await second.bridge.advance(nodeId, reviewAttempt());
     expect(runs).toHaveLength(1);
@@ -583,7 +588,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     await bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture(), 'a'.repeat(64));
     // A mismatch is terminal: a retry would read the same decisions. The attempt is reported as failed rather than thrown
-    // on every pass, and the unmasked originals go with the rest of the review.
+    // on every pass, and its blurred review set is released with the attempt.
     await bridge.advance(nodeId, reviewAttempt());
     expect(runs).toHaveLength(1);
     expect(failures).toEqual(['mask_review_failed']);
@@ -665,19 +670,19 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('a ready call refused as incomplete is answered with the file it names, and ready is tried again', async () => {
+  test('a ready call refused as incomplete is answered with the blurred thumbnail it names, and ready is tried again', async () => {
     const { bridge } = makeHarness();
     readyRefusals = 1;
     await bridge.advance(nodeId, reviewAttempt());
     expect(review.state).toBe('awaiting');
     expect(calls.filter(call => call.action === 'mask-review/ready')).toHaveLength(2);
-    // The one crop the refusal named was sent a second time; nothing else was.
-    expect(puts.filter(put => put.kind === 'crop')).toHaveLength(2);
+    // The blurred thumbnail named by the refusal was sent a second time.
+    expect(puts.filter(put => put.kind === 'thumb')).toHaveLength(2);
     expect(puts).toHaveLength(EXPECTED_UPLOADS.length + 1);
     expect(failures).toEqual([]);
   });
 
-  test('a ready call still incomplete after its files were sent twice fails the attempt, with its review files removed', async () => {
+  test('a ready call still incomplete after its blurred thumbnail was sent twice fails the attempt', async () => {
     const { bridge } = makeHarness();
     readyRefusals = 99;
     await bridge.advance(nodeId, reviewAttempt());
@@ -685,6 +690,49 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.filter(call => call.action === 'mask-review/ready')).toHaveLength(3);
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
+  });
+
+  test('a backend request for an unblurred crop fails with a typed refusal and the Node never uploads it', async () => {
+    const warn = (logger as unknown as { warn: ReturnType<typeof vi.fn> }).warn;
+    warn.mockClear();
+    const { bridge, api } = makeHarness();
+    readyRefusals = 1;
+    readyMissing = { kind: 'crop', name: 'photo_00000.0' };
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(api.putMaskReviewImage).toHaveBeenCalledTimes(1);
+    expect(puts.map(item => item.kind)).toEqual(['thumb']);
+    expect(failures).toEqual(['mask_review_failed']);
+    expect(warn.mock.calls.some(([fields]) => (fields as { reason?: string })?.reason === 'mask_review_backend_requires_unblurred_files')).toBe(true);
+    expect(await exists(path.join(root(), 'review'))).toBe(false);
+  });
+
+  test('a legacy worker review set with raw folders is refused before posting and kept for cleanup review', async () => {
+    const oldManifest = manifestFixture() as Record<string, unknown>;
+    delete oldManifest.artifactPolicy;
+    delete oldManifest.artifacts;
+    await writeTree(root(), {
+      'review/review.json': JSON.stringify(oldManifest),
+      'review/thumb-original/photo_00000.jpg': 'legacy unblurred thumbnail',
+      'review/crop/photo_00000.0.jpg': 'legacy unblurred crop',
+    });
+    const { bridge, prepare } = makeHarness();
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(prepare).not.toHaveBeenCalled();
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await fs.readFile(path.join(root(), 'review', 'crop', 'photo_00000.0.jpg'), 'utf8')).toBe('legacy unblurred crop');
+    expect(await readRecord()).toMatchObject({ reviewCleanupRequired: 'mask_review_legacy_unblurred_files' });
+  });
+
+  test('an unexpected legacy file emitted with a blurred worker set is quarantined before any upload', async () => {
+    const { bridge, prepare } = makeHarness();
+    worker.unexpectedReviewFile = true;
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(actions()).not.toContain('mask-review');
+    expect(puts).toHaveLength(0);
+    expect(await exists(path.join(root(), 'prepare-1', 'review', 'crop', 'photo_00000.0.jpg'))).toBe(true);
+    expect(await readRecord()).toMatchObject({ reviewCleanupRequired: 'mask_review_legacy_unblurred_files' });
   });
 
   test('a cancel that arrives during the last upload stops the pass before ready is called', async () => {
@@ -752,19 +800,27 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   test.each([
     'review/review.json',
     'review/thumb/photo_00000.jpg',
-    'review/thumb-original/photo_00000.jpg',
-    'review/crop/photo_00000.0.jpg',
-    'review/original/photo_00000.jpg',
     'stage-a/dataset/prepared.json',
     'stage-a/dataset/transforms.json',
     'stage-a/dataset/images/photo_00000.jpg',
     'stage-a/dataset/sparse_pc.ply',
-  ])('a lost %s is made again on the next pass, and the attempt is not failed', async relative => {
+  ])('a lost %s is either safely made again or quarantined without upload', async relative => {
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
     await fs.rm(path.join(root(), ...relative.split('/')), { force: true });
     const second = makeHarness();
     await second.bridge.advance(nodeId, reviewAttempt());
+    if (relative === 'review/review.json') {
+      // Without its own manifest, a held set cannot prove its artifact policy. Quarantine it locally, with no retry or upload.
+      expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }]);
+      expect(failures).toEqual([]);
+      expect(review.state).toBe('awaiting');
+      expect(puts).toHaveLength(EXPECTED_UPLOADS.length);
+      expect((await readRecord()).reviewCleanupRequired).toBe('mask_review_manifest_invalid');
+      expect(await exists(path.join(root(), 'review', 'thumb', 'photo_00000.jpg'))).toBe(true);
+      expect(actions().filter(action => action === 'mask-review')).toHaveLength(1);
+      return;
+    }
     expect(runs.map(run => run.review)).toEqual([{ kind: 'collect' }, { kind: 'collect' }]);
     expect(failures).toEqual([]);
     expect(review.state).toBe('awaiting');
@@ -887,8 +943,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a review the backend answers closed to the manifest is released after stage A, with nothing uploaded', async () => {
     // The claim showed the review open, so stage A runs; the backend has closed the review by the time the manifest is posted.
-    // Defensive: the manifest route answers the stored state, which is never `closed` (only an attempt view reads it that way).
-    review = { state: 'closed', digest: canonicalSha256(manifestFixture()), images: new Map() };
+    // The backend answers a matching posted manifest with its already closed state.
+    const backendManifest = backendReviewManifest(validateReviewManifest(manifestFixture()));
+    review = { state: 'closed', digest: canonicalSha256(backendManifest), images: new Map() };
     await makeHarness().bridge.advance(nodeId, reviewAttempt({ maskReview: { required: true, state: 'awaiting' } }));
     expect(runs).toHaveLength(1);
     expect(puts).toHaveLength(0);
@@ -902,8 +959,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   test.each<[string, 'put' | 'ready' | 'applied', number, string, string]>([
     ['an image the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_IMAGE_TOO_LARGE', 'mask_review_too_large'],
     ['the review set the backend refuses as too large (413)', 'put', 413, 'SPATIAL_MASK_REVIEW_TOO_LARGE', 'mask_review_too_large'],
-    // The backend refuses an unmasked original or crop over its limit: a size over 320 px or 256 px, or a body over 96 KiB or 64 KiB. The attempt says so, once, and nothing is retried.
-    ['an unmasked picture the backend refuses as larger than the worker may make (422)', 'put', 422, 'SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE', 'mask_review_unsupported'],
+    // A blurred thumbnail over the backend's limit is terminal and is never retried.
+    ['a blurred thumbnail the backend refuses as too large (422)', 'put', 422, 'SPATIAL_MASK_REVIEW_IMAGE_OVERSIZE', 'mask_review_unsupported'],
     ['an image of a review the backend no longer has (404)', 'put', 404, 'SPATIAL_MASK_REVIEW_NOT_FOUND', 'mask_review_failed'],
     ['a ready call the backend refuses in its state (409)', 'ready', 409, 'SPATIAL_MASK_REVIEW_STATE_INVALID', 'mask_review_failed'],
     ['an applied call the backend refuses for its digest (409)', 'applied', 409, 'SPATIAL_MASK_REVIEW_DECISIONS_MISMATCH', 'mask_review_failed'],
@@ -1115,7 +1172,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('an unparked attempt holding a review set that nobody advances is swept after two hours, not after six hours', async () => {
     // The backend fails an attempt an hour after its lease lapses and never hands it out again, so the sweep is what releases
-    // the unmasked originals. The window is that hour plus the lease, not the six hours of an ordinary attempt. (A parked review is
+    // the blurred review set. The window is that hour plus the lease, not the six hours of an ordinary attempt. (A parked review is
     // not on this window at all: see the parked tests.)
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -1159,13 +1216,13 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a stage A run that stopped before its review set moved keeps the set on the review window, not for six hours', async () => {
-    // Stage A writes the unmasked originals into its work directory before the record names the set. A Node that stops inside
+    // Stage A writes review output into its work directory before the record names the set. A Node that stops inside
     // that run has only the directory to go by, so the directory alone must hold the set on the shorter window.
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const first = makeHarness();
       first.prepare.mockImplementationOnce(async input => {
-        await writeTree(input.outputDirectory, { 'review/original/photo_00000.jpg': UNMASKED_FULL });
+        await writeTree(input.outputDirectory, { 'review/original/photo_00000.jpg': 'legacy unblurred source bytes' });
         throw new Error('worker_lost');
       });
       await expect(first.bridge.advance(nodeId, reviewAttempt())).rejects.toThrow('worker_lost');
@@ -1594,9 +1651,11 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     const { bridge } = makeHarness();
     worker.invalidReviewSet = true;
     await bridge.advance(nodeId, reviewAttempt());
-    expect(failures).toEqual(['face_masking_failed']);
+    // An unrecognizable manifest is quarantined because the Node cannot establish what files it authorizes.
+    expect(failures).toEqual([]);
     expect(actions()).not.toContain('mask-review');
-    expect(await exists(path.join(root(), 'review'))).toBe(false);
+    expect((await readRecord()).reviewCleanupRequired).toBe('mask_review_manifest_invalid');
+    expect(await exists(path.join(root(), 'prepare-1', 'review', 'review.json'))).toBe(true);
   });
 
   test('a set with more than 64 regions in one image is named as too large, not as masking that did not run, and nothing is sent', async () => {
@@ -1632,9 +1691,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     } finally { fetchMock.mockRestore(); }
   });
 
-  test('a fresh set that lacks a crop its manifest names fails before anything is sent, and stage A is not run again on each pass', async () => {
+  test('a fresh set that lacks a thumbnail its manifest names fails before anything is sent, and stage A is not run again on each pass', async () => {
     const { bridge } = makeHarness();
-    worker.missingCrop = true;
+    worker.missingThumb = true;
     // The pass resolves: a rethrow here would be retried on every pass, each one a full stage A run with the review on disk.
     await bridge.advance(nodeId, reviewAttempt());
     expect(runs).toHaveLength(1);
@@ -1684,7 +1743,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(review.state).toBe('awaiting');
     expect((await fs.stat(path.join(root(), 'review'))).mode & 0o777).toBe(0o700);
     expect((await fs.stat(path.join(root(), 'review', 'review.json'))).mode & 0o777).toBe(0o600);
-    expect((await fs.stat(path.join(root(), 'review', 'original', 'photo_00000.jpg'))).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(path.join(root(), 'review', 'thumb', 'photo_00000.jpg'))).mode & 0o777).toBe(0o600);
     expect((await fs.stat(path.join(root(), 'stage-a'))).mode & 0o777).toBe(0o700);
     expect(warn.mock.calls.filter(([fields]) => (fields as { code?: string })?.code === PRIVATE_MODES_NOT_KEPT)).toEqual([]);
   });
@@ -1707,11 +1766,11 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('a review this Node holds is removed when the attempt goes on without its review, and nothing unmasked survives the plain route', async () => {
+  test('a review this Node holds is removed when the attempt goes on without its review, and its blurred data does not survive the plain route', async () => {
     // Stage A kept a review set while the review was required, and the review was then switched off. The plain route does not use that
-    // set: its unmasked originals, stage A's dataset and the record of the review go before the plain route runs.
+    // set: its blurred thumbnail, stage A's dataset and the record of the review go before the plain route runs.
     await makeHarness().bridge.advance(nodeId, reviewAttempt());
-    expect(await exists(path.join(root(), 'review', 'original', 'photo_00000.jpg'))).toBe(true);
+    expect(await exists(path.join(root(), 'review', 'thumb', 'photo_00000.jpg'))).toBe(true);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(true);
     const { bridge, prepare } = makeHarness();
     await bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
@@ -1926,7 +1985,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     await bridge.advance(nodeId, reviewAttempt());
     decide(decisionsFixture(), 'a'.repeat(64));
     refuseFailures = 1;
-    // The report is refused, so the pass ends with the error; the unmasked originals were removed before the report went out.
+    // The report is refused, so the pass ends with the error; the review data was removed before the report went out.
     await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow();
     expect(await exists(path.join(root(), 'review'))).toBe(false);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
@@ -1957,7 +2016,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a refused failure report for a stage A set that lacks a file leaves the review files removed, and the next pass does not run stage A again', async () => {
     const { bridge } = makeHarness();
-    worker.missingCrop = true;
+    worker.missingThumb = true;
     refuseFailures = 1;
     await expect(bridge.advance(nodeId, reviewAttempt())).rejects.toThrow();
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -2174,6 +2233,7 @@ describe('mask review: the requester side of the worker', () => {
     ['prepared_dataset_invalid', 'mask_review_failed'],
     ['mask_review_write_failed', 'mask_review_failed'],
     ['review_hold_failed', 'mask_review_failed'],
+    ['worker_code_added_in_a_future_release', 'mask_review_failed'],
     ['mask_review_invalid', 'mask_review_invalid'],
     ['mask_review_too_many_regions', 'mask_review_too_large'],
     ['no_usable_inputs', 'no_usable_inputs'],
@@ -2269,10 +2329,10 @@ describe('mask review: the backend calls', () => {
       if (request.method === 'PUT') return new Response(JSON.stringify({ success: true, data: { state: 'collecting' } }));
       return new Response(JSON.stringify({ success: true, data: { state: 'decided', decisionsSha256: 'a'.repeat(64) } }));
     }) as typeof fetch);
-    const bytes = Buffer.from('crop bytes');
+    const bytes = Buffer.from('blurred thumbnail bytes');
     const reviewSet = 'e'.repeat(64);
-    await expect(api.putMaskReviewImage(reconstructionId, 'crop', 'photo_00000.0', bytes, nodeId, reviewSet)).resolves.toEqual({ state: 'collecting' });
-    expect(seen[0]!.url).toBe(`http://backend/api/spatial/reconstruction-bridge/${reconstructionId}/mask-review/images/crop/photo_00000.0?nodeId=${nodeId}`);
+    await expect(api.putMaskReviewImage(reconstructionId, 'thumb', 'photo_00000', bytes, nodeId, reviewSet)).resolves.toEqual({ state: 'collecting' });
+    expect(seen[0]!.url).toBe(`http://backend/api/spatial/reconstruction-bridge/${reconstructionId}/mask-review/images/thumb/photo_00000?nodeId=${nodeId}`);
     expect(seen[0]!.method).toBe('PUT');
     expect(seen[0]!.headers['X-Kubus-Sha256']).toBe(sha(bytes));
     // The set the image belongs to is named on every upload.
@@ -2303,7 +2363,26 @@ describe('mask review: the pure helpers', () => {
     expect(bad(m => { m.images[0]!.regions[0]!.box = [0, 0, 1.5, 1]; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.images[0]!.regions[0]!.kind = 'other' as never; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.schema = 'kubus.mask-review-set/2' as never; })).toThrow('mask_review_manifest_invalid');
-    expect(bad(m => { m.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] })) as never; })).toThrow('mask_review_manifest_invalid');
+    expect(bad(m => { m.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] })) as never; })).toThrow('mask_review_too_large');
+  });
+
+  test('legacy raw artifacts and unknown filenames fail closed, while the backend manifest stays in its current shape', () => {
+    const manifest = validateReviewManifest(manifestFixture());
+    expect(reviewFileRefusal(['review.json', 'thumb/photo_00000.jpg'], manifest)).toBeNull();
+    expect(reviewFileRefusal(['review.json', 'crop/photo_00000.0.jpg'], manifest)).toBe('mask_review_legacy_unblurred_files');
+    expect(reviewFileRefusal(['review.json', 'thumb/other.jpg'], manifest)).toBe('mask_review_file_unknown');
+    expect(reviewFileRefusal(['review.json'], manifest)).toBe('mask_review_file_missing');
+
+    const old = manifestFixture() as Record<string, unknown>;
+    delete old.artifactPolicy;
+    delete old.artifacts;
+    expect(() => validateReviewManifest(old)).toThrow('mask_review_legacy_unblurred_files');
+    const rawArtifact = manifestFixture();
+    rawArtifact.artifacts = [{ kind: 'original', name: 'photo_00000', relative: 'thumb-original/photo_00000.jpg' }] as never;
+    expect(() => validateReviewManifest(rawArtifact)).toThrow('mask_review_legacy_unblurred_files');
+    expect(backendReviewManifest(manifest)).not.toHaveProperty('artifactPolicy');
+    expect(backendReviewManifest(manifest)).not.toHaveProperty('artifacts');
+    expect(backendReviewManifest(manifest).images).toEqual(manifest.images);
   });
 
   test('a manifest the backend would refuse is not accepted: its image count, a frame or photo that breaks its own rules, an input, dimensions or a worker version', () => {
@@ -2322,6 +2401,7 @@ describe('mask review: the pure helpers', () => {
     expect(bad(m => { m.images[0]!.height = 1.5; })).toThrow('mask_review_manifest_invalid');
     const frame = manifestFixture();
     frame.images = [{ name: 'video_00000', input: 'videos/a.mp4', kind: 'frame', seconds: 3.2, width: 1920, height: 1080, regions: [] }] as never;
+    frame.artifacts = [{ kind: 'thumb', name: 'video_00000', relative: 'thumb/video_00000.jpg' }];
     expect(() => validateReviewManifest(frame)).not.toThrow();
     frame.images[0] = { ...frame.images[0]!, seconds: 86401 } as never;
     expect(() => validateReviewManifest(frame)).toThrow('mask_review_manifest_invalid');
@@ -2330,9 +2410,10 @@ describe('mask review: the pure helpers', () => {
   test('a manifest with more than 1,200 images is named as such, and the limit itself is accepted', () => {
     expect(manifestHasTooManyImages(manyImagesFixture())).toBe(true);
     expect(manifestHasTooManyImages(manifestFixture())).toBe(false);
-    expect(() => validateReviewManifest(manyImagesFixture())).toThrow('mask_review_manifest_invalid');
+    expect(() => validateReviewManifest(manyImagesFixture())).toThrow('mask_review_too_large');
     const atLimit = manyImagesFixture();
     atLimit.images = atLimit.images.slice(0, 1200);
+    atLimit.artifacts = atLimit.artifacts.slice(0, 1200);
     expect(manifestHasTooManyImages(atLimit)).toBe(false);
     expect(() => validateReviewManifest(atLimit)).not.toThrow();
   });
@@ -2359,12 +2440,10 @@ describe('mask review: the pure helpers', () => {
     expect(() => validateReviewManifest(atLimit)).not.toThrow();
   });
 
-  test('the expected uploads are a thumbnail per image, the original of each image with a region, and a crop per region', () => {
+  test('the expected uploads contain only a blurred thumbnail per image', () => {
     const manifest = validateReviewManifest(manifestFixture());
     expect(expectedReviewUploads(manifest)).toEqual([
       { kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' },
-      { kind: 'original', name: 'photo_00000', relative: 'thumb-original/photo_00000.jpg' },
-      { kind: 'crop', name: 'photo_00000.0', relative: 'crop/photo_00000.0.jpg' },
     ]);
   });
 });

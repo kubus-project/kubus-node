@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CapabilityRegistry } from '../src/capabilities/registry.js';
 import { CaptureStore } from '../src/captures/captureStore.js';
+import { PINNED_WEIGHTS_SHA256 } from '../src/captures/faceMasking.js';
 import { JobRuntime } from '../src/jobs/jobRuntime.js';
 import { LocalStore } from '../src/state/localStore.js';
 import { MIN_VIEWS_FOR_RECONSTRUCTION } from '../src/spatial/nerfstudioAdapter.js';
@@ -61,7 +62,7 @@ async function runRemoteJob(variants: Array<{ role: string; name: string }>, opt
   const mime = 'application/octet-stream';
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (url.endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', gpu: { available: true, name: 'RTX' }, capabilities: ['spatial.reconstruct'], outputProtocol: 'kubus.spatial-output/2', inputModes: ['frames', 'prepared'] }));
+    if (url.endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', gpu: { available: true, name: 'RTX' }, capabilities: ['spatial.reconstruct'], outputProtocol: 'kubus.spatial-output/2', inputModes: ['frames', 'prepared'], faceMasking: true, faceMaskingPolicy: 'blur-all/1', faceReviewImages: true }));
     if (url.endsWith('/v1/jobs/cancel')) return new Response(JSON.stringify({ ...JSON.parse(String(init?.body)), cleanupProtocol: 1, quiescent: true }));
     if (url.endsWith('/v1/process')) {
       const body = JSON.parse(String(init?.body ?? '{}'));
@@ -69,9 +70,15 @@ async function runRemoteJob(variants: Array<{ role: string; name: string }>, opt
       if (custom) return custom;
       await fs.mkdir(path.join(body.outputDirectory, 'render'), { recursive: true });
       for (const [index, variant] of variants.entries()) await fs.writeFile(path.join(body.outputDirectory, 'render', variant.name), Buffer.alloc(64, index + 1));
+      const maskPhotos = (body.input as { maskFaces?: { photos?: boolean } } | undefined)?.maskFaces?.photos === true;
       return new Response(JSON.stringify({
         variants: variants.map(variant => ({ role: variant.role, path: `render/${variant.name}`, mimeType: mime, format: 'ply', storageClass: 'warm' })),
         processing: { protocol: 'kubus.spatial-job/1', workerVersion: 'kubus-spatial-worker/11', reconstruction: { engine: 'nerfstudio', method: 'splatfacto', iterations: 1000, outputFormat: 'ply' }, lightweight: null },
+        ...(maskPhotos ? { provenance: {
+          kind: 'frames',
+          photos: { usable: MIN_VIEWS_FOR_RECONSTRUCTION },
+          faceMasking: { photos: { ran: true, images: MIN_VIEWS_FOR_RECONSTRUCTION, weightsSha256: PINNED_WEIGHTS_SHA256 } },
+        } } : {}),
       }));
     }
     throw new Error(`unexpected fetch to ${url}`);
@@ -156,7 +163,17 @@ describe('provider output of a managed reconstruction', () => {
   });
 
   it('a user-initiated private-output job on a posed-frames capture keeps its single archive and is sealed', async () => {
-    const { job } = await runRemoteJob([{ role: 'spatial_archive', name: 'reconstruction.ply' }]);
+    const { job } = await runRemoteJob([{ role: 'spatial_archive', name: 'reconstruction.ply' }], {
+      processed: async body => {
+        const dataset = String(body.captureDirectory);
+        const transforms = JSON.parse(await fs.readFile(path.join(dataset, 'transforms.json'), 'utf8')) as { frames: Array<{ file_path: string }> };
+        expect(await fs.readdir(path.join(dataset, '.face-source'))).toHaveLength(MIN_VIEWS_FOR_RECONSTRUCTION);
+        expect(await fs.access(path.join(dataset, 'images')).then(() => true, () => false)).toBe(false);
+        expect(transforms.frames).toHaveLength(MIN_VIEWS_FOR_RECONSTRUCTION);
+        expect(transforms.frames.every(frame => frame.file_path.startsWith('.face-source/'))).toBe(true);
+        return undefined;
+      },
+    });
     expect(job.state).toBe('completed');
     const commitment = (job.output as { privateOutput: PrivateOutputCommitment }).privateOutput;
     expect(commitment.blobs.map(blob => blob.role).sort()).toEqual(['manifest', 'spatial_archive']);

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CaptureStore } from '../src/captures/captureStore.js';
 import { JobRuntime } from '../src/jobs/jobRuntime.js';
+import { PINNED_WEIGHTS_SHA256 } from '../src/captures/faceMasking.js';
 import { CapabilityRegistry } from '../src/capabilities/registry.js';
 import { validateSpatialManifest } from '../src/spatial/models.js';
 import { LocalStore } from '../src/state/localStore.js';
@@ -129,7 +130,7 @@ describe('private spatial runtime', () => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith('/health')) {
         return Promise.resolve(new Response(JSON.stringify({
-          status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', gpu: { available: true, name: 'RTX 3080 Ti' }, capabilities: ['spatial.reconstruct'],
+          status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', faceMasking: true, faceMaskingPolicy: 'blur-all/1', faceReviewImages: true, gpu: { available: true, name: 'RTX 3080 Ti' }, capabilities: ['spatial.reconstruct'],
         }), { status: 200 }));
       }
       if (url.endsWith('/v1/jobs/cancel')) {
@@ -173,7 +174,7 @@ describe('private spatial runtime', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith('/health')) {
-        return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', gpu: { available: true, name: 'RTX 3080 Ti' }, capabilities: ['spatial.reconstruct'] }), { status: 200 });
+        return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', faceMasking: true, faceMaskingPolicy: 'blur-all/1', faceReviewImages: true, gpu: { available: true, name: 'RTX 3080 Ti' }, capabilities: ['spatial.reconstruct'] }), { status: 200 });
       }
       if (url.endsWith('/v1/jobs/cancel')) {
         const request = JSON.parse(String(init?.body));
@@ -187,6 +188,7 @@ describe('private spatial runtime', () => {
         return new Response(JSON.stringify({
           variants: [{ role: 'spatial_archive', path: 'result.ply', mimeType: 'application/octet-stream', format: 'ply', storageClass: 'cold' }],
           processing: { protocol: 'kubus.spatial-job/1', workerVersion: 'kubus-spatial-worker/1', reconstruction: { engine: 'nerfstudio', method: 'splatfacto', iterations: 1000, outputFormat: 'ply' } },
+          provenance: { photos: { usable: 1 }, faceMasking: { photos: { ran: true, images: 1, weightsSha256: PINNED_WEIGHTS_SHA256 } } },
         }), { status: 200 });
       }
       throw new Error(`unexpected fetch to ${url}`);
@@ -230,7 +232,7 @@ describe('private spatial runtime', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith('/health')) {
-        return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', gpu: { available: true, name: 'RTX 3080 Ti' }, capabilities: ['spatial.reconstruct'] }), { status: 200 });
+        return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: '44444444-4444-4444-8444-444444444444', faceMasking: true, faceMaskingPolicy: 'blur-all/1', faceReviewImages: true, gpu: { available: true, name: 'RTX 3080 Ti' }, capabilities: ['spatial.reconstruct'] }), { status: 200 });
       }
       if (url.endsWith('/v1/jobs/cancel')) {
         const request = JSON.parse(String(init?.body));

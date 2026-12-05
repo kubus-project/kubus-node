@@ -102,11 +102,18 @@ class VideoPipelineTests(unittest.TestCase):
 
         masker = FakeMasker([(40, 30, 90, 80)])
         order = []
+        staged = []
         real = vp.select_video_frames
 
         def spy(*args, **kwargs):
             after = kwargs["after_selection"]
-            kwargs["after_selection"] = lambda directory, names: (order.append("masked"), after(directory, names))[1]
+            def inspect_stage(directory, names):
+                self.assertEqual(directory.name, ".face-source-frame")
+                self.assertFalse((self.work / "selected_frames").exists())
+                staged.append(directory)
+                order.append("masked")
+                return after(directory, names)
+            kwargs["after_selection"] = inspect_stage
             return real(*args, **kwargs)
 
         tools = FakeTools()
@@ -119,6 +126,9 @@ class VideoPipelineTests(unittest.TestCase):
         with unittest.mock.patch.object(vp, "select_video_frames", spy):
             result = vp.prepare_video_dataset(runner, self.capture, self.work, lambda stage, detail: self.stages.append((stage, detail)), mask_video=True, masker=masker)
         self.assertEqual(order, ["masked", "sfm"])
+        self.assertEqual(len(staged), 1)
+        self.assertFalse(staged[0].exists())
+        self.assertTrue((self.work / "selected_frames").is_dir())
         self.assertIn("masking_faces", [stage for stage, _ in self.stages])
         regions = result["masking"]["video"]
         self.assertEqual(len(regions), result["frames"]["selected"])
@@ -132,6 +142,14 @@ class VideoPipelineTests(unittest.TestCase):
         self.assertEqual(len(seconds), len(files))
         self.assertEqual(seconds, sorted(seconds))
         self.assertGreaterEqual(seconds[0], 0)
+
+    def test_masked_selection_without_a_blur_callback_never_populates_the_downstream_directory(self):
+        destination = self.work / "selected_frames"
+        with self.assertRaises(vp.WorkerError) as raised:
+            vp.select_video_frames(FakeTools(), self.capture, self.work, lambda *_: None, masking_requested=True)
+        self.assertEqual(raised.exception.code, "face_masking_required")
+        self.assertFalse(destination.exists())
+        self.assertFalse((self.work / ".face-source-frame").exists())
 
     def test_masked_job_stops_when_the_unmasked_raw_frames_cannot_be_removed(self):
         from test_face_mask import FakeMasker

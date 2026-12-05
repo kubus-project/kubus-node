@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { promises as fs, createReadStream } from 'node:fs';
 import path from 'node:path';
 import { Readable, pipeline } from 'node:stream';
 import type { CaptureRecord, CaptureStore } from '../captures/captureStore.js';
@@ -223,46 +222,21 @@ export async function serveFaceReviewImage(
 }
 
 /**
- * Streams one frame image from a capture directory - a bounded, authenticated
- * alternative to exposing the capture's filesystem path in the UI. Only a
- * path already recorded in the capture's own `frames.json`/`capture.json`
- * file list is reachable; `..`/absolute paths are rejected outright.
+ * Capture source pixels are private originals. They are never streamed into a
+ * GUI thumbnail or preview; the GUI may show only a derivative after blur.
  */
 export async function serveCaptureFile(
-  res: ServerResponse,
+  _res: ServerResponse,
   deps: { captures: CaptureStore },
   captureId: string,
   relativePath: string,
 ): Promise<void> {
-  const capture = getCaptureSummary(deps.captures, captureId);
+  getCaptureSummary(deps.captures, captureId);
   const normalized = relativePath.replaceAll('\\', '/').replace(/^\/+/, '');
   if (!normalized || normalized.includes('..') || path.isAbsolute(normalized)) {
     throw localError(400, 'capture_file_path_invalid');
   }
-  const target = path.resolve(capture.directory, normalized);
-  if (!target.startsWith(`${path.resolve(capture.directory)}${path.sep}`)) {
-    throw localError(400, 'capture_file_path_invalid');
-  }
-  let stat;
-  try {
-    stat = await fs.stat(target);
-  } catch {
-    throw localError(404, 'capture_file_not_found');
-  }
-  if (!stat.isFile()) throw localError(404, 'capture_file_not_found');
-
-  const mimeType = mimeTypeFor(normalized);
-  res.writeHead(200, {
-    'Content-Type': mimeType,
-    'Content-Length': String(stat.size),
-    'Cache-Control': 'private, no-store',
+  throw localError(410, 'capture_preview_disabled_for_privacy', {
+    message: 'Capture source media cannot be served as a GUI preview.',
   });
-  pipeline(createReadStream(target), res, () => undefined);
-}
-
-function mimeTypeFor(relativePath: string): string {
-  if (relativePath.endsWith('.jpg') || relativePath.endsWith('.jpeg')) return 'image/jpeg';
-  if (relativePath.endsWith('.png')) return 'image/png';
-  if (relativePath.endsWith('.json')) return 'application/json';
-  return 'application/octet-stream';
 }

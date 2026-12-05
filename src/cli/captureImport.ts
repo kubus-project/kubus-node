@@ -26,12 +26,12 @@ With a running Node the path must be readable by that Node and sit in an import 
 KUBUS_IMPORT_DIRS. With no running Node the path is imported directly from wherever it is.
 --process queues a reconstruction job for the new capture (running Node only).
 --floater-crop asks the worker to crop stray Gaussians outside the subject at export.
-Faces: people in the images are masked before reconstruction. A capture bound to an artwork (public
-art) is masked by default; --no-mask-faces opts out (recorded), --mask-faces turns it on for a capture
-without an artwork. A photo directory that holds a kubus-face-masking.json report written by the
-worker's face_mask.py (masked copies, bound to the files by SHA-256) is recorded as premasked; the
-unmasked originals then never enter the capture store. Otherwise the worker masks photos and video
-frames as the first step of the job and the unmasked source files stay in the private capture store.
+Faces are always blurred before reconstruction, including posed frames and captures without an
+artwork. --mask-faces and --no-mask-faces are accepted for compatibility and ignored; passing
+--no-mask-faces prints a warning. A supplied hash-bound kubus-face-masking.json report is checked
+as metadata only: the worker still blurs every photo, video frame and posed frame. Original capture
+files remain in the private capture store on this Node; processed images are blurred.
+Per-face keep is disabled: its record defaults to blur, and no interface can enable keeping faces.
 spatial supersede marks a record as replaced by a newer one for the same artwork and releases the Node's
 own pins on its content, so the Node no longer serves it. Unpinned is NOT deleted: the blocks stay in the
 Kubo block store, and Kubo's gateway (and peers, once the Node is connected) can still serve them. The
@@ -82,12 +82,16 @@ export interface SupersedeArguments {
   byId: string;
 }
 
-/** `--mask-faces` / `--no-mask-faces`: true, false, or undefined for the default. Both together is an error. */
+/** Compatibility values kept in the import contract; runtime masking ignores both values. */
 function maskChoice(options: Record<string, string | true>): { maskFaces?: boolean } {
-  if (options['--mask-faces'] === true && options['--no-mask-faces'] === true) throw new Error('--mask-faces and --no-mask-faces cannot be combined');
-  if (options['--mask-faces'] === true) return { maskFaces: true };
   if (options['--no-mask-faces'] === true) return { maskFaces: false };
+  if (options['--mask-faces'] === true) return { maskFaces: true };
   return {};
+}
+
+/** The old opt-out is accepted, but every capture is blurred while face keep remains disabled. */
+function warnIgnoredMaskOptOut(parsed: { maskFaces?: boolean }): void {
+  if (parsed.maskFaces === false) console.error('Warning: --no-mask-faces is accepted for compatibility and ignored; captures are always masked.');
 }
 
 /** Splits `args` into options (name -> value, or `true` for flags) and positionals; an unknown option is an error. */
@@ -114,6 +118,8 @@ function parseOptions(args: string[], valued: string[], flags: string[]): { opti
 
 export function parseImportVideoArguments(args: string[]): ImportVideoArguments {
   const out: ImportVideoArguments = { file: '', process: false };
+  let maskFacesRequested = false;
+  let noMaskFacesRequested = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     const value = () => {
@@ -127,13 +133,15 @@ export function parseImportVideoArguments(args: string[]): ImportVideoArguments 
     else if (arg === '--captured-at') out.capturedAt = value();
     else if (arg === '--process') out.process = true;
     else if (arg === '--floater-crop') out.floaterCrop = true;
-    else if (arg === '--mask-faces') { if (out.maskFaces === false) throw new Error('--mask-faces and --no-mask-faces cannot be combined'); out.maskFaces = true; }
-    else if (arg === '--no-mask-faces') { if (out.maskFaces === true) throw new Error('--mask-faces and --no-mask-faces cannot be combined'); out.maskFaces = false; }
+    else if (arg === '--mask-faces') maskFacesRequested = true;
+    else if (arg === '--no-mask-faces') noMaskFacesRequested = true;
     else if (arg.startsWith('--')) throw new Error(`Unknown option ${arg}`);
     else if (!out.file) out.file = arg;
     else throw new Error('Only one video can be imported per capture');
   }
   if (!out.file) throw new Error('A video file path is required');
+  if (noMaskFacesRequested) out.maskFaces = false;
+  else if (maskFacesRequested) out.maskFaces = true;
   return out;
 }
 
@@ -336,6 +344,7 @@ export async function runCaptureCommand(args: string[], config: AppConfig, logge
     if (subcommand === 'import-video') {
       let parsed: ImportVideoArguments;
       try { parsed = parseImportVideoArguments(rest); } catch (error) { usageError(error); }
+      warnIgnoredMaskOptOut(parsed);
       const absolute = path.resolve(parsed.file);
       const online = await post(config, '/gui/api/captures/import-video', {
         path: absolute, artworkId: parsed.artworkId, markerId: parsed.markerId, capturedAt: parsed.capturedAt, maskFaces: parsed.maskFaces,
@@ -348,6 +357,7 @@ export async function runCaptureCommand(args: string[], config: AppConfig, logge
     } else if (subcommand === 'import-photos') {
       let parsed: ImportPhotosArguments;
       try { parsed = parseImportPhotosArguments(rest); } catch (error) { usageError(error); }
+      warnIgnoredMaskOptOut(parsed);
       const directory = path.resolve(parsed.directory);
       const videoPath = parsed.videoFile ? path.resolve(parsed.videoFile) : undefined;
       const online = await post(config, '/gui/api/captures/import-photos', {
@@ -361,6 +371,7 @@ export async function runCaptureCommand(args: string[], config: AppConfig, logge
     } else if (subcommand === 'add-video') {
       let parsed: AddVideoArguments;
       try { parsed = parseAddVideoArguments(rest); } catch (error) { usageError(error); }
+      warnIgnoredMaskOptOut(parsed);
       const absolute = path.resolve(parsed.file);
       const online = await post(config, '/gui/api/captures/add-video', { captureId: parsed.captureId, path: absolute, capturedAt: parsed.capturedAt, maskFaces: parsed.maskFaces });
       await finishImport(config, online, async () => {

@@ -369,8 +369,7 @@ def remove_raw_frames(raw: pathlib.Path) -> bool:
     """Removes the unmasked extraction directory before face masking runs on the selected copies.
 
     Returns whether it is gone. A frame that cannot be removed (a locked file) is reported on stderr instead of being
-    ignored: the files are private and are deleted with the job's directory by the cleanup journal, but they are
-    unmasked, so they are never left without a trace.
+    ignored: the files are private and are deleted with the job's directory by the cleanup journal.
     """
     reason = ""
     try:
@@ -414,8 +413,10 @@ def select_video_frames(
     paths = extract_frames(runner, video, raw, extract_count, info["durationSeconds"], info["frameRate"])
     rate = frame_sample_rate(extract_count, info["durationSeconds"], info["frameRate"])
     selected, selection = select_frames(score_frames(paths), target)
-    chosen = destination if destination is not None else work / "selected_frames"
-    if destination is None and chosen.exists():
+    final_directory = destination if destination is not None else work / "selected_frames"
+    stage_required = masking_requested or after_selection is not None
+    chosen = work / f".face-source-{prefix}" if stage_required else final_directory
+    if chosen.exists() and (stage_required or destination is None):
         shutil.rmtree(chosen)
     chosen.mkdir(parents=True, exist_ok=True)
     names = []
@@ -426,11 +427,28 @@ def select_video_frames(
         if seconds is not None:
             seconds.append(frame_seconds(item["path"], rate))
     if not remove_raw_frames(raw) and (masking_requested or after_selection is not None):
-        # Face masking was asked for, so unmasked extractions that cannot be removed are not left beside the masked copies:
-        # the job stops here and its directory is removed by the cleanup journal.
+        # When a blur pass is required, raw extractions that cannot be removed stop the job; the cleanup journal removes its directory.
+        shutil.rmtree(chosen, ignore_errors=True)
         raise WorkerError("raw_frames_not_removed", "The unmasked extracted video frames could not be removed, so the job was stopped")
     if after_selection is not None:
-        after_selection(chosen, names)  # for example face masking, before anything reads the frames
+        try:
+            after_selection(chosen, names)  # for example face masking, before anything reads the frames
+        except BaseException:
+            shutil.rmtree(chosen, ignore_errors=True)
+            raise
+    elif masking_requested:
+        shutil.rmtree(chosen, ignore_errors=True)
+        raise WorkerError("face_masking_required", "Selected video frames cannot enter the downstream directory without a blur pass")
+    if stage_required:
+        if destination is None:
+            if final_directory.exists():
+                shutil.rmtree(final_directory)
+            os.replace(chosen, final_directory)
+        else:
+            final_directory.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                shutil.copyfile(chosen / name, final_directory / name)
+            shutil.rmtree(chosen)
     return names, info, selection
 
 

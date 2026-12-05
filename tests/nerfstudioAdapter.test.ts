@@ -94,6 +94,17 @@ describe('buildNerfstudioDataset', () => {
     expect(after).toEqual(before);
   });
 
+  it('always stages posed images outside the nerfstudio publish path until the worker blur pass', async () => {
+    await writeCapture(captureDirectory, validFrameSet(MIN_VIEWS_FOR_RECONSTRUCTION));
+
+    const result = await buildNerfstudioDataset(captureDirectory, datasetDirectory);
+
+    const transforms = JSON.parse(await fs.readFile(result.transformsPath, 'utf8'));
+    expect(transforms.frames.every((entry: { file_path: string }) => entry.file_path.startsWith('.face-source/'))).toBe(true);
+    await expect(fs.access(path.join(datasetDirectory, 'images'))).rejects.toThrow();
+    await expect(fs.access(path.join(datasetDirectory, '.face-source'))).resolves.toBeUndefined();
+  });
+
   it('emits per-frame intrinsics when they vary across frames', async () => {
     const frames = validFrameSet(MIN_VIEWS_FOR_RECONSTRUCTION);
     frames[0] = frame(0, { intrinsics: { ...INTRINSICS, fx: 1500 } });

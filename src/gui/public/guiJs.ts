@@ -451,7 +451,7 @@ function renderCaptureGrid() {
     else if (related.length) stateChip = '<span class="chip good">Processed</span>';
     else stateChip = '<span class="chip">Not processed</span>';
     return '<article class="card" data-open-capture="' + h(capture.id) + '">' +
-      '<div class="card-thumb" data-thumb-capture="' + h(capture.id) + '"><span class="card-thumb-fallback" aria-hidden="true">◧</span></div>' +
+      '<div class="card-thumb"><span class="card-thumb-fallback" aria-hidden="true">◧</span></div>' +
       '<div class="card-body">' +
       '<div class="row-between"><span class="t-body card-title">' + h(capture.artworkId || 'Untitled capture') + '</span>' + stateChip + '</div>' +
       '<div class="t-meta">' + h(fmtWhen(capture.capturedAt)) + ' · ' + h(capture.fileCount) + ' files · ' + h(fmtBytes(capture.sizeBytes)) + '</div>' +
@@ -487,7 +487,7 @@ function renderCaptureDetail(id) {
   return pageHeader(capture.artworkId || 'Untitled capture', 'Private capture, not yet published.',
     '<button class="button small subtle" data-lib-back="1">Back to Spatial</button>') +
     '<section class="panel">' +
-    '<div class="card-thumb card-thumb-lg" data-thumb-capture="' + h(capture.id) + '"><span class="card-thumb-fallback" aria-hidden="true">◧</span></div>' +
+    '<div class="card-thumb card-thumb-lg"><span class="card-thumb-fallback" aria-hidden="true">◧</span></div>' +
     metrics([
       { label: 'Captured', value: fmtWhen(capture.capturedAt) },
       { label: 'Files', value: String(capture.fileCount) },
@@ -539,8 +539,8 @@ function faceReviewItemLabel(item) {
     ? 'Video frame ' + item.image + (typeof item.seconds === 'number' ? ' (about ' + item.seconds + ' s into the footage)' : '')
     : 'Photo ' + item.image;
   const why = [];
-  if (item.largeBelowCertain) why.push('a large face-like area was not patched (' + item.largeBelowCertain + ')');
-  if (item.weakExcluded) why.push('a weaker detection lies inside a box marked as painted (' + item.weakExcluded + ')');
+  if (item.largeBelowCertain) why.push('large face-like region(s) were blurred and flagged (' + item.largeBelowCertain + ')');
+  if (item.weakExcluded) why.push('legacy weaker-region count from an earlier masking record (' + item.weakExcluded + ')');
   return where + (why.length ? ' - ' + why.join('; ') : '');
 }
 
@@ -552,8 +552,8 @@ function renderFaceReviewPanel(record) {
       '<p class="t-body">Done: the flagged images were looked at and confirmed. This record can be published.</p></section>';
   }
   const intro = '<p class="t-body">Face masking is tuned to patch too much rather than too little, and it cannot prove that it found every face. ' +
-    h(summary.pending) + ' image(s) of this record were flagged because a large face-like area was not patched. ' +
-    'Look at each one: a real person who is still recognisable must not be published (a painted face that belongs to the artwork is fine). ' +
+    h(summary.pending) + ' image(s) of this record were flagged for review; the reported regions are blurred. ' +
+    'Look for a face the detector may have missed. Face keep is disabled, and this review cannot restore source pixels. ' +
     'This record cannot be published until you have looked at every listed image and confirmed it.</p>';
   if (faceReview.id !== record.id || !faceReview.data) {
     return '<section class="panel"><h2 class="t-card">Face review</h2>' + intro +
@@ -575,7 +575,7 @@ function renderFaceReviewPanel(record) {
       '</div></div>').join('') + '</div>' +
     (faceReview.error ? '<p class="t-body">' + h(faceReview.error) + '</p>' : '') +
     '<div class="row"><button class="button primary" data-face-review-confirm="' + h(record.id) + '"' + (unseen > 0 || faceReview.busy ? ' disabled' : '') + '>' +
-    'I looked at all ' + h(data.items.length) + ' image(s); none shows a recognisable real face</button></div>' +
+    'I reviewed all ' + h(data.items.length) + ' blurred image(s); I found no missed face</button></div>' +
     (unseen > 0 ? '<p class="t-meta">Show every listed image first (' + h(unseen) + ' left).</p>' : '') +
     '</section>';
 }
@@ -984,33 +984,6 @@ function drawAnalyticsChart() {
     ctx.fillRect(x, plotHeight - completedH, barW, completedH);
     ctx.fillStyle = criticalColor;
     ctx.fillRect(x, plotHeight - completedH - failedH, barW, failedH);
-  });
-}
-
-/**
- * Lazy, authenticated capture thumbnails. An <img src="..."> can't carry the
- * Authorization header the content endpoint requires, so each thumbnail is
- * fetched once as a blob and handed to the element as an object URL - never
- * the raw capture collection, never more than the one frame this card shows.
- */
-function loadThumbnails() {
-  $$('[data-thumb-capture]').forEach((el) => {
-    if (el.dataset.thumbLoaded) return;
-    el.dataset.thumbLoaded = '1';
-    const captureId = el.dataset.thumbCapture;
-    const token = localStorage.getItem(TOKEN_KEY) || '';
-    const headers = { Accept: 'image/*' };
-    if (token) headers.Authorization = 'Bearer ' + token;
-    fetch('/gui/api/captures/' + encodeURIComponent(captureId) + '/content/rgb%2F00000.jpg', { headers: headers })
-      .then((response) => { if (!response.ok) throw new Error('no thumbnail'); return response.blob(); })
-      .then((blob) => {
-        const img = document.createElement('img');
-        img.src = URL.createObjectURL(blob);
-        img.alt = '';
-        el.innerHTML = '';
-        el.appendChild(img);
-      })
-      .catch(() => { /* Fallback glyph already in the markup stays. */ });
   });
 }
 
@@ -1555,7 +1528,6 @@ function renderSection() {
   if (activeSection === 'spatial' && library.captures === null && !library.loading) void loadLibrary();
   if (activeSection === 'processing' && processing.jobs === null && !processing.loading) void loadProcessing();
   if (activeSection === 'analytics' && analytics.data === null && !analytics.loading) void loadAnalytics();
-  if (activeSection === 'spatial') loadThumbnails();
   if (activeSection === 'analytics' && analytics.data) drawAnalyticsChart();
 }
 

@@ -118,17 +118,16 @@ describe('serveCaptureFile', () => {
     }) as unknown as ServerResponse & { statusCode: number; headers: Record<string, unknown> };
   }
 
-  it('streams a real frame file with the right content type and length', async () => {
+  it('refuses to stream an unblurred capture frame into a GUI preview', async () => {
     const capture = await captures.create({
       schema: 'kubus.capture/1', artworkId: 'a1', capturedAt: '2026-08-01T00:00:00Z', metadata: {},
       files: [{ path: 'rgb/00000.jpg', contentBase64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') }],
     });
 
     const res = fakeRes();
-    await serveCaptureFile(res, { captures }, capture.id, 'rgb/00000.jpg');
-    expect(res.statusCode).toBe(200);
-    expect(res.headers['Content-Type']).toBe('image/jpeg');
-    expect(res.headers['Content-Length']).toBe('4');
+    await expect(serveCaptureFile(res, { captures }, capture.id, 'rgb/00000.jpg'))
+      .rejects.toMatchObject({ code: 'capture_preview_disabled_for_privacy', statusCode: 410 });
+    expect(res.statusCode).toBe(0);
   });
 
   it('rejects a path-traversal attempt without touching the filesystem', async () => {
@@ -141,7 +140,7 @@ describe('serveCaptureFile', () => {
     // A leading slash is stripped (same convention as captureStore.ts's own
     // safeRelativePath), so this resolves *inside* the capture directory -
     // not a traversal, just a path that does not exist there.
-    await expect(serveCaptureFile(res, { captures }, capture.id, '/etc/passwd')).rejects.toThrow('capture_file_not_found');
+    await expect(serveCaptureFile(res, { captures }, capture.id, '/etc/passwd')).rejects.toThrow('capture_preview_disabled_for_privacy');
   });
 
   it('404s for a file not actually in the capture', async () => {
@@ -150,7 +149,7 @@ describe('serveCaptureFile', () => {
       files: [{ path: 'rgb/00000.jpg', contentBase64: Buffer.from([0xff]).toString('base64') }],
     });
     const res = fakeRes();
-    await expect(serveCaptureFile(res, { captures }, capture.id, 'rgb/99999.jpg')).rejects.toThrow('capture_file_not_found');
+    await expect(serveCaptureFile(res, { captures }, capture.id, 'rgb/99999.jpg')).rejects.toThrow('capture_preview_disabled_for_privacy');
   });
 });
 

@@ -72,6 +72,58 @@ class ServerGateTests(unittest.TestCase):
                     self.server.require_no_face_review(record)
                 self.assertEqual(raised.exception.code, "provider_face_review_required")
 
+    def test_staged_frames_publish_only_the_blurred_variant(self):
+        import hashlib
+        from unittest import mock
+        from PIL import Image, ImageDraw
+
+        dataset = pathlib.Path(self.temp.name) / "dataset"
+        capture = pathlib.Path(self.temp.name) / "capture"
+        output = pathlib.Path(self.temp.name) / "output"
+        source_dir = dataset / ".face-source"
+        source_dir.mkdir(parents=True)
+        (capture / "rgb").mkdir(parents=True)
+        original_image = Image.new("RGB", (100, 80), (220, 210, 190))
+        ImageDraw.Draw(original_image).ellipse((25, 10, 70, 65), fill=(240, 150, 100))
+        original = capture / "rgb" / "frame.jpg"
+        original_image.save(original, "JPEG", quality=95)
+        staged = source_dir / "frame_00000.jpg"
+        staged.write_bytes(original.read_bytes())
+        (dataset / "transforms.json").write_text(json.dumps({"frames": [{"file_path": ".face-source/frame_00000.jpg", "transform_matrix": []}]}), encoding="utf-8")
+        before = original.read_bytes()
+
+        def fake_mask_directory(source, blurred):
+            blurred.mkdir(parents=True)
+            with Image.open(next(source.glob("*.jpg"))) as opened:
+                result = opened.convert("RGB")
+            ImageDraw.Draw(result).rectangle((20, 5, 75, 70), fill=(100, 100, 100))
+            target = blurred / "frame_00000.jpg"
+            result.save(target, "JPEG", quality=95)
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            report = {
+                "schema": "kubus.face-masking/1",
+                "detector": {"name": "synthetic-test", "model": "shapes", "weightsSha256": "a" * 64, "scoreThreshold": 0.4, "licence": "MIT"},
+                "images": [{"sha256": digest, "regions": 1}],
+            }
+            (blurred / self.server.REPORT_NAME).write_text(json.dumps(report), encoding="utf-8")
+            return report
+
+        with mock.patch.object(self.server, "mask_directory", side_effect=fake_mask_directory):
+            summary = self.server.mask_staged_frame_dataset(dataset, output)
+
+        transforms = json.loads((dataset / "transforms.json").read_text(encoding="utf-8"))
+        self.assertEqual(transforms["frames"][0]["file_path"], "images/frame_00000.jpg")
+        self.assertFalse((dataset / ".face-source").exists())
+        self.assertFalse((dataset / ".face-blurred").exists())
+        self.assertTrue((dataset / "images" / "frame_00000.jpg").is_file())
+        self.assertFalse((dataset / "images" / "frame_00000.jpg").read_bytes() == before)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertTrue((output / "face-masking-frames.json").is_file())
+        self.assertEqual(summary["images"], 1)
+        self.assertEqual(summary["faceMasking"]["photos"]["images"], 1)
+        self.assertEqual([frame["file_path"] for frame in transforms["frames"]], ["images/frame_00000.jpg"])
+        self.assertEqual(sorted(path.name for path in (dataset / "images").iterdir()), ["frame_00000.jpg"])
+
     # The Node's cleanup depends on this exact stale-instance contract (src/jobs/jobCleanup.ts): a cancel naming an
     # instance that is not this process is refused with 409 worker_instance_changed, /health reports the current
     # instance id with cleanupProtocol 1, and a cancel naming the current instance returns a receipt that carries it.
@@ -194,7 +246,7 @@ class ServerGateTests(unittest.TestCase):
         self.server.gpu_info = lambda: {"available": True, "name": "test"}
         self.addCleanup(setattr, self.server, "gpu_info", previous)
         health = self.server.health()
-        self.assertEqual(health["version"], "kubus-spatial-worker/14")
+        self.assertEqual(health["version"], self.server.WORKER_VERSION)
         self.assertEqual(health["maskReview"], 1)
         self.assertIn("reviewed_set", health["inputModes"])
         self.assertIn("source_set", health["inputModes"])
@@ -300,7 +352,7 @@ class ServerGateTests(unittest.TestCase):
             return prepare
 
         progress = lambda stage, detail: None
-        # Pose solving fails after every unmasked original is written: the review set must not stay on this host.
+        # Pose solving fails after the blurred review artifacts are written: the review set must not stay on this host.
         with mock.patch.object(self.server, "prepare_source_set", collecting(FakeColmap(fail_stage="exhaustive_matcher"))):
             with self.assertRaises(vp.WorkerError) as raised:
                 self.server.prepare_only(None, capture, output, progress, mask=True, review_dir=output / "review")
@@ -310,9 +362,9 @@ class ServerGateTests(unittest.TestCase):
         with mock.patch.object(self.server, "prepare_source_set", collecting(FakeColmap())):
             self.server.prepare_only(None, capture, output, progress, mask=True, review_dir=output / "review")
         self.assertTrue((output / "review" / "review.json").is_file())
-        self.assertTrue((output / "review" / "original" / "photo_00000.jpg").is_file())
+        self.assertTrue((output / "review" / "thumb" / "photo_00000.jpg").is_file())
 
-    def test_a_collect_without_face_masking_is_refused_before_any_work_starts(self):
+    def test_a_source_set_without_face_masking_is_refused_before_any_work_starts(self):
         from unittest import mock
 
         from video_pipeline import WorkerError
@@ -320,14 +372,31 @@ class ServerGateTests(unittest.TestCase):
         root = pathlib.Path(self.temp.name) / "shared"
         request = self.request.model_copy(update={
             "captureDirectory": str(root / "capture"), "outputDirectory": str(root / "output"),
-            "input": {"mode": "source_set", "maskReview": "collect"},  # no maskFaces: nothing would be masked
+            "input": {"mode": "source_set"},  # no maskFaces: nothing would be masked
+        })
+        with mock.patch.object(self.server, "SHARED_ROOT", root.resolve()), \
+                mock.patch.object(self.server.torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(self.server, "prepare_only", side_effect=AssertionError("an unmasked source set was prepared")):
+            with self.assertRaises(WorkerError) as raised:
+                self.server.run_reconstruction(request)
+        self.assertEqual(raised.exception.code, "face_masking_required")
+
+    def test_a_review_collect_without_face_masking_is_refused_before_any_work_starts(self):
+        from unittest import mock
+
+        from video_pipeline import WorkerError
+
+        root = pathlib.Path(self.temp.name) / "shared-review"
+        request = self.request.model_copy(update={
+            "captureDirectory": str(root / "capture"), "outputDirectory": str(root / "output"),
+            "input": {"mode": "source_set", "maskReview": "collect"},
         })
         with mock.patch.object(self.server, "SHARED_ROOT", root.resolve()), \
                 mock.patch.object(self.server.torch.cuda, "is_available", return_value=True), \
                 mock.patch.object(self.server, "prepare_only", side_effect=AssertionError("a review set without masking was collected")):
             with self.assertRaises(WorkerError) as raised:
                 self.server.run_reconstruction(request)
-        self.assertEqual(raised.exception.code, "mask_review_invalid")
+        self.assertEqual(raised.exception.code, "face_masking_required")
 
     def server_collect(self, root, holds):
         """Stage A through the server's own run_reconstruction; the fake masker and COLMAP stand in for the real ones."""
@@ -348,8 +417,17 @@ class ServerGateTests(unittest.TestCase):
             return real_prepare(FakeColmap(), capture_dir, work, progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
                                 convert=fake_convert(first_n(10_000)), mask=mask, review_dir=review_dir)
 
+        real_apply = ss.apply_reviewed_set
+
+        def apply(runner, capture_dir, work, progress):
+            return real_apply(runner, capture_dir, work, progress, convert=fake_convert(first_n(10_000)))
+
+        colmap = FakeColmap()
+
         class QuietControl:
             def run(self, job, command, timeout=None):
+                if command and command[0] == "colmap":
+                    return colmap(command, timeout)
                 return subprocess.CompletedProcess(command, 0, "", "")
 
         request = self.request.model_copy(update={
@@ -363,6 +441,7 @@ class ServerGateTests(unittest.TestCase):
             mock.patch.object(self.server, "SHARED_ROOT", root.resolve()),
             mock.patch.object(self.server.torch.cuda, "is_available", return_value=True),
             mock.patch.object(self.server, "prepare_source_set", prepare),
+            mock.patch.object(self.server, "apply_reviewed_set", apply),
             mock.patch.object(self.server, "REVIEW_HOLDS", holds),
         )
         for patch in patches:
@@ -377,7 +456,7 @@ class ServerGateTests(unittest.TestCase):
         result, output = self.server_collect(root, holds)
         self.assertIn("prepared", result)
         self.assertTrue((root / "holds" / f"{JOB}.json").is_file())
-        self.assertTrue((output / "review" / "original" / "photo_00000.jpg").is_file())
+        self.assertTrue((output / "review" / "thumb" / "photo_00000.jpg").is_file())
         clock[0] += 100
         self.assertEqual(holds.sweep(), 1)
         self.assertFalse((output / "review").exists())
@@ -422,7 +501,7 @@ class ServerGateTests(unittest.TestCase):
         record = read_prepared_record(root / "output_b" / "dataset")
         self.assertEqual(record["maskReview"]["schema"], "kubus.mask-review/1")
         # Every flagged region is shown; a region the artist keeps visible counts as shown whatever its kind.
-        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 30, 0))
+        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 0, 0))
         self.assertEqual(staged["prepared"]["maskReview"], record["maskReview"])
         self.assertEqual(record["faceMasking"]["photos"]["needsLook"]["images"], 0)
         self.server.require_no_face_review(record)
@@ -464,7 +543,7 @@ class ServerGateTests(unittest.TestCase):
             self.addCleanup(patch.stop)
         return self.server.run_reconstruction(request)
 
-    def test_a_collect_is_recorded_before_its_first_unmasked_write_and_discarded_when_it_does_not_finish(self):
+    def test_a_collect_is_recorded_before_its_first_blurred_artifact_and_discarded_when_it_does_not_finish(self):
         from video_pipeline import WorkerError
 
         root = pathlib.Path(self.temp.name) / "recorded"
@@ -472,10 +551,11 @@ class ServerGateTests(unittest.TestCase):
         seen = {}
 
         def prepare(runner, capture, work, progress, mask=True, review_dir=None):
-            # The record is already there when the first unmasked original is written.
+            # The hold exists before the worker writes the first blurred artifact.
             seen["record"] = json.loads((root / "holds" / f"{JOB}.json").read_text(encoding="utf-8"))
-            (review_dir / "original").mkdir(parents=True)
-            (review_dir / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+            (review_dir / "thumb").mkdir(parents=True)
+            from PIL import Image
+            Image.new("RGB", (32, 32), (80, 90, 100)).save(review_dir / "thumb" / "photo_00000.jpg", "JPEG")
             raise WorkerError("sfm_failed", "pose solving failed", 422)
 
         with self.assertRaises(WorkerError):
@@ -484,7 +564,7 @@ class ServerGateTests(unittest.TestCase):
         self.assertFalse((root / "output" / "review").exists())
         self.assertEqual(list((root / "holds").glob("*.json")), [])
 
-    def test_a_collect_whose_record_cannot_be_begun_writes_nothing_unmasked(self):
+    def test_a_collect_whose_record_cannot_be_begun_writes_no_review_artifacts(self):
         from unittest import mock
 
         from video_pipeline import WorkerError
@@ -499,7 +579,7 @@ class ServerGateTests(unittest.TestCase):
         prepare.assert_not_called()
         self.assertFalse((root / "output" / "review").exists())
 
-    def test_a_worker_that_dies_mid_collect_leaves_a_set_the_next_worker_removes(self):
+    def test_a_worker_that_dies_mid_collect_leaves_a_blurred_set_the_next_worker_removes(self):
         from unittest import mock
 
         root = pathlib.Path(self.temp.name) / "dies"
@@ -507,8 +587,9 @@ class ServerGateTests(unittest.TestCase):
         review = root / "output" / "review"
         with mock.patch.object(self.server, "REVIEW_HOLDS", holds):
             self.server.begin_review_hold(JOB, review)
-        (review / "original").mkdir(parents=True)
-        (review / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+        (review / "thumb").mkdir(parents=True)
+        from PIL import Image
+        Image.new("RGB", (32, 32), (80, 90, 100)).save(review / "thumb" / "photo_00000.jpg", "JPEG")
         # The process is killed here: nothing discards the set and no hold is written. The next worker starts with a sweep.
         next_worker = self.server.ReviewHolds(root / "holds", containment=root, hold_seconds=100)
         self.assertEqual(next_worker.sweep(), 1)
