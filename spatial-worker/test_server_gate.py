@@ -246,7 +246,7 @@ class ServerGateTests(unittest.TestCase):
         self.server.gpu_info = lambda: {"available": True, "name": "test"}
         self.addCleanup(setattr, self.server, "gpu_info", previous)
         health = self.server.health()
-        self.assertEqual(health["version"], "kubus-spatial-worker/14")
+        self.assertEqual(health["version"], self.server.WORKER_VERSION)
         self.assertEqual(health["maskReview"], 1)
         self.assertIn("reviewed_set", health["inputModes"])
         self.assertIn("source_set", health["inputModes"])
@@ -400,8 +400,17 @@ class ServerGateTests(unittest.TestCase):
             return real_prepare(FakeColmap(), capture_dir, work, progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
                                 convert=fake_convert(first_n(10_000)), mask=mask, review_dir=review_dir)
 
+        real_apply = ss.apply_reviewed_set
+
+        def apply(runner, capture_dir, work, progress):
+            return real_apply(runner, capture_dir, work, progress, convert=fake_convert(first_n(10_000)))
+
+        colmap = FakeColmap()
+
         class QuietControl:
             def run(self, job, command, timeout=None):
+                if command and command[0] == "colmap":
+                    return colmap(command, timeout)
                 return subprocess.CompletedProcess(command, 0, "", "")
 
         request = self.request.model_copy(update={
@@ -415,6 +424,7 @@ class ServerGateTests(unittest.TestCase):
             mock.patch.object(self.server, "SHARED_ROOT", root.resolve()),
             mock.patch.object(self.server.torch.cuda, "is_available", return_value=True),
             mock.patch.object(self.server, "prepare_source_set", prepare),
+            mock.patch.object(self.server, "apply_reviewed_set", apply),
             mock.patch.object(self.server, "REVIEW_HOLDS", holds),
         )
         for patch in patches:

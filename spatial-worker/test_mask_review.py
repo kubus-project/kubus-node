@@ -642,7 +642,7 @@ class StageBForClips(MaskReviewCase):
         work = self.root / work_name
         result = ss.prepare_source_set(runner, capture, work, self.progress, masker=FlaggingMasker([MASKED_FRAME], [FLAGGED_FRAME]),
                                        convert=fake_convert(first_n(10_000)), review_dir=work / "review")
-        ss.write_prepared_record(work / "dataset", {"workerVersion": "kubus-spatial-worker/14", "sfm": result["sfm"],
+        ss.write_prepared_record(work / "dataset", {"workerVersion": wv.WORKER_VERSION, "sfm": result["sfm"],
                                                     "inputs": result["inputs"], "faceMasking": masking_provenance(result["masking"])})
         return work
 
@@ -685,7 +685,7 @@ class StageBForClips(MaskReviewCase):
         x0, y0, x1, y1 = mr.pixel_box(flagged["box"], first["width"], first["height"])
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / f"{first['name']}.jpg").convert("RGB"))
         self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
-        self.assertEqual(applied["maskReview"]["addedMasks"], 1)
+        self.assertEqual(applied["maskReview"]["addedMasks"], len(review["images"]))
         self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
 
     @unittest.skipUnless(os.name == "posix", "file modes are a POSIX matter")

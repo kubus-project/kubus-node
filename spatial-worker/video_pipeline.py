@@ -417,7 +417,7 @@ def select_video_frames(
     final_directory = destination if destination is not None else work / "selected_frames"
     stage_required = masking_requested or after_selection is not None
     chosen = work / f".face-source-{prefix}" if stage_required else final_directory
-    if chosen.exists():
+    if chosen.exists() and (stage_required or destination is None):
         shutil.rmtree(chosen)
     chosen.mkdir(parents=True, exist_ok=True)
     names = []

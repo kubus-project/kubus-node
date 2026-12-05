@@ -51,7 +51,7 @@ function reviewFiles(): Record<string, string> {
   return worker.oversizeThumb ? { ...files, 'review/thumb/photo_00000.jpg': 'x'.repeat(1024 * 1024 + 1) } : files;
 }
 const manifestFixture = () => ({
-  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/14',
+  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/15',
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
   images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });

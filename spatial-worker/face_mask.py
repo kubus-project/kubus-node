@@ -676,7 +676,14 @@ def mask_frame_sequence(masker: "FaceMasker", directory: pathlib.Path, names: li
             image = opened.convert("RGB")
         regions = found[index] + extra[index]
         if review is not None:
-            review[index]["filled"] = [tuple(int(value) for value in region) for region in regions]  # the neighbour check's regions too
+            # `find_regions` returns every physically filled box, including boxes
+            # kept separately as lower-confidence review flags. Preserve those
+            # review kinds and add only neighbour-carried masks to `filled`.
+            review_filled = review[index].get("filled", [])
+            review[index]["filled"] = [
+                *(tuple(int(value) for value in region) for region in review_filled),
+                *(tuple(int(value) for value in region) for region in extra[index]),
+            ]
         result = Image.fromarray(fill_regions(np.asarray(image), regions))
         if path.suffix.lower() in (".jpg", ".jpeg"):
             result.save(path, "JPEG", quality=95, **({"exif": exif} if exif else {}))
