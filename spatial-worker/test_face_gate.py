@@ -29,6 +29,12 @@ class FlaggedImagesTests(unittest.TestCase):
             with self.subTest(record=record):
                 self.assertIsNone(fg.flagged_images(record))
 
+    def test_only_a_disabled_blur_only_keep_record_passes(self):
+        safe = {"schema": "kubus.face-keep/1", "defaultAction": "blur", "enabled": False, "decisions": []}
+        self.assertEqual(fg.flagged_images({"faceKeep": safe, "faceMasking": {"photos": look()}}), 0)
+        self.assertGreater(fg.flagged_images({"faceKeep": {**safe, "decisions": [{"action": "keep"}]}, "faceMasking": {"photos": look()}}), 0)
+        self.assertIsNone(fg.flagged_images({"faceKeep": {"schema": "kubus.face-keep/99", "defaultAction": "blur", "enabled": False, "decisions": []}, "faceMasking": {"photos": look()}}))
+
 
 if __name__ == "__main__":
     unittest.main()

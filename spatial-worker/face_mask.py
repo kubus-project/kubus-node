@@ -20,31 +20,15 @@ Tuned for recall. A missed face is worse than a patch over a flower:
   ears, chin) before they are filled,
 - a fill of one flat colour (the region's median colour), which cannot be undone.
 
-A reviewed, per-image manual list refines the result: `add` boxes are masked as
-given, `exclude` boxes drop detections that lie inside them (a painted face that is
-part of the artwork). Both use fractions of the upright image (0..1), so a list
-survives resizing. An exclude entry is `{"box": [x0, y0, x1, y1], "expectStrong": n,
-"note": "..."}`, one box per painted feature (a bare `[x0, y0, x1, y1]` expects 0).
-A real face inside an exclude box would silently stay unmasked, so the run counts
-the near-certain detections (score 0.9 or more with a face-shaped layout) that each
-box swallowed and FAILS unless the count equals `expectStrong`, which the reviewer
-sets after looking at the image. A box covering more than a third of the image needs
-`"allowLarge": true`. Nothing about a face is stored in a prepared dataset's record except the number of regions per
-image; the mask review set (`mask_review.py`) is the one place the boxes are kept, private to the job's output.
+A reviewed, per-image manual list may add regions using fractions of the upright
+image (0..1). Exclude boxes are refused while consent policy Q9 is unresolved.
+Nothing about a face is stored in a prepared dataset's record except the number
+of regions per image; the mask review set (`mask_review.py`) is private to the
+job's output.
 
-A large face (wider than 12 percent of the short side) is masked only when near-certain (score 0.9 or more
-with a face-shaped layout): the coarse passes that see large faces also score walls, and above all the painted
-heads of the artwork itself, at 0.7 to 0.9, and a patch over a painted head destroys what is being captured
-(measured on six sets of photographs of painted street portraits: masking large detections from 0.7 patched whole painted heads and
-added 46 regions in four of the six). Two things a run cannot decide are therefore reported for a human to
-look at, never silently dropped: a detection that is not near-certain but lies inside an exclude box
-(`weakExcluded`: a real, turned or occluded face next to a painted one would stay unmasked), and a large
-detection of any score from 0.4 that failed the near-certain test and so was not masked (`largeBelowCertain`:
-a close-up, hatted or sunglassed face scores lower, but so does a painted head or a wall). Both are counted per image, in the command line's report
-(`needsLook`, listed under `review` and printed to stderr) and, for the worker, in the job's `faceMasking`
-provenance (`needsLook`: the number of images and of detections, and which images), where a human looks before anything is
-published (the Node refuses to publish a record with images left to look at until the operator acknowledges it). An exclude entry may state `"expectWeak": n` once the reviewer has looked, and then the run fails
-if the count differs. Video frames also get a neighbour check (`mask_frame_sequence`): a face region that the
+Large and lower-confidence face-like detections are blurred and still reported
+for review. A region can never be restored to source pixels by a review action
+while Q9 is unanswered. Video frames also get a neighbour check (`mask_frame_sequence`): a face region that the
 frame before and the frame after both have, and the frame between does not, is masked in the frame between.
 Its limits: it fills only a one-frame gap between two frames that both have the region (two misses in a row,
 a miss at the first or the last frame, and a face seen in one frame only are not covered), and it relies on
@@ -64,6 +48,7 @@ import os
 import pathlib
 import re
 import sys
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 MODEL_FILE = "face_detection_yunet_2023mar.onnx"
@@ -355,21 +340,15 @@ class FaceMasker:
         return merged
 
     def find_regions(self, rgb: Any, manual: dict | None = None, audit: list | None = None, review: dict | None = None) -> list:
-        """The pixel regions (x0, y0, x1, y1) to fill in `rgb`: detections grown to cover the head, plus manual `add` boxes.
+        """Return every pixel region to fill, including large uncertain detections and manual `add` boxes.
 
-        `manual` is {"add": [...], "exclude": [...]} in image fractions. Every exclude box must have swallowed exactly
-        the number of near-certain detections its entry expects (`expectStrong`, default 0), and, when it states
-        `expectWeak`, exactly that many weaker ones, or `FaceMaskingError` is raised. With `audit` given the check is
-        not raised but appended there as {"box", "strongExcluded", "expectStrong", "weakExcluded", "expectWeak", "ok"}
-        for every box, so a reviewer can see what each one swallowed. `review`, when given, receives the counts a human
-        should look at: `weakExcluded` (weaker detections swallowed by an exclude box that did not state `expectWeak`)
-        and `largeBelowCertain` (large detections of score 0.4 or more that were not masked because they were not near-certain).
-        It also receives the boxes behind those decisions, in pixels of `rgb`, for the mask review: `filled` (every region
-        this returns, the grown detections and the manual adds) and `flagged` (the grown boxes of the `largeBelowCertain`
-        detections, which were not filled). Only the caller that keeps the review set reads them.
+        A manual `exclude` fails closed until consent policy Q9 is answered. `review`, when given, carries counts and
+        the boxes that were filled; the flagged list is audit metadata, and those pixels are already blurred.
         """
         height, width = rgb.shape[:2]
         manual = manual or {}
+        if manual.get("exclude"):
+            raise FaceMaskingError("manual exclude boxes are disabled until face consent policy Q9 is answered")
         excludes = parse_excludes(manual.get("exclude", []), width, height)
         regions = []
         for box, strong in self.detect_detailed(rgb):
@@ -378,6 +357,10 @@ class FaceMasker:
                 hit["seen" if strong else "weak"] += 1
                 continue
             regions.append(grow_box(box, width, height))
+        # A lower-confidence large detection is also blurred, but kept distinct
+        # in review metadata so the report does not count it twice.
+        last = getattr(self, "last_review", None) or {}
+        flagged = [grow_box(box, width, height) for box in last.get("boxes", [])]
         mismatches = []
         for index, entry in enumerate(excludes):
             ok = entry["seen"] == entry["expect"] and (entry["expect_weak"] is None or entry["weak"] == entry["expect_weak"])
@@ -391,18 +374,105 @@ class FaceMasker:
             raise FaceMaskingError("; ".join(mismatches) + " (look at the image, then set expectStrong / expectWeak)")
         added = [box for box in (_fraction_box(raw, width, height) for raw in manual.get("add", [])) if box]
         regions += added  # every region is filled; overlapping fills are harmless, a dropped one would leave pixels
+        filled = [*regions, *flagged]
         if review is not None:
             last = getattr(self, "last_review", None) or {}
             review["weakExcluded"] = sum(entry["weak"] for entry in excludes if entry["expect_weak"] is None)
             review["largeBelowCertain"] = int(last.get("largeBelowCertain", 0))
             review["filled"] = [tuple(int(value) for value in region) for region in regions]
-            review["flagged"] = [grow_box(box, width, height) for box in last.get("boxes", [])]
-        return regions
+            review["flagged"] = [tuple(int(value) for value in region) for region in flagged]
+        return filled
 
-    def mask_array(self, rgb: Any, manual: dict | None = None, audit: list | None = None, review: dict | None = None) -> tuple:
-        """Returns (masked copy, number of regions); see `find_regions` for `manual`, `audit` and `review`."""
+    def mask_array(
+        self, rgb: Any, manual: dict | None = None, audit: list | None = None, review: dict | None = None,
+        *, face_keep: dict | None = None, image_sha256: str | None = None, allow_keep: bool = False,
+    ) -> tuple:
+        """Returns a blurred copy. The opt-in keep hook is for synthetic unit fixtures and is not wired to a runtime entry point."""
         regions = self.find_regions(rgb, manual, audit, review)
-        return fill_regions(rgb, regions), len(regions)
+        masked = fill_regions(rgb, regions)
+        if allow_keep and face_keep is not None and image_sha256 is not None:
+            for box in _valid_keep_boxes(face_keep, image_sha256, rgb.shape[1], rgb.shape[0], regions):
+                x0, y0, x1, y1 = box
+                masked[y0:y1, x0:x1] = rgb[y0:y1, x0:x1]
+        return masked, len(regions)
+
+
+def _keep_region_id(image_sha256: str, width: int, height: int, box: tuple) -> str:
+    payload = f"{image_sha256}:{width}x{height}:{json.dumps(list(box), separators=(',', ':'))}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _valid_keep_boxes(record: dict, image_sha256: str, width: int, height: int, regions: list) -> list:
+    """Resolve exact, evidenced regions. Any malformed, moved, duplicate or overlapping keep fails closed."""
+    if not isinstance(record, dict) or set(record) != {"schema", "defaultAction", "enabled", "decisions"}:
+        return []
+    if record.get("schema") != "kubus.face-keep/1" or record.get("defaultAction") != "blur" or record.get("enabled") is not True:
+        return []
+    decisions = record.get("decisions")
+    if not isinstance(decisions, list) or len(decisions) > 10000:
+        return []
+    boxes = [tuple(int(value) for value in box) for box in regions]
+    by_id = {_keep_region_id(image_sha256, width, height, box): box for box in boxes}
+    selected: dict[str, dict] = {}
+    decision_ids: set = set()
+    uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    for decision in decisions:
+        if not isinstance(decision, dict) or set(decision) != {
+            "decisionId", "imageSha256", "width", "height", "regionId", "box", "action", "actorRef", "decidedAt", "evidenceRef",
+        }:
+            return []
+        decision_id = decision.get("decisionId")
+        actor = decision.get("actorRef")
+        if not isinstance(decision_id, str) or re.fullmatch(uuid, decision_id) is None:
+            return []
+        if decision_id in decision_ids:
+            return []
+        decision_ids.add(decision_id)
+        if not isinstance(actor, str) or re.fullmatch(uuid, actor) is None:
+            return []
+        target_width, target_height = decision.get("width"), decision.get("height")
+        if not isinstance(target_width, int) or isinstance(target_width, bool) or target_width < 1:
+            return []
+        if not isinstance(target_height, int) or isinstance(target_height, bool) or target_height < 1:
+            return []
+        raw_box = decision.get("box")
+        if not isinstance(raw_box, list) or len(raw_box) != 4 or any(not isinstance(value, int) or isinstance(value, bool) for value in raw_box):
+            return []
+        box = tuple(raw_box)
+        if not (0 <= box[0] < box[2] <= target_width and 0 <= box[1] < box[3] <= target_height):
+            return []
+        decision_image = decision.get("imageSha256")
+        if not isinstance(decision_image, str) or re.fullmatch(r"[0-9a-f]{64}", decision_image) is None:
+            return []
+        region_id = decision.get("regionId")
+        if not isinstance(region_id, str) or region_id != _keep_region_id(decision_image, target_width, target_height, box):
+            return []
+        if decision.get("action") not in ("keep", "blur"):
+            return []
+        evidence = decision.get("evidenceRef")
+        if not isinstance(evidence, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", evidence) is None:
+            return []
+        decided_at = decision.get("decidedAt")
+        if not isinstance(decided_at, str):
+            return []
+        try:
+            parsed = datetime.fromisoformat(decided_at.replace("Z", "+00:00"))
+        except ValueError:
+            return []
+        if parsed.tzinfo is None or parsed.astimezone(timezone.utc) > datetime.now(timezone.utc):
+            return []
+        if decision_image != image_sha256:
+            continue
+        if target_width != width or target_height != height or by_id.get(region_id) != box:
+            return []
+        key = region_id
+        if key in selected:
+            return []
+        selected[key] = decision
+    kept = [box for key, decision in selected.items() if decision["action"] == "keep" and (box := by_id.get(key)) is not None]
+    if any(_overlap_of_smaller(a, b) > 0 for a in kept for b in boxes if a != b):
+        return []
+    return kept
 
 
 def fill_regions(rgb: Any, regions: list) -> Any:
@@ -498,7 +568,7 @@ def masking_provenance(masking: dict | None) -> dict | None:
     return out or None
 
 
-REVIEW_FILE_SHAPE = re.compile(r"^(?:dataset/images/(?:photo|video)_\d{5}\.jpg|selected_frames/frame_\d{5}\.jpg)$")
+REVIEW_FILE_SHAPE = re.compile(r"^(?:dataset/images/(?:photo|video)_\d{5}\.jpg|dataset/images/frame_\d{5}\.(?:jpg|jpeg|png)|selected_frames/frame_\d{5}\.jpg)$")
 
 
 def missing_review_files(output: pathlib.Path, masked: dict | None) -> list:

@@ -105,7 +105,7 @@ class MaskReviewCase(unittest.TestCase):
                                        convert=fake_convert(first_n(10_000)), review_dir=work / "review")
         shutil.rmtree(work / "dataset" / "colmap", ignore_errors=True)  # prepare_only removes it too
         # prepare_only writes the record that stage B reads; the same content, without the server.
-        ss.write_prepared_record(work / "dataset", {"workerVersion": "kubus-spatial-worker/14", "sfm": result["sfm"],
+        ss.write_prepared_record(work / "dataset", {"workerVersion": wv.WORKER_VERSION, "sfm": result["sfm"],
                                                     "inputs": result["inputs"], "faceMasking": masking_provenance(result["masking"])})
         return work, result
 
@@ -271,7 +271,7 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         work, result = self.collect()
         review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
         self.assertEqual(review["schema"], "kubus.mask-review-set/1")
-        self.assertEqual(review["workerVersion"], "kubus-spatial-worker/14")
+        self.assertEqual(review["workerVersion"], wv.WORKER_VERSION)
         self.assertEqual(review["workerVersion"], wv.WORKER_VERSION)  # the one constant /health and the records report
         self.assertEqual([image["name"] for image in review["images"]], [f"photo_{index:05d}" for index in range(30)])
         self.assertEqual(review["groups"], [{"names": [f"photo_{index:05d}.jpg" for index in range(30)], "sameCamera": False}])
@@ -294,7 +294,7 @@ class StageAWritesTheReviewSet(MaskReviewCase):
             self.assertLessEqual(max(crop.size), 256)
         with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
             self.assertLessEqual(max(thumb.size), 1024)
-        self.assertEqual(result["masking"]["photos"], [1] * 30)
+        self.assertEqual(result["masking"]["photos"], [2] * 30)
 
     def test_the_unmasked_pictures_are_as_small_as_the_decision_allows_and_carry_no_metadata(self):
         # A thumb-original is at most 320 px on the long side at quality 70, a crop at most 256 px at quality 80,
@@ -326,24 +326,22 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertTrue(inside(original[y0:y1, x0:x1]))
         self.assertTrue(is_flat(dataset[y0:y1, x0:x1]))
 
-    def test_a_flagged_region_stays_unmasked_in_the_dataset_and_is_counted_for_a_look(self):
+    def test_a_flagged_region_is_blurred_in_the_dataset_and_counted_for_a_look(self):
         work, result = self.collect()
         fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
         dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
-        self.assertTrue(inside(dataset[fy0:fy1, fx0:fx1]))
+        self.assertTrue(is_flat(dataset[fy0:fy1, fx0:fx1]))
         self.assertEqual(masking_provenance(result["masking"])["photos"]["needsLook"]["images"], 30)
         self.assertGreater(flagged_images({"faceMasking": masking_provenance(result["masking"])}), 0)
 
-    def test_the_review_thumbnail_blurs_the_flagged_region_as_well_as_the_masked_one(self):
-        # The thumbnail is the "Blurred" view: every region is blurred there, whatever the artist decides about the flagged one.
-        # The dataset copy leaves the flagged face clear, so the thumbnail must not be that copy there.
+    def test_the_review_thumbnail_and_dataset_both_blur_the_flagged_region(self):
         work, _ = self.collect()
         mx0, my0, mx1, my1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
         fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
         thumb = np.asarray(Image.open(work / "review" / "thumb" / "photo_00000.jpg").convert("RGB"))
         dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
         original = np.asarray(Image.open(work / "review" / "original" / "photo_00000.jpg").convert("RGB"))
-        self.assertTrue(inside(dataset[fy0:fy1, fx0:fx1]))  # the face is clear in the dataset copy
+        self.assertTrue(is_flat(dataset[fy0:fy1, fx0:fx1]))  # the face is blurred in the dataset copy too
         self.assertTrue(inside(original[fy0:fy1, fx0:fx1]))  # and in the original
         self.assertTrue(is_flat(thumb[my0:my1, mx0:mx1]))  # the masked region, as before
         self.assertTrue(is_flat(thumb[fy0:fy1, fx0:fx1]))  # the flagged region, now blurred too
@@ -490,27 +488,27 @@ class StageBAppliesTheDecisions(MaskReviewCase):
     def names(self):
         return [f"photo_{index:05d}" for index in range(30)]
 
-    def test_nothing_changed_copies_every_image_and_the_poses_and_runs_no_colmap(self):
+    def test_compatibility_show_keeps_every_face_blurred(self):
         work, stage_a = self.collect()
         applied, out, runner = self.apply(work, self.shown_flagged_everywhere(self.names()))
-        self.assertEqual(runner.calls, [])
+        self.assertTrue(runner.calls)
         for name in self.names():
             self.assertEqual((out / "dataset" / "images" / f"{name}.jpg").read_bytes(), (work / "dataset" / "images" / f"{name}.jpg").read_bytes())
         for file in ("transforms.json", "sparse_pc.ply"):
             self.assertEqual((out / "dataset" / file).read_bytes(), (work / "dataset" / file).read_bytes())
-        # Every flagged region is shown, and a region the artist keeps visible is a shown region whatever its kind.
+        # A compatibility show action never restores source pixels.
         self.assertEqual(applied["maskReview"], {"schema": "kubus.mask-review/1", "decisionsSha256": "a" * 64, "reviewedImages": 30,
-                                                 "shownRegions": 30, "addedMasks": 0, "excludedImages": 0})
+                                                 "shownRegions": 0, "addedMasks": 30, "excludedImages": 0})
         self.assertEqual(applied["sfm"], stage_a["sfm"])
         self.assertEqual(flagged_images({"faceMasking": applied["faceMasking"]}), 0)
-        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 30)
+        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 60)
         self.assertEqual([entry for entry in applied["inputs"] if "faceReview" in entry], [])
 
     def test_the_inputs_have_one_shape_whether_or_not_the_poses_were_solved_again(self):
         work, _ = self.collect()
         unchanged, _, quiet = self.apply(work, self.shown_flagged_everywhere(self.names()))
         solved, _, busy = self.apply(work, self.shown_flagged_everywhere(self.names(), photo_00005={"exclude": True}))
-        self.assertEqual((quiet.calls, bool(busy.calls)), ([], True))
+        self.assertEqual((bool(quiet.calls), bool(busy.calls)), (True, True))
         self.assertEqual([entry for entry in unchanged["inputs"] + solved["inputs"] if "faceReview" in entry], [])
         self.assertEqual({tuple(sorted(entry)) for entry in unchanged["inputs"]}, {tuple(sorted(entry)) for entry in solved["inputs"]})
         by_input = {entry["input"]: entry for entry in unchanged["inputs"]}
@@ -518,7 +516,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
             if entry["input"] != "photos/IMG_6.jpg":  # the one input the artist left out
                 self.assertEqual(entry, by_input[entry["input"]])
 
-    def test_a_shown_region_rebuilds_only_its_image_from_the_original_and_solves_the_poses_again(self):
+    def test_a_legacy_show_action_rebuilds_blurred_regions_without_restoring_pixels(self):
         work, _ = self.collect()
         decisions = self.shown_flagged_everywhere(self.names(), photo_00003={"regions": {"0": "show", "1": "show"}})
         applied, out, runner = self.apply(work, decisions)
@@ -526,11 +524,10 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         self.assertEqual((out / "dataset" / "images" / "photo_00000.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00000.jpg").read_bytes())
         self.assertNotEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
-        self.assertTrue(inside(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
-        # photo_00003's masked region and its flagged region, and the flagged region of each of the other 29 images.
-        self.assertEqual(applied["maskReview"]["shownRegions"], 31)
-        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 29)
-        self.assertEqual(applied["faceMasking"]["photos"]["imagesWithRegions"], 29)
+        self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
+        self.assertEqual(applied["maskReview"]["shownRegions"], 0)
+        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 60)
+        self.assertEqual(applied["faceMasking"]["photos"]["imagesWithRegions"], 30)
 
     def test_a_flagged_region_masked_is_filled_flat_in_its_rebuilt_image(self):
         work, _ = self.collect()
@@ -538,9 +535,8 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))
         self.assertTrue(is_flat(rebuilt[fy0:fy1, fx0:fx1]))
-        self.assertEqual(applied["maskReview"]["addedMasks"], 1)
-        # The flagged regions of the other 29 images are shown; this image's flagged region is masked, not shown.
-        self.assertEqual(applied["maskReview"]["shownRegions"], 29)
+        self.assertEqual(applied["maskReview"]["addedMasks"], 30)
+        self.assertEqual(applied["maskReview"]["shownRegions"], 0)
 
     def test_an_excluded_image_is_not_written_and_the_poses_are_solved_without_it(self):
         work, _ = self.collect()
@@ -589,10 +585,8 @@ class StageBAppliesTheDecisions(MaskReviewCase):
                 self.assertEqual(raised.exception.code, "mask_review_invalid")
                 self.assertFalse((self.root / "out_b" / "dataset").exists())
 
-    def test_stage_b_never_runs_the_detector_and_unmasks_a_pixel_only_inside_a_region_the_artist_shows(self):
-        """Stage B runs no detector. An unmasked pixel reaches its output only inside a region the artist shows: a shown region
-        is the original, and every other pixel of every region is filled (a masked region kept masked, a flagged region masked).
-        Outside every region the picture is the original, as stage A wrote it."""
+    def test_stage_b_never_runs_the_detector_or_restores_pixels_for_legacy_show(self):
+        """Stage B maps compatibility show actions to masks and rebuilds only blurred output pixels."""
         work, _ = self.collect()
         decisions = self.shown_flagged_everywhere(self.names(), photo_00003={"regions": {"0": "show", "1": "mask"}},
                                                   photo_00004={"regions": {"1": "mask"}})
@@ -608,7 +602,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
             self.assertNotIn(written.read_bytes(), originals)
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
         self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))[y0:y1, x0:x1]))
-        # photo_00003: its masked region is shown, so that box is the original; its flagged region is masked, so that box is a fill.
+        # Both regions are filled, including the legacy show request.
         width, height = 640, 480
         shown = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, width, height), width, height), width, height)
         filled = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, width, height), width, height), width, height)
@@ -616,7 +610,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB")).astype(np.int16)
         sx0, sy0, sx1, sy1 = shown
         mx0, my0, mx1, my1 = filled
-        self.assertLess(float(np.abs(rebuilt - original)[sy0:sy1, sx0:sx1].mean()), 4.0)
+        self.assertTrue(is_flat(rebuilt[sy0:sy1, sx0:sx1]))
         self.assertTrue(is_flat(rebuilt[my0:my1, mx0:mx1]))
         # Outside both regions the rebuilt picture is the original (the same pixels, encoded once more).
         outside = np.ones((height, width), dtype=bool)
@@ -657,10 +651,10 @@ class StageBForClips(MaskReviewCase):
         return {image["name"]: {"regions": {str(region["index"]): "show" for region in image["regions"] if region["kind"] == "flagged"}}
                 for image in review["images"]}
 
-    def test_frames_with_every_flag_shown_change_nothing_and_run_no_colmap(self):
+    def test_frames_with_legacy_show_remain_masked(self):
         work = self.collect_clip("clip_shown")
         applied, out, runner = self.apply(work, self.show_every_flag(work))
-        self.assertEqual(runner.calls, [])
+        self.assertTrue(runner.calls)
         for frame in (out / "dataset" / "images").glob("video_*.jpg"):
             self.assertEqual(frame.read_bytes(), (work / "dataset" / "images" / frame.name).read_bytes())
         self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
@@ -786,7 +780,7 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
         work, _ = self.collect(capture=capture)
         self.change_record(work, self.cut_list)
         _, _, runner = self.apply(work, self.decide_shown())
-        self.assertEqual(runner.calls, [])  # every flagged region shown: nothing changed, so no COLMAP
+        self.assertTrue(runner.calls)  # every legacy show becomes a mask action
         damaged, _ = self.collect(capture=capture, work_name="work_cut")
         self.change_record(damaged, self.cut_list)
         self.drop_flagged(damaged, "photo_00000")
@@ -853,10 +847,10 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
         names = [f"photo_{index:05d}" for index in range(30)]
         work, _ = self.collect(capture=self.gradient_capture(), masker=FlaggingMasker([MASKED, overlap], [FLAGGED]))
         decisions = {name: {"regions": {"2": "show"}} for name in names}
-        decisions["photo_00000"] = {"regions": {"0": "show", "2": "show"}}  # MASKED lifted; the overlapping fill stays
+        decisions["photo_00000"] = {"regions": {"0": "show", "2": "show"}}  # the masked and flagged regions stay blurred
         applied, out, runner = self.apply(work, decisions)
         self.assertTrue(runner.calls)  # photo_00000 was rebuilt, and the run went on past the check
-        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 59)  # 29 images with two fills, and one with the second
+        self.assertEqual(applied["faceMasking"]["photos"]["regions"], 90)
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(overlap, 640, 480), 640, 480), 640, 480)
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
         self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
@@ -993,7 +987,7 @@ class StageBCoversEveryFill(MaskReviewCase):
         work, _ = self.collect(capture=self.wall_capture(), masker=FlaggingMasker([MASKED], [FLAGGED]))
         applied, out, runner = self.apply(work, self.decisions())
         self.assertTrue(runner.calls)  # photo_00003 changed, so the poses were solved again
-        self.assertEqual(applied["maskReview"]["addedMasks"], 1)
+        self.assertEqual(applied["maskReview"]["addedMasks"], 30)
         x0, y0, x1, y1 = MASKED
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))
         self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))

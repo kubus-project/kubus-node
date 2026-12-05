@@ -72,6 +72,58 @@ class ServerGateTests(unittest.TestCase):
                     self.server.require_no_face_review(record)
                 self.assertEqual(raised.exception.code, "provider_face_review_required")
 
+    def test_staged_frames_publish_only_the_blurred_variant(self):
+        import hashlib
+        from unittest import mock
+        from PIL import Image, ImageDraw
+
+        dataset = pathlib.Path(self.temp.name) / "dataset"
+        capture = pathlib.Path(self.temp.name) / "capture"
+        output = pathlib.Path(self.temp.name) / "output"
+        source_dir = dataset / ".face-source"
+        source_dir.mkdir(parents=True)
+        (capture / "rgb").mkdir(parents=True)
+        original_image = Image.new("RGB", (100, 80), (220, 210, 190))
+        ImageDraw.Draw(original_image).ellipse((25, 10, 70, 65), fill=(240, 150, 100))
+        original = capture / "rgb" / "frame.jpg"
+        original_image.save(original, "JPEG", quality=95)
+        staged = source_dir / "frame_00000.jpg"
+        staged.write_bytes(original.read_bytes())
+        (dataset / "transforms.json").write_text(json.dumps({"frames": [{"file_path": ".face-source/frame_00000.jpg", "transform_matrix": []}]}), encoding="utf-8")
+        before = original.read_bytes()
+
+        def fake_mask_directory(source, blurred):
+            blurred.mkdir(parents=True)
+            with Image.open(next(source.glob("*.jpg"))) as opened:
+                result = opened.convert("RGB")
+            ImageDraw.Draw(result).rectangle((20, 5, 75, 70), fill=(100, 100, 100))
+            target = blurred / "frame_00000.jpg"
+            result.save(target, "JPEG", quality=95)
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            report = {
+                "schema": "kubus.face-masking/1",
+                "detector": {"name": "synthetic-test", "model": "shapes", "weightsSha256": "a" * 64, "scoreThreshold": 0.4, "licence": "MIT"},
+                "images": [{"sha256": digest, "regions": 1}],
+            }
+            (blurred / self.server.REPORT_NAME).write_text(json.dumps(report), encoding="utf-8")
+            return report
+
+        with mock.patch.object(self.server, "mask_directory", side_effect=fake_mask_directory):
+            summary = self.server.mask_staged_frame_dataset(dataset, output)
+
+        transforms = json.loads((dataset / "transforms.json").read_text(encoding="utf-8"))
+        self.assertEqual(transforms["frames"][0]["file_path"], "images/frame_00000.jpg")
+        self.assertFalse((dataset / ".face-source").exists())
+        self.assertFalse((dataset / ".face-blurred").exists())
+        self.assertTrue((dataset / "images" / "frame_00000.jpg").is_file())
+        self.assertFalse((dataset / "images" / "frame_00000.jpg").read_bytes() == before)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertTrue((output / "face-masking-frames.json").is_file())
+        self.assertEqual(summary["images"], 1)
+        self.assertEqual(summary["faceMasking"]["photos"]["images"], 1)
+        self.assertEqual([frame["file_path"] for frame in transforms["frames"]], ["images/frame_00000.jpg"])
+        self.assertEqual(sorted(path.name for path in (dataset / "images").iterdir()), ["frame_00000.jpg"])
+
     # The Node's cleanup depends on this exact stale-instance contract (src/jobs/jobCleanup.ts): a cancel naming an
     # instance that is not this process is refused with 409 worker_instance_changed, /health reports the current
     # instance id with cleanupProtocol 1, and a cancel naming the current instance returns a receipt that carries it.
@@ -422,7 +474,7 @@ class ServerGateTests(unittest.TestCase):
         record = read_prepared_record(root / "output_b" / "dataset")
         self.assertEqual(record["maskReview"]["schema"], "kubus.mask-review/1")
         # Every flagged region is shown; a region the artist keeps visible counts as shown whatever its kind.
-        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 30, 0))
+        self.assertEqual((record["maskReview"]["reviewedImages"], record["maskReview"]["shownRegions"], record["maskReview"]["excludedImages"]), (30, 0, 0))
         self.assertEqual(staged["prepared"]["maskReview"], record["maskReview"])
         self.assertEqual(record["faceMasking"]["photos"]["needsLook"]["images"], 0)
         self.server.require_no_face_review(record)

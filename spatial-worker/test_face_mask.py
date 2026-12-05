@@ -134,9 +134,7 @@ class StubDetector:
 
 
 class LargeFaces(unittest.TestCase):
-    """A large face (over 12 percent of the short side) is found by the coarse passes only, where walls and painted
-    heads also score 0.8. It is masked only when near-certain (0.9 with a face-shaped layout); every other large
-    detection from the 0.4 threshold is counted for a human, never dropped silently."""
+    """Large detections below the near-certain bar are blurred and still counted for review."""
 
     def masker(self, rows):
         masker = FakeMasker()
@@ -196,9 +194,11 @@ class LargeFaces(unittest.TestCase):
         review = {}
         with mock.patch.object(fm, "WHOLE_IMAGE_SIDES", (400,)):  # one whole-image pass and one tile: same rows, merged
             masked, count = masker.mask_array(image, review=review)
-        self.assertEqual(count, 1)  # the near-certain one
+        self.assertEqual(count, 2)  # near-certain and lower-confidence large regions are both blurred
         self.assertFalse(np.array_equal(masked, image))
         self.assertEqual(review["largeBelowCertain"], 1)  # the 0.8 one, left for a human
+        self.assertEqual(len(review["filled"]), 1)
+        self.assertEqual(len(review["flagged"]), 1)
         self.assertEqual(
             fm.needs_look([review, {}, {"largeBelowCertain": 2}]),
             {"images": 2, "weakExcluded": 0, "largeBelowCertain": 3, "items": [{"image": 1, "largeBelowCertain": 1}, {"image": 3, "largeBelowCertain": 2}]},
@@ -262,6 +262,60 @@ class ReviewFilesAreCheckedBeforeTraining(unittest.TestCase):
 
 
 class Masking(unittest.TestCase):
+    @staticmethod
+    def synthetic_shapes():
+        from PIL import ImageDraw
+
+        image = Image.new("RGB", (200, 100), (220, 210, 190))
+        draw = ImageDraw.Draw(image)
+        for x0 in (30, 130):
+            draw.rectangle((x0, 20, x0 + 40, 80), fill=(40, 100, 160))
+            draw.ellipse((x0 + 7, 28, x0 + 33, 60), fill=(240, 190, 130))
+            draw.ellipse((x0 + 12, 37, x0 + 16, 41), fill=(20, 20, 20))
+            draw.ellipse((x0 + 24, 37, x0 + 28, 41), fill=(20, 20, 20))
+            draw.rectangle((x0 + 14, 50, x0 + 26, 53), fill=(90, 20, 30))
+        return np.asarray(image)
+
+    def test_synthetic_faces_blur_by_default_and_one_test_only_keep_does_not_restore_its_neighbour(self):
+        image = self.synthetic_shapes()
+        boxes = [(30, 20, 70, 80), (130, 20, 170, 80)]
+        masker = FakeMasker(boxes)
+        regions = [fm.grow_box(box, image.shape[1], image.shape[0]) for box in boxes]
+        image_sha = hashlib.sha256(image.tobytes()).hexdigest()
+        first = regions[0]
+        region_id = fm._keep_region_id(image_sha, image.shape[1], image.shape[0], first)
+        record = {
+            "schema": "kubus.face-keep/1", "defaultAction": "blur", "enabled": True,
+            "decisions": [{
+                "decisionId": "11111111-1111-4111-8111-111111111111", "imageSha256": image_sha,
+                "width": image.shape[1], "height": image.shape[0], "regionId": region_id, "box": list(first),
+                "action": "keep", "actorRef": "22222222-2222-4222-8222-222222222222",
+                "decidedAt": "2026-12-05T00:00:00+00:00", "evidenceRef": "sha256:" + "b" * 64,
+            }],
+        }
+        default, _ = masker.mask_array(image)
+        ignored, _ = masker.mask_array(image, face_keep=record, image_sha256=image_sha)
+        kept, _ = masker.mask_array(image, face_keep=record, image_sha256=image_sha, allow_keep=True)
+        x0, y0, x1, y1 = first
+        self.assertTrue(np.array_equal(default[y0:y1, x0:x1], ignored[y0:y1, x0:x1]))
+        self.assertTrue(np.array_equal(kept[y0:y1, x0:x1], image[y0:y1, x0:x1]))
+        nx0, ny0, nx1, ny1 = regions[1]
+        self.assertEqual(len(np.unique(kept[ny0:ny1, nx0:nx1].reshape(-1, 3), axis=0)), 1)
+        self.assertFalse(np.array_equal(image, kept))
+
+    def test_synthetic_shape_derivative_is_separate_and_leaves_the_source_bytes_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            source, output = root / "source", root / "blurred"
+            source.mkdir()
+            Image.fromarray(self.synthetic_shapes()).save(source / "shapes.png", "PNG")
+            before = (source / "shapes.png").read_bytes()
+            fm.mask_directory(source, output, masker=FakeMasker([(30, 20, 70, 80)]))
+            self.assertEqual((source / "shapes.png").read_bytes(), before)
+            self.assertNotEqual(source.resolve(), output.resolve())
+            self.assertTrue((output / "shapes.png").is_file())
+            self.assertNotEqual((output / "shapes.png").read_bytes(), before)
+
     def test_a_detected_face_becomes_one_flat_colour_and_the_rest_is_untouched(self):
         image = noisy()
         masker = FakeMasker([(150, 100, 210, 170)])
@@ -281,50 +335,48 @@ class Masking(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertTrue(np.array_equal(masked, image))
 
-    def test_manual_add_masks_a_missed_face_and_exclude_keeps_a_painted_one(self):
+    def test_manual_add_masks_a_missed_face_and_manual_exclude_fails_closed(self):
         image = noisy()
         masker = FakeMasker([(150, 100, 210, 170), (20, 20, 60, 70)])
-        masked, count = masker.mask_array(image, {"exclude": [[0.0, 0.0, 0.25, 0.35]], "add": [[0.7, 0.6, 0.9, 0.9]]})
-        self.assertEqual(count, 2)  # the detection inside the exclude box is dropped, the added box is masked
-        self.assertTrue(np.array_equal(masked[20:70, 20:60], image[20:70, 20:60]))
+        with self.assertRaises(fm.FaceMaskingError):
+            masker.mask_array(image, {"exclude": [[0.0, 0.0, 0.25, 0.35]]})
+        masked, count = masker.mask_array(image, {"add": [[0.7, 0.6, 0.9, 0.9]]})
+        self.assertEqual(count, 3)
+        self.assertFalse(np.array_equal(masked[20:70, 20:60], image[20:70, 20:60]))
         self.assertEqual(len(np.unique(masked[int(0.6 * 300):int(0.9 * 300), int(0.7 * 400):int(0.9 * 400)].reshape(-1, 3), axis=0)), 1)
 
-    def test_an_exclude_box_must_have_swallowed_exactly_the_near_certain_faces_the_reviewer_expects(self):
+    def test_manual_exclude_is_refused_even_with_a_matching_expected_count(self):
         image = noisy()
         masker = FakeMasker([(20, 20, 60, 70, True)])  # a near-certain face inside the box
-        with self.assertRaises(fm.FaceMaskingError):  # a bare box expects none: a real person could hide here
-            masker.mask_array(image, {"exclude": [[0.0, 0.0, 0.25, 0.35]]})
-        masked, count = masker.mask_array(image, {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": 1, "note": "painted head"}]})
-        self.assertEqual(count, 0)
-        self.assertTrue(np.array_equal(masked, image))
-        with self.assertRaises(fm.FaceMaskingError):  # the reviewer expected one and none turned up
-            FakeMasker([]).mask_array(image, {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": 1}]})
-        audit = []
-        masker.mask_array(image, {"exclude": [[0.0, 0.0, 0.25, 0.35]]}, audit=audit)
-        self.assertEqual(audit, [{"box": 0, "strongExcluded": 1, "expectStrong": 0, "weakExcluded": 0, "expectWeak": None, "ok": False}])
+        for manual in (
+            {"exclude": [[0.0, 0.0, 0.25, 0.35]]},
+            {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": 1}]},
+        ):
+            with self.subTest(manual=manual), self.assertRaises(fm.FaceMaskingError):
+                masker.mask_array(image, manual)
 
     def test_a_boolean_is_not_an_expected_count(self):
         # `true` is an int in Python and would have counted as 1: it must mean "no expectation", the same as absent.
         image = noisy()
         self.assertEqual(fm.parse_excludes([{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": True}], 160, 120)[0]["expect"], 0)
         self.assertEqual(fm.parse_excludes([{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": 1}], 160, 120)[0]["expect"], 1)
-        with self.assertRaises(fm.FaceMaskingError):  # a near-certain face in the box and the entry only says `true`
+        with self.assertRaises(fm.FaceMaskingError):
             FakeMasker([(20, 20, 60, 70, True)]).mask_array(image, {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": True}]})
 
-    def test_a_weak_detection_inside_an_exclude_box_needs_no_expectation_but_is_reported_for_a_human_to_look_at(self):
-        review = {}
-        masked, count = FakeMasker([(20, 20, 60, 70, False)]).mask_array(noisy(), {"exclude": [[0.0, 0.0, 0.25, 0.35]]}, review=review)
-        self.assertEqual(count, 0)
-        self.assertEqual(review["weakExcluded"], 1)
-
-    def test_a_reviewer_who_looked_can_pin_the_weak_count_and_a_different_count_stops_the_run(self):
+    def test_a_weak_detection_is_blurred_and_manual_exclude_is_refused(self):
         image = noisy()
-        looked = {"box": [0.0, 0.0, 0.25, 0.35], "expectWeak": 1}
-        review = {}
-        FakeMasker([(20, 20, 60, 70, False)]).mask_array(image, {"exclude": [looked]}, review=review)
-        self.assertEqual(review["weakExcluded"], 0)  # acknowledged: not listed again
-        with self.assertRaises(fm.FaceMaskingError):  # a second, weak face turned up in the same box
-            FakeMasker([(20, 20, 60, 70, False), (60, 30, 90, 70, False)]).mask_array(image, {"exclude": [looked]})
+        masker = FakeMasker([(20, 20, 60, 70, False)])
+        with self.assertRaises(fm.FaceMaskingError):
+            masker.mask_array(image, {"exclude": [[0.0, 0.0, 0.25, 0.35]]})
+        masked, count = masker.mask_array(image)
+        self.assertEqual(count, 1)
+        self.assertFalse(np.array_equal(masked[20:70, 20:60], image[20:70, 20:60]))
+
+    def test_manual_exclude_never_uses_an_expectation_to_suppress_a_detection(self):
+        image = noisy()
+        for rows in ([(20, 20, 60, 70, False)], [(20, 20, 60, 70, False), (60, 30, 90, 70, False)]):
+            with self.subTest(rows=rows), self.assertRaises(fm.FaceMaskingError):
+                FakeMasker(rows).mask_array(image, {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectWeak": len(rows)}]})
 
     def test_a_large_detection_that_was_not_near_certain_is_reported(self):
         class Looks(FakeMasker):
@@ -334,32 +386,24 @@ class Masking(unittest.TestCase):
 
         review = {}
         Looks([]).mask_array(noisy(), review=review)
-        # The counts as before. The review also carries the boxes it is built from (`filled`, `flagged`) for the mask
-        # review set; this fake reports no boxes, so they are empty.
         self.assertEqual({key: review[key] for key in ("weakExcluded", "largeBelowCertain")}, {"weakExcluded": 0, "largeBelowCertain": 2})
         self.assertEqual((review["filled"], review["flagged"]), ([], []))
 
-    def test_a_face_that_only_overlaps_an_exclude_box_is_still_masked(self):
-        # Centre outside, or less than half of the face inside, so a person beside a painted head is not swallowed.
+    def test_a_face_is_masked_without_any_exclude_box(self):
         image = noisy()
-        beside = FakeMasker([(90, 20, 130, 70, True)])  # centre x 110 is right of the box edge (100)
-        _, count = beside.mask_array(image, {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": 0}]})
+        beside = FakeMasker([(90, 20, 130, 70, True)])
+        masked, count = beside.mask_array(image)
         self.assertEqual(count, 1)
-        edge = FakeMasker([(60, 20, 110, 70, True)])  # centre x 85 inside, but only 40 of 50 px inside: contained 0.8
-        _, inside = edge.mask_array(image, {"exclude": [{"box": [0.0, 0.0, 0.25, 0.35], "expectStrong": 1}]})
-        self.assertEqual(inside, 0)
-        mostly_out = FakeMasker([(90, 20, 190, 70, True)])  # centre x 140 outside the box
-        self.assertEqual(mostly_out.mask_array(image, {"exclude": [[0.0, 0.0, 0.25, 0.35]]})[1], 1)
+        self.assertFalse(np.array_equal(masked, image))
         lopsided = fm.excludes_detection((0, 0, 100, 100), (60, 0, 140, 50))  # centre x 100 is on the edge, half inside
         self.assertTrue(lopsided)
         self.assertFalse(fm.excludes_detection((0, 0, 100, 100), (70, 0, 190, 50)))  # centre outside
 
     def test_a_box_over_a_third_of_the_image_needs_allow_large(self):
         image = noisy()
-        with self.assertRaises(fm.FaceMaskingError):
-            FakeMasker([]).mask_array(image, {"exclude": [[0.0, 0.0, 1.0, 1.0]]})
-        masked, count = FakeMasker([]).mask_array(image, {"exclude": [{"box": [0.0, 0.0, 1.0, 1.0], "allowLarge": True}]})
-        self.assertEqual(count, 0)
+        for entry in ([[0.0, 0.0, 1.0, 1.0]], [{"box": [0.0, 0.0, 1.0, 1.0], "allowLarge": True}]):
+            with self.subTest(entry=entry), self.assertRaises(fm.FaceMaskingError):
+                FakeMasker([]).mask_array(image, {"exclude": entry})
 
     def test_the_merge_keeps_a_face_strong_when_any_pass_found_it_near_certainly(self):
         merged = fm.merge_detections([(10, 10, 60, 60, 0.95, False), (12, 11, 62, 61, 0.5, True), (200, 10, 250, 60, 0.9, False)])
@@ -411,19 +455,26 @@ class Directory(unittest.TestCase):
             sheets = fm.contact_sheets(target, root / "sheets")
             self.assertEqual(len(sheets), 1)
 
-    def test_what_a_human_has_to_look_at_is_in_the_report_but_not_a_failure(self):
+    def test_a_large_uncertain_detection_is_blurred_and_still_reported_for_a_look(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             source, target = root / "in", root / "out"
             source.mkdir()
             Image.fromarray(noisy()).save(source / "a.jpg", "JPEG", quality=92)
             Image.fromarray(noisy(seed=2)).save(source / "b.jpg", "JPEG", quality=92)
-            manual = {"a.jpg": {"exclude": [[0.0, 0.0, 0.25, 0.35]]}}
-            report = fm.mask_directory(source, target, manual, masker=FakeMasker([(20, 20, 60, 70, False)]))
-            self.assertEqual(report["review"], {"needsLook": [{"image": "a.jpg", "weakExcluded": 1}]})
-            self.assertEqual(report["images"][0]["needsLook"], {"weakExcluded": 1})
+            class OneFlag(FakeMasker):
+                calls = 0
+                def detect_detailed(self, rgb):
+                    self.calls += 1
+                    self.last_review = {"largeBelowCertain": 1, "boxes": [(20, 20, 60, 70)]} if self.calls == 1 else {"largeBelowCertain": 0, "boxes": []}
+                    return []
+
+            report = fm.mask_directory(source, target, masker=OneFlag())
+            self.assertEqual(report["review"], {"needsLook": [{"image": "a.jpg", "largeBelowCertain": 1}]})
+            self.assertEqual(report["images"][0]["needsLook"], {"largeBelowCertain": 1})
             self.assertNotIn("needsLook", report["images"][1])
-            self.assertTrue(len(report["images"]) == 2 and (target / fm.REPORT_NAME).exists())
+            self.assertTrue((target / "a.jpg").is_file() and (target / fm.REPORT_NAME).exists())
+            self.assertFalse(np.array_equal(np.asarray(Image.open(source / "a.jpg")), np.asarray(Image.open(target / "a.jpg"))))
 
     def test_a_multi_picture_jpeg_stays_a_jpeg_with_its_exif(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -453,7 +504,7 @@ class Directory(unittest.TestCase):
                 fm.mask_directory(source, target, masker=FakeMasker([]))
             self.assertFalse((target / fm.REPORT_NAME).exists())
 
-    def test_a_mismatched_exclude_box_stops_a_directory_run_before_any_report_exists(self):
+    def test_manual_exclude_stops_a_directory_run_even_in_discovery_mode(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             source, target = root / "in", root / "out"
@@ -461,11 +512,10 @@ class Directory(unittest.TestCase):
             Image.fromarray(noisy()).save(source / "a.jpg", "JPEG", quality=92)
             manual = {"a.jpg": {"exclude": [[0.0, 0.0, 0.25, 0.35]]}}
             masker = FakeMasker([(20, 20, 60, 70, True)])
-            with self.assertRaises(fm.FaceMaskingError):
-                fm.mask_directory(source, target, manual, masker=masker)
-            self.assertFalse((target / fm.REPORT_NAME).exists())
-            discovered = fm.mask_directory(source, target, manual, masker=masker, discover=True)
-            self.assertEqual(discovered["excludeAudit"][0]["strongExcluded"], 1)
+            for discover in (False, True):
+                with self.subTest(discover=discover), self.assertRaises(fm.FaceMaskingError):
+                    fm.mask_directory(source, target, manual, masker=masker, discover=discover)
+                self.assertFalse((target / fm.REPORT_NAME).exists())
 
     def test_orientation_is_baked_and_gps_is_dropped_from_the_copy(self):
         with tempfile.TemporaryDirectory() as temp:

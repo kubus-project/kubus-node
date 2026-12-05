@@ -1,0 +1,5 @@
+{
+  "kind": "procedural-shapes-only",
+  "pixels": "generated in unit tests from rectangles and ellipses",
+  "allowMediaFiles": false
+}

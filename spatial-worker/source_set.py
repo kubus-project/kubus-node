@@ -186,28 +186,31 @@ def prepare_source_set(
         inputs.append(entry)
         staging = work / f"clip_{index:02d}"
         shutil.rmtree(staging, ignore_errors=True)
+        first = len(video_names)
+        regions: list | None = None
+        clip_review: list = []
+
+        def mask_selected(directory: pathlib.Path, selected: list) -> None:
+            nonlocal regions
+            if review is not None:
+                for position, name in enumerate(selected):
+                    copy_original(directory / name, review.root / "original" / f"video_{first + position:05d}.jpg")
+            progress("masking_faces", {"images": len(selected)})
+            regions = mask_frame_sequence(masker, directory, selected, review=clip_review)
+
         try:
             seconds: list = []
             try:
                 names, _info, _selection = select_video_frames(
                     runner, capture, work, progress, destination=staging, prefix=f"clip{index:02d}",
                     seconds=seconds, masking_requested=mask, video=clip,
+                    after_selection=mask_selected if mask else None,
                 )
             except WorkerError as error:
                 if error.code == "raw_frames_not_removed":
                     raise
                 entry["reason"] = error.code
                 continue
-            first = len(video_names)  # the dataset numbers of this clip's frames, in order
-            if review is not None:
-                # The unmasked frames are kept for the review before masking rewrites them in place.
-                for position, name in enumerate(names):
-                    copy_original(staging / name, review.root / "original" / f"video_{first + position:05d}.jpg")
-            if mask:
-                progress("masking_faces", {"images": len(names)})
-                regions = mask_frame_sequence(masker, staging, names, review=(clip_review := []))
-            else:
-                regions, clip_review = None, []
             clip_names = []
             for position, name in enumerate(names):
                 target = f"video_{len(video_names):05d}.jpg"
@@ -373,7 +376,7 @@ def _check_regions_against_stage_a(review: dict, previous: dict) -> None:
         if not isinstance(expected, list) or len(expected) != len(images):
             raise _mismatch(part)
         for image, count in zip(images, expected):
-            if sum(1 for region in image["regions"] if region["kind"] == "masked") != count:
+            if len(image["regions"]) != count:
                 raise _mismatch(part)
 
 
@@ -398,13 +401,12 @@ def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
 def _check_fills(source: pathlib.Path, image: dict) -> None:
     """A rebuilt image's masked boxes must lie on the fills stage A wrote, in stage A's copy of the image.
 
-    A masked box the artist shows is rebuilt from the unmasked original, so it reveals whatever lies under it. A box the
-    review moved, or edited, onto a region stage A never filled would unmask that region, so each box must lie on a flat
-    fill in the copy. The other direction, a fill that no box names, is `_check_covered`.
+    A box rebuilt from the unmasked original must lie on a flat fill in the stage A copy. The other direction, a fill that
+    no masked box names, is `_check_covered`.
     """
     if not source.is_file():
         raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
-    masked = [region["box"] for region in image["regions"] if region["kind"] == "masked"]
+    masked = [region["box"] for region in image["regions"]]
     if masked and not fills_are_flat(source, masked, image["width"], image["height"]):
         raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} does not hold the mask fills its review names", 422)
 
@@ -413,12 +415,12 @@ def _check_covered(source: pathlib.Path, original: pathlib.Path, image: dict) ->
     """Every fill stage A put in the copy must be named by a masked box of the review, or the rebuild unmasks it.
 
     `_check_fills` cannot see this. A masked box moved off a face onto a flat wall lies on a fill, so it passes, but the
-    face then has no box, and the rebuild from the original writes it unmasked. The copy is compared with the review's
+    face then has no box, and the rebuild from the original could write it unmasked. The copy is compared with the review's
     original here, pixel by pixel (`mask_review.fills_are_covered`), before anything is written.
     """
     if not original.is_file():
         raise WorkerError("mask_review_invalid", "The review set has no unmasked original for an image that changed", 422)
-    masked = [region["box"] for region in image["regions"] if region["kind"] == "masked"]
+    masked = [region["box"] for region in image["regions"]]
     if not fills_are_covered(original, source, masked, image["width"], image["height"]):
         raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} has a fill its mask review does not name", 422)
 
@@ -440,11 +442,11 @@ def _refuse_shared_directory(capture: pathlib.Path, work: pathlib.Path) -> None:
 def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
     """Stage B (`reviewed_set`): the artist's decisions applied to stage A's dataset, from the review set's originals.
 
-    Only images whose masking changed are rebuilt (from their unmasked originals, every box still masked filled with the
-    same flat fill as stage A). Unchanged images are copied byte-identical. When nothing changed and nothing was left out,
+    Only images whose masking changed are rebuilt (from their private unmasked originals, every face region filled with
+    the same flat fill as stage A). Unchanged blurred images are copied byte-identical. When nothing changed and nothing was left out,
     the poses are copied and COLMAP does not run; otherwise they are solved again on the final images. This never runs the
-    detector. It writes an unmasked pixel to `work/dataset` only inside a region the artist chose to show; every other pixel
-    of every region is filled. Returns the parts of the prepared record; the caller adds the worker version and writes
+    detector. A compatibility `show` action is resolved as `mask`; no source pixel is restored in `work/dataset`. Returns
+    the parts of the prepared record; the caller adds the worker version and writes
     `prepared.json`.
     """
     _refuse_shared_directory(capture, work)

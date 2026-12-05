@@ -92,17 +92,17 @@ async function newStore() {
 }
 
 describe('face-masking policy', () => {
-  it('masks a capture bound to an artwork by default and honours an explicit choice either way', () => {
+  it('requires worker blur for every capture and ignores the legacy opt-out', () => {
     expect(resolveMasking({ artworkId: 'art-1' })).toBe(true);
-    expect(resolveMasking({})).toBe(false);
-    expect(resolveMasking({ artworkId: 'art-1', maskFaces: false })).toBe(false);
+    expect(resolveMasking({})).toBe(true);
+    expect(resolveMasking({ artworkId: 'art-1', maskFaces: false })).toBe(true);
     expect(resolveMasking({ maskFaces: true })).toBe(true);
   });
 
-  it('gives a capture that predates the feature the default for its artwork', () => {
+  it('reads legacy records as worker-blurred even when masking is absent or says none', () => {
     expect(effectiveMasking({ artworkId: 'art-1' })).toEqual({ photos: 'worker', video: 'worker' });
-    expect(effectiveMasking({})).toEqual({ photos: 'none', video: 'none' });
-    expect(effectiveMasking({ artworkId: 'art-1', faceMasking: { photos: 'none', video: 'none' } })).toEqual({ photos: 'none', video: 'none' });
+    expect(effectiveMasking({})).toEqual({ photos: 'worker', video: 'worker' });
+    expect(effectiveMasking({ artworkId: 'art-1', faceMasking: { photos: 'none', video: 'none' } })).toEqual({ photos: 'worker', video: 'worker' });
   });
 });
 
@@ -147,33 +147,36 @@ describe('premasked photo report', () => {
 });
 
 describe('capture import records the masking decision', () => {
-  it('records worker masking for a capture bound to an artwork, none without, and none when opted out', async () => {
+  it('records worker masking and a disabled all-blur keep record for every new import', async () => {
     const { dir, captures } = await newStore();
     await writePhotos(path.join(dir, 'a'), 9);
     const bound = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1', capturedAt: '2026-08-17T06:00:00Z' });
     expect(bound.faceMasking).toEqual({ photos: 'worker' });
+    expect(bound.faceKeep).toEqual({ schema: 'kubus.face-keep/1', defaultAction: 'blur', enabled: false, decisions: [] });
     const unbound = await captures.importPhotoDirectory(path.join(dir, 'a'), {});
-    expect(unbound.faceMasking).toEqual({ photos: 'none' });
+    expect(unbound.faceMasking).toEqual({ photos: 'worker' });
     const optedOut = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1', maskFaces: false });
-    expect(optedOut.faceMasking).toEqual({ photos: 'none', optedOut: true });
+    expect(optedOut.faceMasking).toEqual({ photos: 'worker' });
     const forced = await captures.importPhotoDirectory(path.join(dir, 'a'), { maskFaces: true });
     expect(forced.faceMasking).toEqual({ photos: 'worker' });
   });
 
-  it('records premasked photos with the report, and keeps the unmasked originals out of the store by design', async () => {
+  it('validates an operator report but never persists its claim as masking authority', async () => {
     const { dir, captures } = await newStore();
     const source = path.join(dir, 'masked', 'mural');
     const written = await writePhotos(source, 9);
     await fs.writeFile(path.join(source, FACE_MASKING_REPORT_NAME), JSON.stringify(reportFor(written, [2, 0, 1, 0, 0, 3, 0, 0, 0])));
     const capture = await captures.importPhotoDirectory(source, { artworkId: 'art-1' });
-    expect(capture.faceMasking).toMatchObject({ photos: 'premasked', report: { images: 9, regions: 6, imagesWithRegions: 3, regionsPerImage: [2, 0, 1, 0, 0, 3, 0, 0, 0] } });
+    expect(capture.faceMasking).toEqual({ photos: 'worker' });
     // The report file is not an image: it is skipped, never stored in the capture.
     expect(capture.skippedFiles).toBe(1);
     expect(await fs.readdir(path.join(capture.directory, 'photos'))).toHaveLength(9);
-    expect(JSON.stringify(await fs.readdir(capture.directory))).not.toContain('masking');
+    const stored = JSON.parse(await fs.readFile(path.join(capture.directory, 'capture.json'), 'utf8'));
+    expect(stored.metadata).not.toHaveProperty('faceMasking');
+    expect(stored.metadata).not.toHaveProperty('faceKeep');
   });
 
-  it('refuses a report that does not match the photos, or one that opts out of masking', async () => {
+  it('refuses a report that does not match the photos, while legacy opt-outs still create a blurred capture', async () => {
     const { dir, captures } = await newStore();
     const source = path.join(dir, 'masked', 'mural');
     const written = await writePhotos(source, 9);
@@ -181,38 +184,39 @@ describe('capture import records the masking decision', () => {
     await fs.writeFile(path.join(source, 'Mural-3.jpg'), jpeg(77)); // changed after masking
     await expect(captures.importPhotoDirectory(source, { artworkId: 'art-1' })).rejects.toMatchObject({ code: 'face_masking_report_mismatch' });
     await fs.writeFile(path.join(source, 'Mural-3.jpg'), written[2]!);
-    await expect(captures.importPhotoDirectory(source, { artworkId: 'art-1', maskFaces: false })).rejects.toMatchObject({ code: 'face_masking_conflict' });
+    expect((await captures.importPhotoDirectory(source, { artworkId: 'art-1', maskFaces: false })).faceMasking).toMatchObject({ photos: 'worker' });
     await fs.writeFile(path.join(source, FACE_MASKING_REPORT_NAME), '{ not json');
     await expect(captures.importPhotoDirectory(source, { artworkId: 'art-1' })).rejects.toMatchObject({ code: 'face_masking_report_invalid' });
-    expect(captures.list()).toHaveLength(0);
+    expect(captures.list()).toHaveLength(1);
+    expect(captures.list()[0]!.faceMasking).toMatchObject({ photos: 'worker' });
   });
 
-  it('masks video by default for a bound capture, and a video added later keeps the photos masking and decides for itself', async () => {
+  it('masks video and mixed-capture media even when legacy imports request no masking', async () => {
     const { dir, captures } = await newStore();
     const video = path.join(dir, 'later.mp4');
     await fs.writeFile(video, fakeMp4());
     const imported = await captures.importVideoFile(video, { artworkId: 'art-1' });
     expect(imported.faceMasking).toEqual({ video: 'worker' });
-    expect((await captures.importVideoFile(video, { artworkId: 'art-1', maskFaces: false })).faceMasking).toEqual({ video: 'none', optedOut: true });
+    expect((await captures.importVideoFile(video, { artworkId: 'art-1', maskFaces: false })).faceMasking).toEqual({ video: 'worker' });
 
     const source = path.join(dir, 'masked');
     const written = await writePhotos(source, 9);
     await fs.writeFile(path.join(source, FACE_MASKING_REPORT_NAME), JSON.stringify(reportFor(written, [1, 0, 0, 0, 0, 0, 0, 0, 0])));
     const base = await captures.importPhotoDirectory(source, { artworkId: 'art-1' });
     const mixed = await captures.addVideoToCapture(base.id, video, {});
-    expect(mixed.faceMasking).toMatchObject({ photos: 'premasked', video: 'worker', report: { images: 9, regions: 1 } });
+    expect(mixed.faceMasking).toEqual({ photos: 'worker', video: 'worker' });
     const mixedOptOut = await captures.addVideoToCapture(base.id, video, { maskFaces: false });
-    expect(mixedOptOut.faceMasking).toMatchObject({ photos: 'premasked', video: 'none', optedOut: true });
+    expect(mixedOptOut.faceMasking).toMatchObject({ photos: 'worker', video: 'worker' });
 
-    // Photos that are unmasked only by default (no artwork) stay "by default" when a video is added with --no-mask-faces.
+    // Private imports and video extensions follow the same conservative blur policy.
     const plain = path.join(dir, 'plain');
     await writePhotos(plain, 9);
     const unbound = await captures.importPhotoDirectory(plain, {});
     const unboundMixed = await captures.addVideoToCapture(unbound.id, video, { maskFaces: false });
-    expect(unboundMixed.faceMasking).toEqual({ photos: 'none', video: 'none' });
-    // An opt-out on the base capture carries over to the capture built from it.
+    expect(unboundMixed.faceMasking).toEqual({ photos: 'worker', video: 'worker' });
+    // A legacy opt-out does not create an unmasked duplicate capture.
     const chosen = await captures.importPhotoDirectory(plain, { maskFaces: false });
-    expect((await captures.addVideoToCapture(chosen.id, video, {})).faceMasking).toEqual({ photos: 'none', video: 'none', optedOut: true });
+    expect((await captures.addVideoToCapture(chosen.id, video, {})).faceMasking).toEqual({ photos: 'worker', video: 'worker' });
   });
 
   it('survives a restart of the capture store', async () => {
@@ -221,12 +225,13 @@ describe('capture import records the masking decision', () => {
     const capture = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1' });
     const reopened = new CaptureStore(dir, store);
     expect(reopened.get(capture.id).faceMasking).toEqual({ photos: 'worker' });
+    expect(reopened.get(capture.id).faceKeep).toEqual({ schema: 'kubus.face-keep/1', defaultAction: 'blur', enabled: false, decisions: [] });
   });
 });
 
 describe('client claims about masking are ignored', () => {
-  it('drops faceMasking from metadata a paired client uploads', () => {
-    const payload = { metadata: { kind: 'photos', faceMasking: { photos: 'none' }, frameCount: 3, derivedFromCaptureId: 'cap-1', capturedBy: 'Someone', mediaCapturedAt: { photos: '2020-01-01T00:00:00Z' } } };
+  it('drops masking and keep claims from metadata a paired client uploads', () => {
+    const payload = { metadata: { kind: 'photos', faceMasking: { photos: 'none' }, faceKeep: { schema: 'kubus.face-keep/1', enabled: true }, frameCount: 3, derivedFromCaptureId: 'cap-1', capturedBy: 'not-a-person-reference', mediaCapturedAt: { photos: '2020-01-01T00:00:00Z' } } };
     dropClientProvenanceClaims(payload);
     // The masking decision, the capture a revision derives from, the operator label and the per-medium times are the Node's to write.
     expect(payload.metadata).toEqual({ kind: 'photos', frameCount: 3 });
@@ -263,7 +268,7 @@ describe('masking in the job and the record', () => {
     const bodies: any[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url.endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: WORKER_ID, gpu: { available: true, name: 'RTX' }, capabilities: ['spatial.reconstruct'], inputModes: ['frames', 'video', 'photos', 'mixed'], ...(options.faceMasking === false ? {} : { faceMasking: true, ...(options.faceReviewImages === false ? {} : { faceReviewImages: true }) }) }), { status: 200 });
+      if (url.endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', cleanupProtocol: 1, workerInstanceId: WORKER_ID, gpu: { available: true, name: 'RTX' }, capabilities: ['spatial.reconstruct'], inputModes: ['frames', 'video', 'photos', 'mixed'], ...(options.faceMasking === false ? {} : { faceMasking: true, faceMaskingPolicy: 'blur-all/1', ...(options.faceReviewImages === false ? {} : { faceReviewImages: true }) }) }), { status: 200 });
       if (url.endsWith('/v1/jobs/cancel')) return new Response(JSON.stringify({ ...JSON.parse(String(init?.body)), cleanupProtocol: 1, quiescent: true }));
       if (url.endsWith('/v1/process')) {
         const body = JSON.parse(String(init?.body ?? '{}'));
@@ -355,7 +360,7 @@ describe('masking in the job and the record', () => {
     expect(missingMasking(undefined, undefined)).toEqual([]);
   });
 
-  it('refuses a worker that cannot mask faces before reserving it', async () => {
+  it('refuses a worker that cannot prove blur-all capability before reserving it', async () => {
     const { dir, captures, jobs, bodies } = await setup({ faceMasking: false });
     await writePhotos(path.join(dir, 'a'), 9);
     const capture = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1' });
@@ -363,15 +368,15 @@ describe('masking in the job and the record', () => {
     await settle(jobs, job.id);
     expect(jobs.get(job.id).error?.code).toBe('worker_face_masking_unsupported');
     expect(bodies).toHaveLength(0);
-    // An opted-out capture needs no such worker.
+    // Legacy opt-out requests are discarded and still require an always-blurring worker.
     const optedOut = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1', maskFaces: false });
     const plain = await jobs.create('spatial.reconstruct', { captureId: optedOut.id });
-    expect(plain.input).not.toHaveProperty('maskFaces');
+    expect(plain.input).toMatchObject({ maskFaces: { photos: true, video: false } });
     await settle(jobs, plain.id);
-    expect(jobs.get(plain.id).state).toBe('completed');
+    expect(jobs.get(plain.id).error?.code).toBe('worker_face_masking_unsupported');
     // The decision is the Node's: what a caller sends for `maskFaces` is dropped, whichever way it points.
     const forced = await jobs.create('spatial.reconstruct', { captureId: optedOut.id, maskFaces: { photos: true, video: true } });
-    expect(forced.input).not.toHaveProperty('maskFaces');
+    expect(forced.input).toMatchObject({ maskFaces: { photos: true, video: false } });
     await settle(jobs, forced.id);
     const masked = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1' });
     const lowered = await jobs.create('spatial.reconstruct', { captureId: masked.id, maskFaces: { photos: false, video: false } });
@@ -379,27 +384,27 @@ describe('masking in the job and the record', () => {
     await settle(jobs, lowered.id);
   });
 
-  it('does not ask for masking of premasked photos and carries the operator report into the record', async () => {
+  it('remasks photos with the worker even when import supplied a prior masking report', async () => {
     const { dir, store, captures, jobs, bodies } = await setup();
     const source = path.join(dir, 'masked');
     const written = await writePhotos(source, 9);
     await fs.writeFile(path.join(source, FACE_MASKING_REPORT_NAME), JSON.stringify(reportFor(written, [2, 0, 1, 0, 0, 3, 0, 0, 0])));
     const capture = await captures.importPhotoDirectory(source, { artworkId: 'art-1' });
     const job = await jobs.create('spatial.reconstruct', { captureId: capture.id });
-    expect(job.input).not.toHaveProperty('maskFaces');
+    expect(job.input).toMatchObject({ maskFaces: { photos: true, video: false } });
     await settle(jobs, job.id);
     expect(jobs.get(job.id).state).toBe('completed');
-    expect(bodies[0].input).not.toHaveProperty('maskFaces');
+    expect(bodies[0].input.maskFaces).toEqual({ photos: true, video: false });
     const [record] = records(store);
     const masking = record!.manifest.captureProvenance.derivation.faceMasking;
-    expect(masking).toMatchObject({ ran: true, photos: { source: 'premasked', attestation: 'operator_report', weightsPinned: true, detector: 'YuNet', weightsSha256: PINNED_WEIGHTS_SHA256, images: 9, regions: 6, imagesWithRegions: 3 } });
+    expect(masking).toMatchObject({ ran: true, photos: { source: 'worker', weightsPinned: true, detector: 'YuNet', weightsSha256: PINNED_WEIGHTS_SHA256, images: 9, regions: 3, imagesWithRegions: 2 } });
     expect(JSON.stringify(record!.manifest)).not.toMatch(/regionsPerImage|manualAdded|manualExcluded/);
-    // The per-image counts of the operator's report stay in the private capture record.
-    expect((captures.get(capture.id).faceMasking?.report as any).regionsPerImage).toEqual([2, 0, 1, 0, 0, 3, 0, 0, 0]);
-    expect(record!.manifest.processing.faceMasking).toMatchObject({ ran: true, photos: { source: 'premasked', regions: 6 } });
+    // The report remains an import integrity check, not an authority or persisted masking claim.
+    expect(captures.get(capture.id).faceMasking).toEqual({ photos: 'worker' });
+    expect(record!.manifest.processing.faceMasking).toMatchObject({ ran: true, photos: { source: 'worker', regions: 3 } });
   });
 
-  it('masks the video part of a mixed capture while the premasked photos are left to the report', async () => {
+  it('masks both parts of a mixed capture, even when photos have a prior masking report', async () => {
     const { dir, store, captures, jobs, bodies } = await setup();
     const source = path.join(dir, 'masked');
     const written = await writePhotos(source, 9);
@@ -409,17 +414,16 @@ describe('masking in the job and the record', () => {
     await fs.writeFile(video, fakeMp4());
     const mixed = await captures.addVideoToCapture(base.id, video, {});
     const job = await jobs.create('spatial.reconstruct', { captureId: mixed.id });
-    expect(job.input).toMatchObject({ mode: 'mixed', maskFaces: { photos: false, video: true } });
+    expect(job.input).toMatchObject({ mode: 'mixed', maskFaces: { photos: true, video: true } });
     await settle(jobs, job.id);
-    expect(bodies[0].input.maskFaces).toEqual({ photos: false, video: true });
+    expect(bodies[0].input.maskFaces).toEqual({ photos: true, video: true });
     const masking = records(store)[0]!.manifest.captureProvenance.derivation.faceMasking;
-    expect(masking).toMatchObject({ ran: true, photos: { source: 'premasked', images: 9 }, video: { source: 'worker', images: 48 } });
+    expect(masking).toMatchObject({ ran: true, photos: { source: 'worker', images: 9 }, video: { source: 'worker', images: 48 } });
   });
 
-  it('records that masking did not run for an opted-out capture, and says nothing for posed frames', () => {
-    expect(faceMaskingProvenance({ kind: 'photos', artworkId: 'art-1', faceMasking: { photos: 'none' } }, undefined)).toEqual({ ran: false });
-    // A posed-frame package never passes the worker's intake: the record says so instead of staying silent.
-    expect(faceMaskingProvenance({ kind: 'frames', artworkId: 'art-1' }, undefined)).toEqual({ ran: false, reason: 'posed_frames_not_masked' });
+  it('records worker blur for legacy opted-out photos and posed frames', () => {
+    expect(faceMaskingProvenance({ kind: 'photos', artworkId: 'art-1', faceMasking: { photos: 'none' } }, undefined)).toMatchObject({ ran: true, photos: { source: 'worker' } });
+    expect(faceMaskingProvenance({ kind: 'frames', artworkId: 'art-1', faceMasking: { photos: 'worker' } }, { faceMasking: { photos: part(9) } })).toMatchObject({ ran: true, photos: { source: 'worker', images: 9 } });
     expect(faceMaskingProvenance({ kind: 'video', artworkId: 'art-1', faceMasking: { video: 'worker' } }, { faceMasking: { video: part(48) } })).toMatchObject({ ran: true, video: { source: 'worker', images: 48 } });
     // What the worker reports is bounded: unknown keys and non-count arrays are dropped.
     const clean = faceMaskingProvenance({ kind: 'photos', faceMasking: { photos: 'worker' } }, { faceMasking: { photos: { ...part(9), coordinates: [[1, 2]], regionsPerImage: ['x'] } } }) as any;
@@ -486,8 +490,10 @@ describe('masking in the job and the record', () => {
 
   it('keeps the flagged masked copies of a video job (with where in the footage they are) and of premasked photos from the capture itself', async () => {
     const { dir, store, captures, jobs } = await setup({
-      files: ['selected_frames/frame_00011.jpg'],
-      report: () => ({ video: { ...part(48), needsLook: { images: 1, largeBelowCertain: 1, items: [{ image: 12, largeBelowCertain: 1, file: 'selected_frames/frame_00011.jpg', seconds: 41.3 }] } } }),
+      files: ['selected_frames/frame_00011.jpg', 'dataset/images/photo_00004.jpg'],
+      report: (requested) => requested?.video
+        ? { video: { ...part(48), needsLook: { images: 1, largeBelowCertain: 1, items: [{ image: 12, largeBelowCertain: 1, file: 'selected_frames/frame_00011.jpg', seconds: 41.3 }] } } }
+        : { photos: { ...part(9), needsLook: { images: 1, largeBelowCertain: 1, items: [{ image: 4, largeBelowCertain: 1, file: 'dataset/images/photo_00004.jpg' }] } } },
     });
     await fs.writeFile(path.join(dir, 'clip.mp4'), fakeMp4());
     const video = await captures.importVideoFile(path.join(dir, 'clip.mp4'), { artworkId: 'art-1' });
@@ -509,8 +515,8 @@ describe('masking in the job and the record', () => {
     await settle(jobs, photoJob.id);
     expect(jobs.get(photoJob.id).error).toBeUndefined();
     const second = records(store).find((entry) => entry.manifest.artworkId === 'art-2') as any;
-    expect(second.faceReview).toMatchObject({ pending: 1, items: [{ part: 'photos', image: 4, file: 'photos-00004.jpg', largeBelowCertain: 2 }] });
-    expect((await fs.readFile(path.join(dir, 'private', 'face-review', second.id, 'photos-00004.jpg')))).toEqual(written[3]);
+    expect(second.faceReview).toMatchObject({ pending: 1, items: [{ part: 'photos', image: 4, file: 'photos-00004.jpg', largeBelowCertain: 1 }] });
+    expect((await fs.readFile(path.join(dir, 'private', 'face-review', second.id, 'photos-00004.jpg'))).toString()).toBe('masked dataset/images/photo_00004.jpg');
   });
 
   it('fails the job, with no record and no kept copies, when a flagged image has no copy to keep, and refuses a worker that cannot name them', async () => {
@@ -544,32 +550,36 @@ describe('masking in the job and the record', () => {
     expect(warning.message).not.toContain('large detection');
   });
 
-  it('refuses a job that binds a capture imported without an artwork and without masking to an artwork', async () => {
+  it('allows an unbound blurred capture to receive an artwork at job time', async () => {
     const { dir, store, captures, jobs } = await setup();
     await writePhotos(path.join(dir, 'a'), 9);
     const unbound = await captures.importPhotoDirectory(path.join(dir, 'a'), {});
-    expect(unbound.faceMasking).toEqual({ photos: 'none' });
-    // The default of a private capture is not a choice: naming an artwork at job time would publish unmasked pixels under it.
-    await expect(jobs.create('spatial.reconstruct', { captureId: unbound.id, artworkId: 'art-1' })).rejects.toMatchObject({ statusCode: 422, code: 'job_artwork_binds_unmasked_capture' });
-    expect(Object.keys(store.snapshot().jobs ?? {})).toHaveLength(0);
+    expect(unbound.faceMasking).toEqual({ photos: 'worker' });
+    const boundLater = await jobs.create('spatial.reconstruct', { captureId: unbound.id, artworkId: 'art-1' });
+    expect(boundLater.input.maskFaces).toMatchObject({ photos: true });
+    await settle(jobs, boundLater.id);
     // A record needs an artwork and import would refuse after the GPU run: the job is refused before it.
     await expect(jobs.create('spatial.reconstruct', { captureId: unbound.id })).rejects.toMatchObject({ statusCode: 422, code: 'job_artwork_required' });
     await expect(jobs.create('spatial.reconstruct', { captureId: unbound.id, artworkId: '' })).rejects.toMatchObject({ code: 'job_artwork_required' });
-    expect(Object.keys(store.snapshot().jobs ?? {})).toHaveLength(0);
+    expect(Object.keys(store.snapshot().jobs ?? {})).toHaveLength(1);
   });
 
-  it('refuses the same for video and for the video part of a mixed capture', async () => {
+  it('keeps video and mixed captures blurred when later bound to an artwork', async () => {
     const { dir, captures, jobs } = await setup();
     await fs.writeFile(path.join(dir, 'clip.mp4'), fakeMp4());
     const video = await captures.importVideoFile(path.join(dir, 'clip.mp4'), {});
-    await expect(jobs.create('spatial.reconstruct', { captureId: video.id, artworkId: 'art-1' })).rejects.toMatchObject({ code: 'job_artwork_binds_unmasked_capture' });
+    const videoJob = await jobs.create('spatial.reconstruct', { captureId: video.id, artworkId: 'art-1' });
+    expect(videoJob.input.maskFaces).toMatchObject({ video: true });
+    await settle(jobs, videoJob.id);
     await writePhotos(path.join(dir, 'a'), 9);
     const mixed = await captures.importPhotoDirectory(path.join(dir, 'a'), { videoPath: path.join(dir, 'clip.mp4') });
-    expect(mixed.faceMasking).toMatchObject({ photos: 'none', video: 'none' });
-    await expect(jobs.create('spatial.reconstruct', { captureId: mixed.id, artworkId: 'art-1' })).rejects.toMatchObject({ code: 'job_artwork_binds_unmasked_capture' });
+    expect(mixed.faceMasking).toMatchObject({ photos: 'worker', video: 'worker' });
+    const mixedJob = await jobs.create('spatial.reconstruct', { captureId: mixed.id, artworkId: 'art-1' });
+    expect(mixedJob.input.maskFaces).toMatchObject({ photos: true, video: true });
+    await settle(jobs, mixedJob.id);
   });
 
-  it('accepts an artwork at job time for a capture masked on request, one imported for an artwork, and an explicit opt-out', async () => {
+  it('ignores legacy opt-outs and always masks new, bound, and retried imports', async () => {
     const { dir, store, captures, jobs } = await setup();
     await writePhotos(path.join(dir, 'a'), 9);
     const forced = await captures.importPhotoDirectory(path.join(dir, 'a'), { maskFaces: true });
@@ -581,15 +591,15 @@ describe('masking in the job and the record', () => {
     const boundJob = await jobs.create('spatial.reconstruct', { captureId: bound.id, artworkId: 'art-3' });
     expect(boundJob.input).toMatchObject({ maskFaces: { photos: true } });
     await settle(jobs, boundJob.id);
-    // An explicit --no-mask-faces is stored as a choice and is a different capture from the default one.
+    // An explicit legacy --no-mask-faces request cannot disable masking or create a separate unsafe record.
     const chosen = await captures.importPhotoDirectory(path.join(dir, 'a'), { maskFaces: false });
-    expect(chosen.faceMasking).toEqual({ photos: 'none', optedOut: true });
-    expect(chosen.id).not.toBe((await captures.importPhotoDirectory(path.join(dir, 'a'), {})).id);
+    expect(chosen.faceMasking).toEqual({ photos: 'worker' });
+    expect(chosen.id).toBe((await captures.importPhotoDirectory(path.join(dir, 'a'), {})).id);
     const chosenJob = await jobs.create('spatial.reconstruct', { captureId: chosen.id, artworkId: 'art-4' });
-    expect(chosenJob.input.maskFaces).toBeUndefined();
+    expect(chosenJob.input.maskFaces).toMatchObject({ photos: true });
     await settle(jobs, chosenJob.id);
     const done = Object.values(store.snapshot().spatial ?? {}) as Array<{ manifest: any }>;
-    expect(done.find((record) => record.manifest.artworkId === 'art-4')!.manifest.processing.faceMasking).toEqual({ ran: false, reason: 'operator_opted_out' });
+    expect(done.find((record) => record.manifest.artworkId === 'art-4')!.manifest.processing.faceMasking).toMatchObject({ ran: true, photos: { source: 'worker' } });
   });
 
   it('does not warn when masking flagged nothing', async () => {
@@ -601,15 +611,15 @@ describe('masking in the job and the record', () => {
     expect((jobs.get(job.id) as any).logs.some((entry: { level: string }) => entry.level === 'warn')).toBe(false);
   });
 
-  it('numbers a masked re-run as a face_masking revision of the unmasked record, with the operator note', async () => {
+  it('keeps a legacy opt-out blurred on import and rerun, with the operator note', async () => {
     const { dir, store, captures, jobs } = await setup();
     await writePhotos(path.join(dir, 'a'), 9);
     const first = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1', maskFaces: false });
     const before = await jobs.create('spatial.reconstruct', { captureId: first.id });
     await settle(jobs, before.id);
     const [old] = records(store);
-    expect(old!.manifest.captureProvenance.derivation.faceMasking).toEqual({ ran: false, reason: 'operator_opted_out' });
-    expect(old!.manifest.processing.faceMasking).toEqual({ ran: false, reason: 'operator_opted_out' });
+    expect(old!.manifest.captureProvenance.derivation.faceMasking).toMatchObject({ ran: true, photos: { source: 'worker' } });
+    expect(old!.manifest.processing.faceMasking).toMatchObject({ ran: true, photos: { source: 'worker' } });
 
     const source = path.join(dir, 'masked');
     const written = await writePhotos(source, 9);
@@ -619,14 +629,8 @@ describe('masking in the job and the record', () => {
     const after = await jobs.create('spatial.reconstruct', { captureId: masked.id, previousSpatialId: old!.id, revisionNote: note });
     await settle(jobs, after.id);
     const revision = records(store).find((record) => record.id !== old!.id)!;
-    expect(revision.manifest.revision).toMatchObject({ number: 2, reason: 'face_masking', note });
-    // The manifest must not point back at the unmasked record, its manifest, or the capture holding the unmasked photos.
-    expect(revision.manifest.revision).not.toHaveProperty('previousSpatialId');
-    expect(revision.manifest.revision).not.toHaveProperty('previousManifestCid');
-    expect(revision.manifest.revision).not.toHaveProperty('previousCaptureId');
-    expect(JSON.stringify(revision.manifest)).not.toContain(old!.id);
-    expect(JSON.stringify(revision.manifest)).not.toContain(old!.manifestCid);
-    expect(JSON.stringify(revision.manifest)).not.toContain(first.id);
+    expect(revision.manifest.revision).toMatchObject({ number: 2, reason: 'resolve', note });
+    expect(revision.manifest.processing.faceMasking).toMatchObject({ ran: true, photos: { source: 'worker' } });
 
     // A further masked re-run is a plain re-solve: the earlier record was already masked.
     const again = await jobs.create('spatial.reconstruct', { captureId: masked.id, previousSpatialId: revision.id });
@@ -637,7 +641,7 @@ describe('masking in the job and the record', () => {
     await expect(jobs.create('spatial.reconstruct', { captureId: masked.id, revisionNote: 5 })).rejects.toMatchObject({ code: 'job_revision_note_invalid' });
   });
 
-  it('never links a masked revision to an unmasked record, even when a video is added in the same step', async () => {
+  it('records a video-added revision when legacy opt-out metadata was present', async () => {
     const { dir, store, captures, jobs } = await setup();
     await writePhotos(path.join(dir, 'a'), 9);
     const legacy = await captures.importPhotoDirectory(path.join(dir, 'a'), { artworkId: 'art-1', maskFaces: false });
@@ -651,11 +655,8 @@ describe('masking in the job and the record', () => {
     await settle(jobs, after.id);
     expect(jobs.get(after.id).state).toBe('completed');
     const revision = records(store).find((record) => record.id !== old!.id)!;
-    expect(revision.manifest.revision).toEqual({ number: 2, reason: 'face_masking', inputs: { captureKind: 'mixed', photos: 9, video: true } });
-    const text = JSON.stringify(revision.manifest);
-    expect(text).not.toContain(old!.id);
-    expect(text).not.toContain(old!.manifestCid);
-    expect(text).not.toContain(legacy.id);
+    expect(revision.manifest.revision).toMatchObject({ number: 2, reason: 'video_added', inputs: { captureKind: 'mixed', photos: 9, video: true }, previousSpatialId: old!.id });
+    expect(revision.manifest.processing.faceMasking).toMatchObject({ ran: true, photos: { source: 'worker' }, video: { source: 'worker' } });
   });
 
   it('refuses a superseded record as the one to revise and never links a derived capture to it', async () => {

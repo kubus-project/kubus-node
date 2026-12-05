@@ -6,15 +6,15 @@ import { isPlainObject } from '../captures/capturePackage.js';
 /**
  * Adapts a `kubus.capture/1` directory (the canonical, engine-neutral mobile
  * capture format - RGB + tracked pose + intrinsics, produced by the phone)
- * into a Nerfstudio-compatible dataset (`transforms.json` + `images/`)
+ * into a nerfstudio-compatible dataset (`transforms.json` + `images/`)
  * materialized under a job-private workspace.
  *
- * The phone must never know Nerfstudio exists: `frames.json` carries
+ * The phone must never know nerfstudio exists: `frames.json` carries
  * `poseTranslation`/`poseRotation`/`intrinsics` in the phone's own native
  * (ARCore) convention, and this module is the one place that understands
  * both that format and the engine's. Ownership rationale: the kubus node
  * agent already understands `kubus.capture/1` end to end (capture storage,
- * streaming upload); the worker only needs to understand Nerfstudio. Doing
+ * streaming upload); the worker only needs to understand nerfstudio. Doing
  * the translation here, once, keeps the worker a thin `ns-train` wrapper and
  * keeps the capture format free to add other engines later without touching
  * the phone.
@@ -63,6 +63,11 @@ export interface DatasetBuildResult {
   datasetDirectory: string;
   transformsPath: string;
   sharedIntrinsics: boolean;
+}
+
+export interface DatasetBuildOptions {
+  /** Put source images in an unreferenced staging folder for a worker blur pass before training. */
+  stageImagesForMasking?: boolean;
 }
 
 function isPositiveFiniteNumber(value: unknown): value is number {
@@ -191,12 +196,13 @@ function validateFrames(captureDirectory: string, frames: Array<Record<string, u
 
 /**
  * Reads a `kubus.capture/1` directory's `frames.json` and materializes a
- * Nerfstudio-ready dataset (`transforms.json` + copied `images/`) under
+ * nerfstudio-ready dataset (`transforms.json` + copied `images/`) under
  * `datasetDirectory`. Never touches `captureDirectory`.
  */
 export async function buildNerfstudioDataset(
   captureDirectory: string,
   datasetDirectory: string,
+  options: DatasetBuildOptions = {},
 ): Promise<DatasetBuildResult> {
   const { frames } = await readFramesDocument(captureDirectory);
   const { valid, droppedCount } = validateFrames(captureDirectory, frames);
@@ -207,7 +213,8 @@ export async function buildNerfstudioDataset(
     );
   }
 
-  const imagesDirectory = path.join(datasetDirectory, 'images');
+  const imageFolder = options.stageImagesForMasking ? '.face-source' : 'images';
+  const imagesDirectory = path.join(datasetDirectory, imageFolder);
   await fs.mkdir(imagesDirectory, { recursive: true, mode: 0o700 });
 
   const firstFrame = valid[0];
@@ -221,7 +228,7 @@ export async function buildNerfstudioDataset(
     await fs.copyFile(frame.rgbAbsolutePath, target);
     const transformMatrix = arCorePoseToCameraToWorldMatrix(frame.pose);
     const entry: Record<string, unknown> = {
-      file_path: `images/${fileName}`,
+      file_path: `${imageFolder}/${fileName}`,
       transform_matrix: transformMatrix,
     };
     if (!sharedIntrinsics) {

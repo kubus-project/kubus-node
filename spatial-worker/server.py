@@ -18,7 +18,7 @@ from gpu_tier import classify_vram_tier
 from job_control import JobControl, JobCancelled
 from mask_review import ReviewHolds, review_hold_seconds
 from face_gate import PROVIDER_FACE_REVIEW_CODE, flagged_images
-from face_mask import FaceMaskingError, masking_provenance, missing_review_files
+from face_mask import FaceMaskingError, REPORT_NAME, mask_directory, masking_provenance, missing_review_files
 from photo_pipeline import prepare_photo_dataset
 from scene_frame import analyse_dataset
 from source_set import apply_reviewed_set, prepare_source_set, read_prepared_record, write_prepared_record
@@ -129,6 +129,8 @@ def health() -> dict[str, Any]:
         "maskReview": 1,
         # Face masking of photos and video frames before reconstruction (`input.maskFaces`); see face_mask.py.
         "faceMasking": True,
+        # node jobs refuse workers that do not enforce this policy before training.
+        "faceMaskingPolicy": "blur-all/1",
         # The images face masking flags carry `file` (and a frame's `seconds`) in `needsLook.items`, so the Node can keep
         # a masked copy for the operator to look at before the job's working directory is removed.
         "faceReviewImages": True,
@@ -271,6 +273,73 @@ def require_no_face_review(record: dict) -> None:
         raise WorkerError(PROVIDER_FACE_REVIEW_CODE, f"{flagged} image(s) of the prepared dataset were flagged for a face review; the run stops before training", 422, {"count": flagged})
 
 
+def mask_staged_frame_dataset(dataset: pathlib.Path, output: pathlib.Path) -> dict[str, Any]:
+    """Turn the node's private `.face-source` stage into blurred `images/` before nerfstudio can read it."""
+    transforms_path = dataset / "transforms.json"
+    source = dataset / ".face-source"
+    blurred = dataset / ".face-blurred"
+    try:
+        transforms = json.loads(transforms_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise WorkerError("face_masking_failed", "The staged frame dataset has no readable transforms.json", 422) from error
+    frames = transforms.get("frames") if isinstance(transforms, dict) else None
+    if not isinstance(frames, list) or not frames or not source.is_dir():
+        raise WorkerError("face_masking_failed", "The staged frame dataset is missing its source images", 422)
+    source_names: list[str] = []
+    for frame in frames:
+        relative = frame.get("file_path") if isinstance(frame, dict) else None
+        parsed = pathlib.PurePosixPath(relative) if isinstance(relative, str) else None
+        if parsed is None or parsed.is_absolute() or len(parsed.parts) != 2 or parsed.parts[0] != ".face-source" or parsed.name in ("", ".", ".."):
+            raise WorkerError("face_masking_failed", "A staged frame image path is invalid", 422)
+        source_names.append(parsed.name)
+    if len(set(source_names)) != len(source_names) or set(source_names) != {
+        entry.name for entry in source.iterdir() if entry.is_file() and not entry.is_symlink()
+    }:
+        raise WorkerError("face_masking_failed", "The staged frame images do not match transforms.json", 422)
+    shutil.rmtree(blurred, ignore_errors=True)
+    try:
+        report = mask_directory(source, blurred)
+        if not isinstance(report, dict) or report.get("schema") != "kubus.face-masking/1" or len(report.get("images", [])) != len(frames):
+            raise FaceMaskingError("the face masker did not report every staged frame")
+        by_stem = {entry.stem: entry.name for entry in blurred.iterdir() if entry.is_file() and entry.name != REPORT_NAME}
+        output_names = [by_stem.get(pathlib.Path(name).stem) for name in source_names]
+        if any(name is None for name in output_names) or len(set(output_names)) != len(output_names):
+            raise FaceMaskingError("the blurred frame set does not match the staged images")
+        for frame, name in zip(frames, output_names):
+            frame["file_path"] = f"images/{name}"
+        report_path = blurred / REPORT_NAME
+        if not report_path.is_file():
+            raise FaceMaskingError("the face masker did not write its report")
+        output.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(report_path), str(output / "face-masking-frames.json"))
+        images = dataset / "images"
+        if images.exists():
+            raise FaceMaskingError("a publishable images directory already exists before blur")
+        os.replace(blurred, images)
+        temp_transforms = transforms_path.with_suffix(".json.partial")
+        temp_transforms.write_text(json.dumps(transforms, indent=2) + "\n", encoding="utf-8")
+        os.replace(temp_transforms, transforms_path)
+        shutil.rmtree(source)
+        counts = [int(item["regions"]) for item in report["images"]]
+        review_by_name = {
+            item["image"]: {key: item[key] for key in ("weakExcluded", "largeBelowCertain") if item.get(key)}
+            for item in (report.get("review", {}).get("needsLook", []) if isinstance(report.get("review"), dict) else [])
+            if isinstance(item, dict) and isinstance(item.get("image"), str)
+        }
+        summary = masking_provenance({
+            "version": report.get("detector"), "photos": counts,
+            "photosReview": [review_by_name.get(name, {}) for name in source_names],
+            "photosPositions": list(range(1, len(source_names) + 1)),
+            "photosFiles": [f"dataset/images/{name}" for name in output_names],
+        })
+        if summary is None:
+            raise FaceMaskingError("the face masker returned no provenance")
+        return {"images": len(frames), "faceMasking": summary}
+    except BaseException:
+        shutil.rmtree(blurred, ignore_errors=True)
+        raise
+
+
 def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, mask: bool, review_dir: pathlib.Path | None = None) -> dict[str, Any]:
     """The managed requester's stage: a masked, posed dataset and per-input feedback, without training.
 
@@ -278,7 +347,7 @@ def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, 
     It is kept only by a run that finishes, where the Node then takes it. run_reconstruction records the collect before
     this runs (`begin_review_hold`), so a worker that dies here leaves a record the sweep (mask_review.ReviewHolds) acts on.
     A run that fails, or is cancelled, removes the set here: the unmasked originals must not stay on this host because
-    the Node's cleanup did not reach this directory."""
+    the node's cleanup did not reach this directory."""
     finished = False
     try:
         prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
@@ -343,6 +412,14 @@ def run_reconstruction(request: ProcessRequest):
     mask = request.input.get("maskFaces")
     mask_photos = isinstance(mask, dict) and mask.get("photos") is True
     mask_video = isinstance(mask, dict) and mask.get("video") is True
+    required_masks = {
+        "frames": mask_photos,
+        "photos": mask_photos,
+        "video": mask_video,
+        "mixed": mask_photos and mask_video,
+    }
+    if mode in required_masks and not required_masks[mode]:
+        raise WorkerError("face_masking_required", "This input mode requires the blur-all face-masking policy", 422)
     if mode == "source_set":
         collecting = review_value == "collect"
         if collecting and not (mask_photos or mask_video):
@@ -397,6 +474,11 @@ def run_reconstruction(request: ProcessRequest):
         provenance = {"kind": "prepared", "preparedBy": {
             "workerVersion": record.get("workerVersion"), "sfm": record.get("sfm"), "faceMasking": record.get("faceMasking"),
         }}
+    elif mode == "frames":
+        dataset = capture
+        masked = mask_staged_frame_dataset(dataset, output)
+        provenance = {"kind": "frames", "photos": {"usable": masked["images"]}, "faceMasking": masked["faceMasking"]}
+        require_review_files(output, masked["faceMasking"])
     else:
         dataset = capture
         if not (dataset / "transforms.json").is_file():
