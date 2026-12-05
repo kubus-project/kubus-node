@@ -65,11 +65,6 @@ export interface DatasetBuildResult {
   sharedIntrinsics: boolean;
 }
 
-export interface DatasetBuildOptions {
-  /** Put source images in an unreferenced staging folder for a worker blur pass before training. */
-  stageImagesForMasking?: boolean;
-}
-
 function isPositiveFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
@@ -202,7 +197,6 @@ function validateFrames(captureDirectory: string, frames: Array<Record<string, u
 export async function buildNerfstudioDataset(
   captureDirectory: string,
   datasetDirectory: string,
-  options: DatasetBuildOptions = {},
 ): Promise<DatasetBuildResult> {
   const { frames } = await readFramesDocument(captureDirectory);
   const { valid, droppedCount } = validateFrames(captureDirectory, frames);
@@ -213,7 +207,8 @@ export async function buildNerfstudioDataset(
     );
   }
 
-  const imageFolder = options.stageImagesForMasking ? '.face-source' : 'images';
+  // Posed capture pixels are source material: never place them in Nerfstudio's `images/` path before blur.
+  const imageFolder = '.face-source';
   const imagesDirectory = path.join(datasetDirectory, imageFolder);
   await fs.mkdir(imagesDirectory, { recursive: true, mode: 0o700 });
 

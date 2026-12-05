@@ -1,33 +1,27 @@
-"""The mask review: what a person looks at, and decides, before a masked dataset is trained.
+"""The mask review: blurred images and region positions retained before a masked dataset is trained.
 
 Stage A is `source_set` with `input.maskReview: "collect"`. Beside the masked dataset it keeps a private review set in
 the job's output directory:
 
-    review/review.json                 the manifest: every image, its input file, its size and its regions
-    review/original/<name>.jpg         every image, unmasked, upright, sRGB, at the dataset's size (never leaves the Node)
-    review/thumb/<name>.jpg            every image with every region blurred (the "Blurred" view), long side 1024
-    review/thumb-original/<name>.jpg   the images with regions, unmasked, long side 320 (quality 70)
-    review/crop/<name>.<index>.jpg     one per region: the unmasked region with a margin, long side 256 (quality 80)
+    review/thumb/<name>.jpg            every image with all reported regions blurred, long side 1024
+    review/review.json                 image dimensions, region count and position, and the exact blurred artifact list
 
-The unmasked pictures are kept small on purpose: the backend holds them until the review ends and refuses any that is
-larger than these limits (see ORIGINAL_LONG_SIDE and CROP_LONG_SIDE below). Each is also held to a byte limit: a body over
-it is encoded again at a lower quality (see BODY_STEP_DOWN), and a picture still over it fails stage A.
+No original, face crop or unblurred thumbnail is written to the review set. Stage B copies only the already blurred
+dataset images; a compatibility `show` action cannot restore source pixels.
 
 A region is `masked` (a detected face was filled) or `flagged` (a lower-confidence large face-like detection was also
 filled and is kept as a separate review marker). Its box is a fraction of the image, rounded outwards to six decimals so a box never shrinks. The boxes come from
 the masker's own review output (`face_mask.FaceMasker.find_regions`); nothing is detected a second time.
 
-Stage B is the `reviewed_set` mode. The Node assembles the stage A dataset, the review set and the artist's
-`apply.json`. The worker rebuilds only images whose masking changed, from their private originals, and fills every
-retained region. A compatibility `show` action is resolved as `mask` while Q9 is unanswered; Stage B never writes source
-pixels back into a dataset. It never runs the detector.
+Stage B is the `reviewed_set` mode. The Node assembles the stage A dataset, the blurred review set and the artist's
+`apply.json`. The worker verifies that every listed region is already filled and copies those blurred dataset images.
+A compatibility `show` action is resolved as `mask`; Stage B never writes source pixels into a dataset and never runs the detector.
 
 Nothing here imports torch, FastAPI or NumPy at import time.
 """
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import logging
 import math
@@ -50,21 +44,8 @@ SUMMARY_SCHEMA = "kubus.mask-review/1"
 MAX_REGIONS_PER_IMAGE = 64
 THUMB_LONG_SIDE = 1024
 THUMB_QUALITY = 80
-# The unmasked pictures are as small as the artist's decision allows. The backend refuses an original over 320 px on the
-# long side, a crop over 256 px, a thumb-original body over 96 KiB and a crop body over 64 KiB. The worker keeps every one of
-# those limits itself. The encoder decides the body, so a body over its limit is encoded again at the next quality down in
-# BODY_STEP_DOWN, and the first body within the limit is the one kept. A picture still over its limit at the last step fails
-# stage A as mask_review_failed: nothing the backend would refuse is written. A picture already smaller than its limit is never
-# enlarged.
-ORIGINAL_LONG_SIDE = 320
-ORIGINAL_QUALITY = 70
-ORIGINAL_BODY_LIMIT = 96 * 1024
-CROP_LONG_SIDE = 256
-CROP_QUALITY = 80
-CROP_BODY_LIMIT = 64 * 1024
-BODY_STEP_DOWN = (60, 50, 40)
-CROP_MARGIN = 0.2
-REVIEW_FOLDERS = ("original", "thumb", "thumb-original", "crop")
+REVIEW_ARTIFACT_POLICY = "blurred-only/1"
+REVIEW_FOLDERS = ("thumb",)
 KINDS = ("masked", "flagged")
 ACTIONS = ("mask", "show")
 # Names, indexes and digests are matched whole: \Z, not $, which also matches before a trailing newline (such a
@@ -73,23 +54,11 @@ IMAGE_NAME = re.compile(r"^(photo|video)_[0-9]{5}\Z")
 SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
 INDEX = re.compile(r"^(0|[1-9][0-9]{0,3})\Z")
 HOLD_NAME = re.compile(r"^[0-9A-Za-z-]{1,64}\Z")
-# The review set holds unmasked photographs: its folders are the worker user's alone (0700) and so are its files (0600).
+# The worker-private review set is restricted to the worker user (0700), as are its files (0600).
 PRIVATE_DIRECTORY = 0o700
 PRIVATE_FILE = 0o600
-# A box of stage A's dataset copy is one flat fill when its pixels deviate from their median by this much on average, per
-# channel, in levels. Measured on the host with q95 JPEGs: a fill, its JPEG ringing included, measures 3 at most at every
-# size tried (12 to 260 px, random placements, edge-rich neighbours); textured original content measures about 64. The
-# tolerance sits far from both, so a legitimate review is never refused and a box on a face is.
+# A reported region in stage A's dataset copy must be one flat fill within this tolerance.
 FILL_MEAN_DEVIATION = 8.0
-# Stage A's dataset copy and the review's unmasked original differ where the masker filled, and in a band around each
-# fill: LANCZOS resampling spreads a fill about three output pixels, and the JPEG blocks at its edge ring a little further.
-# Measured with q95 JPEGs and the pipelines' own chain, in the worker image (Pillow 11) and on the host (Pillow 12), over
-# noise, textures and 0/255 checkerboards, full size and downscaled: at COVER_LEVELS no honest difference lies more than
-# 2 px outside its box, and at 16 levels such a difference reaches 9 px. A pixel that differs by more than COVER_LEVELS must
-# lie inside a masked box or within COVER_MARGIN of one. The margin is narrower than the masker's grown pad
-# (face_mask.MIN_PAD_PIXELS, six pixels), so a strip the margin leaves unchecked stays in that pad, clear of the detected face.
-COVER_LEVELS = 32
-COVER_MARGIN = 4
 
 
 def _invalid(message: str) -> WorkerError:
@@ -161,7 +130,7 @@ class ReviewCollector:
         self.images: list = []
         for directory in (root, *(root / folder for folder in REVIEW_FOLDERS)):
             directory.mkdir(parents=True, exist_ok=True)
-            os.chmod(directory, PRIVATE_DIRECTORY)  # made before any unmasked file is written into it
+            os.chmod(directory, PRIVATE_DIRECTORY)
 
     def add(self, name: str, *, input_path: str, kind: str, width: int, height: int, regions: list, seconds: float | None = None) -> None:
         entry: dict = {"name": name, "input": input_path, "kind": kind, "width": int(width), "height": int(height),
@@ -174,8 +143,10 @@ class ReviewCollector:
         """`groups` is [(file names, one shared camera?)] as stage A solved them."""
         document = {
             "schema": REVIEW_SCHEMA, "workerVersion": WORKER_VERSION,
+            "artifactPolicy": REVIEW_ARTIFACT_POLICY,
             "groups": [{"names": list(names), "sameCamera": bool(same)} for names, same in groups],
             "images": self.images,
+            "artifacts": [{"kind": "thumb", "name": image["name"], "relative": f"thumb/{image['name']}.jpg"} for image in self.images],
         }
         temporary = self.root / "review.json.tmp"
         temporary.write_text(json.dumps(document, sort_keys=True), encoding="utf-8")
@@ -193,91 +164,18 @@ def _resized(image: Any, long_side: int) -> Any:
 
 
 def _save_private(image: Any, target: pathlib.Path, quality: int, **options: Any) -> None:
-    """A review JPEG, readable by the worker's user only: thumb-original and crops hold unmasked pixels as well."""
+    """A blurred review JPEG, readable by the worker's user only."""
     image.save(target, "JPEG", quality=quality, **options)
     os.chmod(target, PRIVATE_FILE)
 
 
-def _save_unmasked(image: Any, target: pathlib.Path, quality: int, limit: int, name: str) -> None:
-    """An unmasked review picture, written with the first body within `limit` bytes.
-
-    The body is encoded at `quality` and, while it is over `limit`, again at each quality in BODY_STEP_DOWN below it. The first
-    body within the limit is kept. A body still over the limit at the last step is not written: stage A fails instead, so the
-    backend is never sent a picture it must refuse. Nothing but the picture and its quality reaches the encoder, so the body has
-    no metadata segment (see write_derivatives).
-    """
-    for step in (quality, *(below for below in BODY_STEP_DOWN if below < quality)):
-        buffer = io.BytesIO()
-        image.save(buffer, "JPEG", quality=step)
-        body = buffer.getvalue()
-        if len(body) <= limit:
-            target.write_bytes(body)
-            os.chmod(target, PRIVATE_FILE)
-            return
-    raise WorkerError(
-        "mask_review_failed",
-        f"The unmasked picture {name} is still over {limit} bytes at quality {BODY_STEP_DOWN[-1]}, so the review cannot send it",
-        422,
-    )
-
-
-def copy_original(source: pathlib.Path, target: pathlib.Path) -> None:
-    """A frame's unmasked pixels for the review: decoded as they are, JPEG quality 95, the source's EXIF kept."""
-    from PIL import Image
-
-    with Image.open(source) as opened:
-        exif = opened.info.get("exif")
-        image = opened.convert("RGB")
-    _save_private(image, target, 95, **({"exif": exif} if exif else {}))
-
-
-def _blurred(masked: Any, original: Any, flagged: list) -> Any:
-    """The review thumbnail with every flagged region filled.
-
-    Stage A already fills flagged regions in its publishable dataset copy. This keeps the private "Blurred" view aligned
-    by filling them again from the original with the same flat fill Stage B uses.
-    """
-    if not flagged:
-        return masked
-    import numpy as np
-    from PIL import Image
-
-    from face_mask import fill_regions
-
-    filled = fill_regions(np.asarray(original), flagged)
-    out = np.asarray(masked).copy()
-    for x0, y0, x1, y1 in flagged:
-        out[y0:y1, x0:x1] = filled[y0:y1, x0:x1]
-    return Image.fromarray(out)
-
-
-def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path, original_path: pathlib.Path, regions: list) -> None:
-    """The thumbnails and crops of one image, from its masked dataset copy and its unmasked review original."""
+def write_derivatives(root: pathlib.Path, name: str, masked_path: pathlib.Path) -> None:
+    """Write the blurred review thumbnail from the already blurred dataset image."""
     from PIL import Image
 
     with Image.open(masked_path) as opened:
         masked = opened.convert("RGB")
-    with Image.open(original_path) as opened:
-        original = opened.convert("RGB")
-    if masked.size != original.size:
-        # Stage A wrote both files in the same run, so this is a worker fault, not something the artist did.
-        raise WorkerError("prepared_dataset_invalid", "The review original does not match its dataset image", 500)
-    width, height = original.size
-    flagged = [pixel_box(region["box"], width, height) for region in regions if region["kind"] == "flagged"]
-    # The unmasked pictures below are written with no metadata at all: `_save_private` and `_save_unmasked` pass Pillow no EXIF, ICC
-    # or XMP argument, and Pillow writes a metadata segment only when it is passed one. The original's EXIF therefore stays behind.
-    _save_private(_resized(_blurred(masked, original, flagged), THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", THUMB_QUALITY)
-    if regions:
-        _save_unmasked(_resized(original, ORIGINAL_LONG_SIDE), root / "thumb-original" / f"{name}.jpg", ORIGINAL_QUALITY, ORIGINAL_BODY_LIMIT, name)
-    for region in regions:
-        x0, y0, x1, y1 = pixel_box(region["box"], width, height)
-        margin_x, margin_y = (x1 - x0) * CROP_MARGIN, (y1 - y0) * CROP_MARGIN
-        crop = original.crop((
-            max(0, math.floor(x0 - margin_x)), max(0, math.floor(y0 - margin_y)),
-            min(width, math.ceil(x1 + margin_x)), min(height, math.ceil(y1 + margin_y)),
-        ))
-        _save_unmasked(_resized(crop, CROP_LONG_SIDE), root / "crop" / f"{name}.{region['index']}.jpg", CROP_QUALITY, CROP_BODY_LIMIT,
-                       f"{name}.{region['index']}")
+    _save_private(_resized(masked, THUMB_LONG_SIDE), root / "thumb" / f"{name}.jpg", THUMB_QUALITY)
 
 
 # ---- the review sets a collect keeps on this host until the Node takes them -------------------------------------
@@ -288,8 +186,8 @@ REVIEW_HOLD_SECONDS = 6 * 60 * 60
 def review_hold_seconds() -> float:
     """How long a finished collect's review set may wait on this host for the Node (KUBUS_SPATIAL_REVIEW_HOLD_SECONDS).
 
-    The Node takes the set within minutes of the collect finishing. Six hours outlasts a Node that restarted, and keeps the
-    unmasked originals from sitting on a rig for days. An invalid value takes the default.
+    The Node takes the blurred set within minutes of the collect finishing. Six hours outlasts a Node that restarted.
+    An invalid value takes the default.
     """
     default = float(REVIEW_HOLD_SECONDS)
     try:
@@ -302,10 +200,9 @@ def review_hold_seconds() -> float:
 class ReviewHolds:
     """One record per collect (its review set and its state), swept until the Node has taken the set or it is due to go.
 
-    A collect records itself before its first unmasked write (`begin`, state `collecting`), and once it has finished, the
+    A collect records itself before its first review write (`begin`, state `collecting`), and once it has finished, the
     digest of its review.json (`hold`, state `collected`). The Node takes the set from there.
-    A worker that dies in between, or a Node that dies after the hold, would leave the unmasked originals on this host, and
-    nothing else on the worker removes them; the sweep does.
+    A worker that dies in between, or a Node that dies after the hold, can leave the review set on this host; the sweep removes it.
 
     What the sweep removes: a `collecting` set whose collect is not running in this process (a worker that died left it
     behind, so the first sweep after a restart takes every one), and a `collected` set once its hold has run out. A
@@ -475,9 +372,14 @@ def read_review(root: pathlib.Path) -> dict:
     images, groups = document.get("images"), document.get("groups")
     if not isinstance(images, list) or not isinstance(groups, list):
         raise _broken("The mask review set is missing its images or groups")
+    if document.get("artifactPolicy") != REVIEW_ARTIFACT_POLICY:
+        raise _broken("The mask review set uses a legacy artifact policy")
     names: set = set()
     for image in images:
         _check_image(image, names)
+    expected_artifacts = [{"kind": "thumb", "name": image["name"], "relative": f"thumb/{image['name']}.jpg"} for image in images]
+    if document.get("artifacts") != expected_artifacts:
+        raise _broken("The mask review set does not list exactly its blurred thumbnails")
     for group in groups:
         listed = group.get("names") if isinstance(group, dict) else None
         if not (isinstance(listed, list) and isinstance(group.get("sameCamera"), bool)):
@@ -485,6 +387,29 @@ def read_review(root: pathlib.Path) -> dict:
         if not all(isinstance(file, str) and file.endswith(".jpg") and file[:-4] in names for file in listed):
             raise _broken("The mask review set's groups name an image it does not hold")
     return document
+
+
+def validate_review_files(root: pathlib.Path, review: dict) -> None:
+    """Refuse legacy unblurred artifacts and any file the blurred-only manifest does not name."""
+    expected = {"review.json", *(artifact["relative"] for artifact in review["artifacts"])}
+    actual: set = set()
+    for path in pathlib.Path(root).rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise _broken("The mask review set contains an unknown entry")
+        if path.is_dir():
+            if relative != "thumb":
+                if relative in ("original", "crop", "thumb-original") or relative.startswith(("original/", "crop/", "thumb-original/")):
+                    raise _broken("The mask review set contains legacy unblurred files")
+                raise _broken("The mask review set contains an unknown entry")
+            continue
+        if not path.is_file():
+            raise _broken("The mask review set contains an unknown entry")
+        if relative.startswith(("original/", "crop/", "thumb-original/")):
+            raise _broken("The mask review set contains legacy unblurred files")
+        actual.add(relative)
+    if actual != expected:
+        raise _broken("The mask review files do not match its blurred-only manifest")
 
 
 def read_apply(path: pathlib.Path, review: dict) -> tuple:
@@ -560,58 +485,12 @@ def fills_are_flat(source: pathlib.Path, boxes: list, width: int, height: int) -
     return True
 
 
-def fills_are_covered(original: pathlib.Path, source: pathlib.Path, boxes: list, width: int, height: int) -> bool:
-    """Whether every pixel that stage A's copy changed, against the review's unmasked original, lies inside a masked box.
-
-    `fills_are_flat` shows that each box lies on a fill. It cannot show that the boxes name every fill: a box moved off a
-    face onto a flat wall still lies on a fill, and the face is then rebuilt unmasked. The copy is the only evidence of
-    where stage A filled, so the pixels it changed are measured here. A pixel inside a box, or within COVER_MARGIN of one,
-    is covered. False means a changed pixel the review does not name, or a copy or original of another size.
-    """
-    import numpy as np
-    from PIL import Image
-
-    with Image.open(source) as opened:
-        if opened.size != (width, height):
-            return False
-        copy = np.asarray(opened.convert("RGB")).astype(np.int16)
-    with Image.open(original) as opened:
-        if opened.size != (width, height):
-            return False
-        unmasked = np.asarray(opened.convert("RGB")).astype(np.int16)
-    changed = np.abs(copy - unmasked).max(axis=2) > COVER_LEVELS
-    covered = np.zeros((height, width), dtype=bool)
-    for box in boxes:
-        x0, y0, x1, y1 = pixel_box(box, width, height)
-        covered[max(0, y0 - COVER_MARGIN):min(height, y1 + COVER_MARGIN), max(0, x0 - COVER_MARGIN):min(width, x1 + COVER_MARGIN)] = True
-    return not bool(np.any(changed & ~covered))
-
-
-def rebuild_masked(original_path: pathlib.Path, source_path: pathlib.Path, target: pathlib.Path, boxes: list, width: int, height: int) -> None:
-    """The dataset image with `boxes` filled, rebuilt from its unmasked original; written like stage A's copy (quality, EXIF)."""
-    import numpy as np
-    from PIL import Image
-
-    from face_mask import fill_regions
-
-    with Image.open(source_path) as opened:
-        exif = opened.info.get("exif")
-    with Image.open(original_path) as opened:
-        original = opened.convert("RGB")
-    if original.size != (width, height):
-        raise _invalid("a review original does not match the size the review recorded")
-    filled = fill_regions(np.asarray(original), [pixel_box(box, width, height) for box in boxes])
-    Image.fromarray(filled).save(target, "JPEG", quality=95, **({"exif": exif} if exif else {}))
-
-
 def resolve(review: dict, decisions: dict) -> dict:
-    """Per image: whether it is left out, the boxes that stay masked, whether pixels must be rebuilt,
-    whether poses must be solved again, and how many flagged regions have no decision.
+    """Per image: whether it is left out, the retained blurred boxes, and whether any flag is undecided.
 
-    The final action of a region: `show` is accepted for compatibility but is conservatively resolved as `mask` until
-    consent policy Q9 is answered; an already blurred region stays blurred; a flagged region of a kept image needs a review decision.
-    Any that has none is refused, so every plan returned has `undecided` 0. The count is still carried, so what is left
-    flagged in the final record is counted from the plans and not assumed.
+    Every listed region is already blurred in stage A. `show` is accepted for compatibility but resolves to `mask`;
+    a flagged region of a kept image still needs a decision. Any that has none is refused, so every returned plan has
+    `undecided` 0. Stage B never changes image pixels.
 
     `shown` is always zero under the current policy. A `show` request never restores source pixels.
     """
@@ -622,30 +501,19 @@ def resolve(review: dict, decisions: dict) -> dict:
         excluded = decision["exclude"]
         masked: list = []
         shown = added = undecided = 0
-        rebuild = False
         for region in image["regions"]:
             action = decision["regions"].get(region["index"])
             if region["kind"] == "masked":
                 masked.append(region["box"])
-                if action == "show":
-                    # A legacy show request is a mask request. Rebuild this
-                    # source-backed image so the output is explicitly refilled.
-                    rebuild = True
             elif action in ("mask", "show"):
                 masked.append(region["box"])
                 added += 1
-                if action == "mask":
-                    # Stage A already blurred flagged regions. An explicit mask
-                    # still rebuilds from the private original; compatibility
-                    # show can keep the existing blurred JPEG byte-for-byte.
-                    rebuild = True
             elif action is None and not excluded:
                 undecided += 1
         plans[name] = {
             "excluded": excluded, "masked": masked,
             "shown": 0 if excluded else shown, "added": 0 if excluded else added,
-            "rebuild": not excluded and rebuild,
-            "changed": not excluded and (rebuild or added > 0), "undecided": undecided,
+            "rebuild": False, "changed": False, "undecided": undecided,
         }
     unresolved = sum(plan["undecided"] for plan in plans.values())
     if unresolved:

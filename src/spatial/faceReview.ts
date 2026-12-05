@@ -9,7 +9,7 @@ import { PHOTO_MAX_BYTES } from '../captures/photoPackage.js';
  * The human look that face masking leaves behind, and the operator's way to do it.
  *
  * Masking is tuned for recall and cannot be proven complete: a large, close, hatted or sunglassed face can score
- * under the near-certain bar and is then only counted (`needsLook`). A record with such images carries a private
+ * under the near-certain bar and is then blurred and counted (`needsLook`). A record with such images carries a private
  * `faceReview` (never in the manifest, never handed to a paired client or the backend). The Node keeps a copy of
  * each flagged, already masked image under `private/face-review/<record id>/`, the GUI serves them to the
  * operator one by one, and only after every listed image has been served (and the operator confirmed) is the
@@ -42,7 +42,7 @@ export interface FaceReview {
 
 const RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const STORED_NAME = /^(photos|video)-\d{5,6}\.(jpg|jpeg|png)$/;
-/** A flagged premasked photo is kept as imported, so the review accepts everything the import accepts. */
+/** A flagged processed photo can be as large as the supported capture import, so the review accepts that bound. */
 const MAX_IMAGE_BYTES = PHOTO_MAX_BYTES;
 
 /** The worker's name for a flagged image, relative to the job's output directory. Anything else is refused. */

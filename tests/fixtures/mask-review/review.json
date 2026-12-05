@@ -1,4 +1,22 @@
 {
+  "artifactPolicy": "blurred-only/1",
+  "artifacts": [
+    {
+      "kind": "thumb",
+      "name": "photo_00000",
+      "relative": "thumb/photo_00000.jpg"
+    },
+    {
+      "kind": "thumb",
+      "name": "photo_00001",
+      "relative": "thumb/photo_00001.jpg"
+    },
+    {
+      "kind": "thumb",
+      "name": "video_00000",
+      "relative": "thumb/video_00000.jpg"
+    }
+  ],
   "groups": [
     {
       "names": [
@@ -74,5 +92,5 @@
     }
   ],
   "schema": "kubus.mask-review-set/1",
-  "workerVersion": "kubus-spatial-worker/15"
+  "workerVersion": "kubus-spatial-worker/16"
 }

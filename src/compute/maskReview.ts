@@ -8,23 +8,19 @@ import crypto from 'node:crypto';
  * The review is the owner's rule that a face stays blurred unless the person whose face it is has given permission (or
  * the mark sits on the artwork). What leaves this Node for the review, and what never does:
  *
- * - `thumb/<name>.jpg`: every image with every region blurred, flagged ones included (the artist's "Blurred" view). It leaves the Node.
- * - `thumb-original/<name>.jpg`: an UNMASKED copy, reduced to 320 px on the long side at quality 70, of each image with at least one
- *   region, so the artist can see what a mask covers. It leaves the Node, to the backend, which refuses a larger one, and a body over
- *   96 KiB. The worker holds its body to that limit by encoding again at quality 60, 50 and then 40, and fails stage A rather than
- *   send a picture over it (docs/DISTRIBUTED_COMPUTE.md, step 6). Among the review uploads it is the only unmasked picture of a whole
- *   image. The final dataset is the other whole-image path: it goes to a provider only after the artist's decisions, and its images
- *   are unmasked everywhere except the faces still blurred.
- * - `crop/<name>.<index>.jpg`: an UNMASKED crop of one region plus a margin, 256 px on the long side at most at quality 80, and a body
- *   of 64 KiB at most (the same step-down as thumb-original). It leaves the Node.
- * - `original/<name>.jpg`: the UNMASKED copy of every image at the dataset's pixel size, which stage B rebuilds masked images from.
- *   It is never uploaded and never leaves this Node.
+ * - `thumb/<name>.jpg`: each image with all reported regions already blurred. It is the only image artifact in a review set.
+ *   The artist receives region positions and counts from the manifest and can report a missed face.
+ * - `artifactPolicy` and `artifacts` in the local manifest declare and enumerate that blurred-only set. They are stripped before
+ *   posting the existing manifest shape to the backend. Any legacy folder, unknown entry, or backend request for `original` or
+ *   `crop` is refused; the Node never sends those files.
+ * - Stage B copies only the already blurred dataset images. The final dataset remains blurred before it can be offered to a provider.
  *
- * Only the final dataset goes to a provider. Stage B writes an unmasked pixel there only where the artist's decision shows
- * it, and the face gate refuses a dataset that has a flagged image or no masking record.
+ * Only the final dataset goes to a provider. Stage B can only copy blurred dataset pixels, and the face gate refuses a dataset
+ * that has a flagged image or no masking record.
  */
 
 export const MASK_REVIEW_SET_SCHEMA = 'kubus.mask-review-set/1';
+export const MASK_REVIEW_ARTIFACT_POLICY = 'blurred-only/1';
 export const MASK_REVIEW_APPLY_SCHEMA = 'kubus.mask-review-apply/1';
 /**
  * The backend's limits on a review set. It refuses a set over them with a 413 or a 422, and
@@ -43,7 +39,7 @@ const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 
 const IMAGE_NAME = /^(photo|video)_[0-9]{5}$/;
 
-export type MaskReviewUploadKind = 'thumb' | 'original' | 'crop';
+export type MaskReviewUploadKind = 'thumb';
 
 /** One region the masker filled (`masked`) or flagged without filling (`flagged`), as fractions of the upright image. */
 export interface ReviewRegion {
@@ -64,7 +60,9 @@ export interface ReviewManifestImage {
 
 export interface ReviewManifest {
   schema: typeof MASK_REVIEW_SET_SCHEMA;
-  /** The worker's version string (`kubus-spatial-worker/15`); no consumer checks it beyond it being present. */
+  artifactPolicy: typeof MASK_REVIEW_ARTIFACT_POLICY;
+  artifacts: Array<{ kind: 'thumb'; name: string; relative: string }>;
+  /** The worker's version string; no consumer checks it beyond it being present. */
   workerVersion: string;
   /** Stage A's pose groups. Kept on the Node for stage B; the backend drops them before storing. */
   groups?: unknown;
@@ -75,22 +73,25 @@ export interface ReviewManifest {
 export interface ReviewUpload {
   kind: MaskReviewUploadKind;
   name: string;
-  /** Relative to the review directory, for example `thumb/photo_00000.jpg` or `crop/photo_00003.0.jpg`. */
+  /** Relative to the review directory, for example `thumb/photo_00000.jpg`. */
   relative: string;
 }
 
 /**
- * Throws `mask_review_manifest_invalid` for anything the backend would refuse (its checks are the limits above and the backend's
- * manifest normaliser) or that could name a path outside the set. A worker set that fails here is one the Node will not send.
+ * Throws `mask_review_manifest_invalid` for a malformed manifest, `mask_review_too_large` for the backend's image or region
+ * limits, or a typed artifact refusal for anything that could name a path outside the blurred-only set. A worker set that fails
+ * here is one the Node will not send.
  */
 export function validateReviewManifest(raw: unknown): ReviewManifest {
-  const fail = (): never => { throw Object.assign(new Error('mask_review_manifest_invalid'), { code: 'mask_review_manifest_invalid' }); };
+  const fail = (code = 'mask_review_manifest_invalid'): never => { throw Object.assign(new Error(code), { code }); };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail();
   const manifest = raw as Partial<ReviewManifest>;
   if (manifest.schema !== MASK_REVIEW_SET_SCHEMA || !Array.isArray(manifest.images)) fail();
+  if (manifest.artifactPolicy !== MASK_REVIEW_ARTIFACT_POLICY || !Array.isArray(manifest.artifacts)) fail('mask_review_legacy_unblurred_files');
   if (typeof manifest.workerVersion !== 'string' || manifest.workerVersion.length < 1 || manifest.workerVersion.length > MAX_WORKER_VERSION_CHARS) fail();
   const images = manifest.images as ReviewManifestImage[];
-  if (images.length < 1 || images.length > MASK_REVIEW_MAX_IMAGES) fail();
+  if (images.length < 1) fail();
+  if (images.length > MASK_REVIEW_MAX_IMAGES) fail('mask_review_too_large');
   const seen = new Set<string>();
   for (const image of images) {
     if (!image || typeof image !== 'object' || typeof image.name !== 'string' || !IMAGE_NAME.test(image.name) || seen.has(image.name)) fail();
@@ -105,7 +106,8 @@ export function validateReviewManifest(raw: unknown): ReviewManifest {
     }
     if (typeof image.input !== 'string' || image.input.length < 1 || image.input.length > MAX_INPUT_CHARS || CONTROL_CHARACTER.test(image.input)) fail();
     if (!isDimension(image.width) || !isDimension(image.height)) fail();
-    if (!Array.isArray(image.regions) || image.regions.length > MASK_REVIEW_MAX_REGIONS_PER_IMAGE) fail();
+    if (!Array.isArray(image.regions)) fail();
+    if (image.regions.length > MASK_REVIEW_MAX_REGIONS_PER_IMAGE) fail('mask_review_too_large');
     image.regions.forEach((region, position) => {
       if (!region || typeof region !== 'object' || region.index !== position) fail();
       if (region.kind !== 'masked' && region.kind !== 'flagged') fail();
@@ -114,6 +116,15 @@ export function validateReviewManifest(raw: unknown): ReviewManifest {
       if (!(box[0] < box[2]) || !(box[1] < box[3])) fail();
     });
   }
+  const artifacts = manifest.artifacts as unknown[];
+  if (artifacts.length !== images.length) fail('mask_review_file_unknown');
+  artifacts.forEach((artifact, index) => {
+    const image = images[index]!;
+    const entry = artifact && typeof artifact === 'object' ? artifact as Record<string, unknown> : undefined;
+    if (!entry || entry.kind !== 'thumb' || entry.name !== image.name || entry.relative !== `thumb/${image.name}.jpg`) {
+      fail(entry && (entry.kind === 'original' || entry.kind === 'crop' || entry.kind === 'thumb-original') ? 'mask_review_legacy_unblurred_files' : 'mask_review_file_unknown');
+    }
+  });
   return manifest as ReviewManifest;
 }
 
@@ -140,20 +151,30 @@ export function manifestHasTooManyImages(raw: unknown): boolean {
 }
 
 /**
- * Every file the backend expects for a manifest: a thumbnail for each image, the unmasked original of each image with
- * at least one region, and a crop for each region. Order is the manifest's, so a listing is stable.
+ * The only image file the blurred-only review permits: one thumbnail for each image, in manifest order.
  */
 export function expectedReviewUploads(manifest: ReviewManifest): ReviewUpload[] {
-  const uploads: ReviewUpload[] = [];
-  for (const image of manifest.images) {
-    uploads.push({ kind: 'thumb', name: image.name, relative: `thumb/${image.name}.jpg` });
-    if (image.regions.length > 0) uploads.push({ kind: 'original', name: image.name, relative: `thumb-original/${image.name}.jpg` });
-    for (const region of image.regions) {
-      const name = `${image.name}.${region.index}`;
-      uploads.push({ kind: 'crop', name, relative: `crop/${name}.jpg` });
-    }
+  return manifest.artifacts.map(artifact => ({ ...artifact }));
+}
+
+/** Local-only safety fields are not part of the current backend manifest request. */
+export function backendReviewManifest(manifest: ReviewManifest): Omit<ReviewManifest, 'artifactPolicy' | 'artifacts'> {
+  const body = { ...manifest } as Record<string, unknown>;
+  delete body.artifactPolicy;
+  delete body.artifacts;
+  return body as Omit<ReviewManifest, 'artifactPolicy' | 'artifacts'>;
+}
+
+/** Validate both the manifest's own artifact list and every entry found on disk. */
+export function reviewFileRefusal(files: string[], manifest: ReviewManifest): 'mask_review_legacy_unblurred_files' | 'mask_review_file_unknown' | 'mask_review_file_missing' | null {
+  const normalized = files.map(file => file.replaceAll('\\', '/'));
+  if (normalized.some(file => /^(?:original|crop|thumb-original)(?:\/|$)/.test(file))) return 'mask_review_legacy_unblurred_files';
+  const expected = new Set(['review.json', ...manifest.artifacts.map(artifact => artifact.relative)]);
+  if (normalized.some(file => !expected.has(file) || (file !== 'review.json' && !/^thumb\/(?:photo|video)_\d{5}\.jpg$/.test(file)))) {
+    return 'mask_review_file_unknown';
   }
-  return uploads;
+  if (normalized.length !== expected.size || expected.size !== new Set(normalized).size) return 'mask_review_file_missing';
+  return null;
 }
 
 /** The first limit a review set would break, or null: the manifest request body, then any one file, then the whole set. */

@@ -3,8 +3,8 @@
 The files under `tests/fixtures/mask-review/` are read here and by `tests/maskReviewFixtures.test.ts` and
 `tests/managedRequesterReview.test.ts`, so a change one side does not follow fails in one of the suites:
 
-* `review.json`: the review set's manifest. The worker's collector writes exactly this document for these items, and the
-  worker's reader accepts it; the Node validates it and lists the uploads it expects (`expected-uploads.json`).
+* `review.json`: the blurred-only review manifest. The worker's collector writes exactly this document for these items, and the
+  worker's reader accepts it; the Node validates it and lists the blurred thumbnails it expects (`expected-uploads.json`).
 * `apply.json`: the decisions document stage B reads, with the digest the Node computes over the decisions as received.
 * `maskreview-record.json`: the `maskReview` record stage B writes into `prepared.json`, which the Node sends as the summary.
 * `worker-error-codes.json`: every typed error code the worker raises, which the Node's list must match exactly.
@@ -70,10 +70,9 @@ class SharedReviewSet(unittest.TestCase):
             review_root = base / "review"
             mr.ReviewCollector(review_root)  # makes the folders the derivatives go into
             for image in document["images"]:
-                masked, original = base / f"{image['name']}-masked.jpg", base / f"{image['name']}-original.jpg"
+                masked = base / f"{image['name']}-masked.jpg"
                 Image.new("RGB", (64, 48), (120, 130, 140)).save(masked, "JPEG")
-                Image.new("RGB", (64, 48), (30, 40, 50)).save(original, "JPEG")
-                mr.write_derivatives(review_root, image["name"], masked, original, image["regions"])
+                mr.write_derivatives(review_root, image["name"], masked)
             written = sorted(str(path.relative_to(review_root)).replace(os.sep, "/") for path in review_root.rglob("*.jpg"))
             self.assertEqual(written, load("expected-uploads.json"))
 

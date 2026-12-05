@@ -45,15 +45,15 @@ The art.kubus backend is the matchmaking and canonical trust boundary. It does n
 
 ## Local Gaussian splatting
 
-The local path is phone → paired node → private capture → local NVIDIA GPU → unpublished preview → user review → optional publication. Raw RGB, camera poses, intrinsics and depth remain below the node's private data root. Local/self jobs create no compute reward.
+The local path is phone → paired node → private capture → blur-all masking → local NVIDIA GPU → unpublished preview → user review → optional publication. Photos, selected video frames and posed frames are blurred before pose solving or training; raw RGB, camera poses, intrinsics and depth remain below the node's private data root. A detector can miss a face, so any reported regions are blurred and review can report a suspected miss. Local/self jobs create no compute reward.
 
 The worker uses the official Nerfstudio `1.1.5` image, `splatfacto`, and its compatible pinned `gsplat 1.4.0`. NVIDIA/CUDA is the only supported reconstruction target in this alpha. CPU reconstruction is not claimed or silently simulated.
 
 ## Distributed GPU compute
 
-GPU sharing is opt-in. A requester discovers fresh, contributing, compatible nodes; chooses automatic ranking or a specific provider; encrypts the capture locally with AES-256-GCM; wraps the data key to the provider's X25519 key through HKDF; and adds only encrypted bytes to Kubo. The provider temporarily pins, decrypts and processes those bytes, returns content-addressed output, and removes its plaintext work directory.
+GPU sharing is opt-in. A requester discovers fresh, contributing, compatible nodes; chooses automatic ranking or a specific provider; runs blur-all on its own worker, checks the prepared dataset's masking record and review gate, and encrypts only that prepared dataset with AES-256-GCM. Raw photo, video and posed-frame captures are refused by the private payload transport. The requester wraps the data key to the provider's X25519 key through HKDF and adds only encrypted bytes to Kubo. The provider temporarily pins, decrypts and processes the blurred prepared dataset, returns content-addressed output, and removes its plaintext work directory.
 
-The remote provider necessarily sees plaintext source data while running the job. Transport encryption protects the path and backend, not against the selected provider. For maximum privacy, process locally.
+The remote provider necessarily sees the prepared dataset's plaintext pixels while running the job, but it does not receive the raw capture. Transport encryption protects the path and backend, not against the selected provider. The detector can miss a face; blur-all does not promise complete detection. For maximum privacy, process locally so source pixels and the prepared dataset stay on the operator's Node.
 
 ## Mandatory network participation
 

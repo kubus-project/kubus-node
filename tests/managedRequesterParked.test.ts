@@ -27,7 +27,7 @@ const photo = Buffer.from('a photo of the artwork, eleven bytes over a chunk');
 const sha = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 const logger = { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } as never;
 const providerKey = crypto.generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
-const EXPECTED = ['thumb/photo_00000', 'original/photo_00000', 'crop/photo_00000.0'];
+const EXPECTED = ['thumb/photo_00000'];
 const DECISIONS = { images: { photo_00000: { exclude: false, regions: { 0: 'show' } } } };
 
 interface Review { state: string | null; digest: string | null; manifest?: unknown; images: Map<string, Buffer>; decisions?: Record<string, unknown>; decisionsSha256?: string; summary?: unknown }
@@ -51,7 +51,9 @@ const review = (id: string): Review => {
   return current;
 };
 const manifest = () => ({
-  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/15', groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
+  schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/16', artifactPolicy: 'blurred-only/1',
+  artifacts: [{ kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' }],
+  groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
   images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });
 
@@ -109,8 +111,7 @@ async function worker(input: { captureDirectory: string; outputDirectory: string
     await writeTree(dataset, { 'images/photo_00000.jpg': input.review ? 'masked copy' : 'clean copy', 'transforms.json': '{"frames":[]}', 'sparse_pc.ply': 'ply', 'prepared.json': record() });
     if (input.review?.kind === 'collect') {
       await writeTree(input.outputDirectory, {
-        'review/review.json': JSON.stringify(manifest()), 'review/original/photo_00000.jpg': 'UNMASKED', 'review/thumb/photo_00000.jpg': 'thumb',
-        'review/thumb-original/photo_00000.jpg': 'thumb, unmasked', 'review/crop/photo_00000.0.jpg': 'crop, unmasked',
+        'review/review.json': JSON.stringify(manifest()), 'review/thumb/photo_00000.jpg': 'blurred thumbnail',
       });
     }
   }

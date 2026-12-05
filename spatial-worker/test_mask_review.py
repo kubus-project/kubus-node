@@ -147,16 +147,8 @@ class RegionBoxes(unittest.TestCase):
         self.assertEqual(raised.exception.code, "mask_review_too_many_regions")
 
 
-class UnmaskedPictureBodies(unittest.TestCase):
-    """The body of an unmasked review picture is held to its byte limit by stepping the quality down.
-
-    The backend refuses a thumb-original over 96 KiB and a crop over 64 KiB. The worker encodes at the picture's own quality
-    first, then at each quality in BODY_STEP_DOWN while the body is over the limit, and keeps the first body that fits. These
-    pin the three outcomes with the worker's own writer: a picture that fits at its first quality keeps it, a dense picture
-    that is over the limit is written at the first lower quality that fits, and a picture still over the limit at the lowest
-    quality fails stage A as `mask_review_failed`. Where a step is needed the limit is patched to a size between the bodies
-    the encoder actually makes, so the tests do not depend on how dense the noise encodes on a given Pillow.
-    """
+class BlurredReviewArtifacts(unittest.TestCase):
+    """The review writer only persists the blurred dataset thumbnail, never a source-derived raw image."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -167,7 +159,7 @@ class UnmaskedPictureBodies(unittest.TestCase):
             (self.review / folder).mkdir(parents=True)
 
     def dense_pair(self, side):
-        """A square of saturated per-channel noise, the worst content measured at these sizes: the masked copy and the original."""
+        """Synthetic masked and source inputs used to prove the writer reads only its masked-path argument."""
         pixels = (np.random.default_rng(7).integers(0, 2, (side, side, 3), dtype=np.uint8) * 255).astype(np.uint8)
         masked, original = self.root / "masked.jpg", self.root / "original.jpg"
         Image.fromarray(pixels).save(masked, "JPEG", quality=95)
@@ -176,7 +168,7 @@ class UnmaskedPictureBodies(unittest.TestCase):
 
     @staticmethod
     def picture(original, long_side):
-        """The unmasked picture the writer encodes for a whole-image box: the review original, reduced to `long_side`."""
+        """A source image reduced to `long_side`, for bounds checks in this synthetic fixture."""
         with Image.open(original) as opened:
             return mr._resized(opened.convert("RGB"), long_side)
 
@@ -187,77 +179,43 @@ class UnmaskedPictureBodies(unittest.TestCase):
         image.save(buffer, "JPEG", quality=quality)
         return buffer.getvalue()
 
-    def write(self, masked, original):
-        mr.write_derivatives(self.review, "photo_00000", masked, original, [{"index": 0, "kind": "masked", "box": [0.0, 0.0, 1.0, 1.0]}])
+    def write(self, masked, original=None):
+        mr.write_derivatives(self.review, "photo_00000", masked)
 
-    def test_the_byte_limits_are_the_backends_and_the_steps_are_the_ones_the_contract_names(self):
-        self.assertEqual(mr.ORIGINAL_BODY_LIMIT, 96 * 1024)
-        self.assertEqual(mr.CROP_BODY_LIMIT, 64 * 1024)
-        self.assertEqual(mr.BODY_STEP_DOWN, (60, 50, 40))
+    def test_manifest_policy_and_review_folder_allow_only_blurred_artifacts(self):
+        self.assertEqual(mr.REVIEW_ARTIFACT_POLICY, "blurred-only/1")
+        self.assertEqual(mr.REVIEW_FOLDERS, ("thumb",))
 
-    def test_a_picture_that_fits_at_its_first_quality_keeps_that_quality(self):
+    def test_writer_emits_only_one_blurred_thumbnail(self):
         masked, original = self.dense_pair(320)
         self.write(masked, original)
-        thumb_original = self.review / "thumb-original" / "photo_00000.jpg"
-        # Dense content at 320 px is about 63.5 KiB at quality 70 (Pillow 11 and 12.3): under 96 KiB, so no step is taken.
-        self.assertLess(os.path.getsize(thumb_original), mr.ORIGINAL_BODY_LIMIT)
-        self.assertEqual(written_quantization(thumb_original), quantization_at(mr.ORIGINAL_QUALITY))
-        with Image.open(thumb_original) as opened:
-            self.assertEqual(max(opened.size), 320)
-        # A dense crop at its limit of 256 px fits its 64 KiB at the crop quality too.
-        masked, original = self.dense_pair(256)
+        self.assertEqual(sorted(path.relative_to(self.review).as_posix() for path in self.review.rglob("*.jpg")), ["thumb/photo_00000.jpg"])
+        self.assertFalse(any((self.review / folder).exists() for folder in ("original", "thumb-original", "crop")))
+        with Image.open(self.review / "thumb" / "photo_00000.jpg") as opened:
+            self.assertEqual(opened.size, (320, 320))
+
+    def test_thumbnail_pixels_come_from_the_masked_dataset_copy(self):
+        masked, original = self.dense_pair(320)
+        Image.new("RGB", (320, 320), (10, 230, 20)).save(masked, "JPEG", quality=95)
+        Image.new("RGB", (320, 320), (230, 10, 20)).save(original, "JPEG", quality=95)
         self.write(masked, original)
-        crop = self.review / "crop" / "photo_00000.0.jpg"
-        self.assertLess(os.path.getsize(crop), mr.CROP_BODY_LIMIT)
-        self.assertEqual(written_quantization(crop), quantization_at(mr.CROP_QUALITY))
+        with Image.open(self.review / "thumb" / "photo_00000.jpg") as thumb:
+            red, green, _ = np.asarray(thumb).astype(np.float32).mean(axis=(0, 1))
+        self.assertGreater(green, red + 150)
 
-    def test_a_dense_original_over_its_limit_is_encoded_again_at_the_first_lower_quality_that_fits(self):
-        masked, original = self.dense_pair(320)
-        picture = self.picture(original, mr.ORIGINAL_LONG_SIDE)
-        sizes = {quality: len(self.body(picture, quality)) for quality in (70, 60, 50, 40)}
-        # The limit lies between the bodies at 60 and at 70: the first body within it is the one at 60, not 50 or 40.
-        self.assertGreaterEqual(sizes[70] - sizes[60], 2, "the encoder must make a smaller body at 60 than at 70 for this content")
-        limit = sizes[60] + (sizes[70] - sizes[60]) // 2
-        self.assertTrue(sizes[60] <= limit < sizes[70])
-        with mock.patch.object(mr, "ORIGINAL_BODY_LIMIT", limit):
-            self.write(masked, original)
-        thumb_original = self.review / "thumb-original" / "photo_00000.jpg"
-        self.assertLessEqual(os.path.getsize(thumb_original), limit)
-        self.assertEqual(written_quantization(thumb_original), quantization_at(60))
-        with Image.open(thumb_original) as opened:
-            self.assertEqual(max(opened.size), 320)  # the size is kept: only the quality steps down
-        self.assertFalse(carries_metadata(thumb_original))
-
-    def test_a_dense_crop_over_its_limit_is_encoded_again_at_the_first_lower_quality_that_fits(self):
+    def test_source_file_is_not_copied_into_the_review_directory(self):
         masked, original = self.dense_pair(256)
-        picture = self.picture(original, mr.CROP_LONG_SIDE)
-        sizes = {quality: len(self.body(picture, quality)) for quality in (80, 60, 50, 40)}
-        self.assertGreaterEqual(sizes[80] - sizes[60], 2, "the encoder must make a smaller body at 60 than at 80 for this content")
-        limit = sizes[60] + (sizes[80] - sizes[60]) // 2
-        self.assertTrue(sizes[60] <= limit < sizes[80])
-        with mock.patch.object(mr, "CROP_BODY_LIMIT", limit):
-            self.write(masked, original)
-        crop = self.review / "crop" / "photo_00000.0.jpg"
-        self.assertLessEqual(os.path.getsize(crop), limit)
-        self.assertEqual(written_quantization(crop), quantization_at(60))
+        source_bytes = original.read_bytes()
+        self.write(masked, original)
+        written = [path.read_bytes() for path in self.review.rglob("*.jpg")]
+        self.assertNotIn(source_bytes, written)
+        self.assertEqual(len(written), 1)
 
-    def test_a_picture_still_over_its_limit_at_the_lowest_quality_fails_stage_a_as_mask_review_failed(self):
+    def test_large_source_does_not_create_any_legacy_review_artifact(self):
         masked, original = self.dense_pair(320)
-        picture = self.picture(original, mr.ORIGINAL_LONG_SIDE)
-        limit = len(self.body(picture, 40)) - 1  # one byte short of the lowest step
-        with self.subTest("thumb-original"), mock.patch.object(mr, "ORIGINAL_BODY_LIMIT", limit):
-            with self.assertRaises(vp.WorkerError) as raised:
-                self.write(masked, original)
-            self.assertEqual(raised.exception.code, "mask_review_failed")
-            self.assertEqual(raised.exception.status, 422)
-            self.assertFalse((self.review / "thumb-original" / "photo_00000.jpg").exists(), "nothing over the limit is written")
-        crop_picture = self.picture(original, mr.CROP_LONG_SIDE)
-        crop_limit = len(self.body(crop_picture, 40)) - 1
-        with self.subTest("crop"), mock.patch.object(mr, "CROP_BODY_LIMIT", crop_limit):
-            with self.assertRaises(vp.WorkerError) as raised:
-                self.write(masked, original)
-            self.assertEqual(raised.exception.code, "mask_review_failed")
-            self.assertFalse((self.review / "crop" / "photo_00000.0.jpg").exists(), "nothing over the limit is written")
+        self.write(masked, original)
+        self.assertEqual(sorted(path.name for path in self.review.iterdir()), ["thumb"])
+        self.assertEqual(sorted(path.name for path in (self.review / "thumb").iterdir()), ["photo_00000.jpg"])
 
 
 def written_quantization(path):
@@ -271,9 +229,10 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         work, result = self.collect()
         review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
         self.assertEqual(review["schema"], "kubus.mask-review-set/1")
+        self.assertEqual(review["artifactPolicy"], "blurred-only/1")
         self.assertEqual(review["workerVersion"], wv.WORKER_VERSION)
-        self.assertEqual(review["workerVersion"], wv.WORKER_VERSION)  # the one constant /health and the records report
         self.assertEqual([image["name"] for image in review["images"]], [f"photo_{index:05d}" for index in range(30)])
+        self.assertEqual(review["artifacts"], [{"kind": "thumb", "name": image["name"], "relative": f"thumb/{image['name']}.jpg"} for image in review["images"]])
         self.assertEqual(review["groups"], [{"names": [f"photo_{index:05d}.jpg" for index in range(30)], "sameCamera": False}])
         first = review["images"][0]
         self.assertEqual((first["input"], first["kind"], first["width"], first["height"]), ("photos/IMG_1.jpg", "photo", 640, 480))
@@ -281,50 +240,32 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         left, top, right, bottom = mr.pixel_box(first["regions"][0]["box"], 640, 480)
         grown = fm.grow_box(MASKED, 640, 480)
         self.assertTrue(left <= grown[0] and top <= grown[1] and right >= grown[2] and bottom >= grown[3])
+        self.assertEqual(sorted(path.name for path in (work / "review").iterdir()), ["review.json", "thumb"])
         for name in ("photo_00000", "photo_00029"):
-            self.assertTrue((work / "review" / "original" / f"{name}.jpg").is_file())
             self.assertTrue((work / "review" / "thumb" / f"{name}.jpg").is_file())
-            self.assertTrue((work / "review" / "thumb-original" / f"{name}.jpg").is_file())
-            self.assertTrue((work / "review" / "crop" / f"{name}.0.jpg").is_file())
-            self.assertTrue((work / "review" / "crop" / f"{name}.1.jpg").is_file())
-            with Image.open(work / "dataset" / "images" / f"{name}.jpg") as dataset, Image.open(work / "review" / "original" / f"{name}.jpg") as original:
-                self.assertEqual(original.size, dataset.size)
-                self.assertEqual(original.info.get("exif") is not None, dataset.info.get("exif") is not None)
-        with Image.open(work / "review" / "crop" / "photo_00000.0.jpg") as crop:
-            self.assertLessEqual(max(crop.size), 256)
         with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
             self.assertLessEqual(max(thumb.size), 1024)
+        self.assertFalse(any((work / "review" / folder).exists() for folder in ("original", "thumb-original", "crop")))
         self.assertEqual(result["masking"]["photos"], [2] * 30)
 
-    def test_the_unmasked_pictures_are_as_small_as_the_decision_allows_and_carry_no_metadata(self):
-        # A thumb-original is at most 320 px on the long side at quality 70, a crop at most 256 px at quality 80,
-        # and neither carries the photograph's EXIF (make, model, focal length). The blurred thumbnail keeps its own size.
+    def test_the_blurred_thumbnail_is_bounded_and_carries_no_capture_metadata(self):
         work, _ = self.collect()
-        self.assertTrue(carries_metadata(work / "review" / "original" / "photo_00000.jpg"), "the fixture's unmasked original has EXIF")
         for name in ("photo_00000", "photo_00029"):
-            original = work / "review" / "thumb-original" / f"{name}.jpg"
-            with Image.open(original) as opened:
+            thumb = work / "review" / "thumb" / f"{name}.jpg"
+            with Image.open(thumb) as opened:
                 self.assertEqual(max(opened.size), 320)  # a 640 x 480 photograph reduced to the limit
-                self.assertEqual(opened.quantization, quantization_at(70))
-            self.assertFalse(carries_metadata(original))
-        crop = work / "review" / "crop" / "photo_00000.0.jpg"  # the masked region's crop is 270 x 282 px: reduced to the limit
-        with Image.open(crop) as opened:
-            self.assertEqual(max(opened.size), 256)
-            self.assertEqual(opened.quantization, quantization_at(80))
-        self.assertFalse(carries_metadata(crop))
-        # The flagged region's crop is 188 x 201 px, inside the limit: it is kept at its own size, and an enlarging writer would give 256.
-        with Image.open(work / "review" / "crop" / "photo_00000.1.jpg") as opened:
-            self.assertLess(max(opened.size), 256, "a crop smaller than its limit is not enlarged to the limit")
-        with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
-            self.assertEqual(thumb.quantization, quantization_at(80))
+                self.assertEqual(opened.quantization, quantization_at(mr.THUMB_QUALITY))
+            self.assertFalse(carries_metadata(thumb))
 
-    def test_the_original_is_unmasked_while_the_dataset_copy_is_flat_inside_the_mask(self):
+    def test_the_owned_capture_stays_local_while_the_dataset_and_review_copy_are_blurred(self):
         work, _ = self.collect()
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
-        original = np.asarray(Image.open(work / "review" / "original" / "photo_00000.jpg").convert("RGB"))
+        original = np.asarray(Image.open(self.root / "capture" / "photos" / "IMG_1.jpg").convert("RGB"))
         dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
+        thumb = np.asarray(Image.open(work / "review" / "thumb" / "photo_00000.jpg").convert("RGB"))
         self.assertTrue(inside(original[y0:y1, x0:x1]))
         self.assertTrue(is_flat(dataset[y0:y1, x0:x1]))
+        self.assertTrue(is_flat(thumb[y0:y1, x0:x1]))
 
     def test_a_flagged_region_is_blurred_in_the_dataset_and_counted_for_a_look(self):
         work, result = self.collect()
@@ -340,17 +281,12 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
         thumb = np.asarray(Image.open(work / "review" / "thumb" / "photo_00000.jpg").convert("RGB"))
         dataset = np.asarray(Image.open(work / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
-        original = np.asarray(Image.open(work / "review" / "original" / "photo_00000.jpg").convert("RGB"))
         self.assertTrue(is_flat(dataset[fy0:fy1, fx0:fx1]))  # the face is blurred in the dataset copy too
-        self.assertTrue(inside(original[fy0:fy1, fx0:fx1]))  # and in the original
         self.assertTrue(is_flat(thumb[my0:my1, mx0:mx1]))  # the masked region, as before
         self.assertTrue(is_flat(thumb[fy0:fy1, fx0:fx1]))  # the flagged region, now blurred too
-        fill = np.median(original[fy0:fy1, fx0:fx1].reshape(-1, 3), axis=0)  # the flat fill stage B would use for that box
-        inner = np.median(thumb[fy0 + MARGIN:fy1 - MARGIN, fx0 + MARGIN:fx1 - MARGIN].reshape(-1, 3), axis=0)
-        self.assertLess(float(np.abs(inner - fill).max()), 8)
         self.assertEqual(thumb.shape, dataset.shape)
 
-    def test_frames_of_a_clip_are_listed_with_their_seconds_and_keep_their_originals(self):
+    def test_frames_of_a_clip_have_blurred_thumbnails_and_no_raw_review_artifacts(self):
         capture = self.root / "capture"
         (capture / "videos").mkdir(parents=True)
         (capture / "videos" / "clip_00.mp4").write_bytes(CLIP)
@@ -371,47 +307,41 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertEqual((first["kind"], first["input"], first["width"], first["height"]), ("frame", "videos/clip_00.mp4", 160, 120))
         self.assertIsInstance(first["seconds"], float)
         self.assertEqual([(region["index"], region["kind"]) for region in first["regions"]], [(0, "masked"), (1, "flagged")])
-        self.assertTrue((work / "review" / "original" / "video_00000.jpg").is_file())
-        self.assertTrue((work / "review" / "crop" / "video_00000.1.jpg").is_file())
-        with Image.open(work / "dataset" / "images" / "video_00000.jpg") as dataset, Image.open(work / "review" / "original" / "video_00000.jpg") as original:
-            self.assertEqual(original.size, dataset.size)
+        self.assertTrue((work / "review" / "thumb" / "video_00000.jpg").is_file())
+        self.assertFalse(any((work / "review" / folder).exists() for folder in ("original", "thumb-original", "crop")))
         self.assertEqual(review["groups"][-1]["sameCamera"], True)
         dataset = np.asarray(Image.open(work / "dataset" / "images" / "video_00000.jpg").convert("RGB"))
-        original = np.asarray(Image.open(work / "review" / "original" / "video_00000.jpg").convert("RGB"))
+        thumb = np.asarray(Image.open(work / "review" / "thumb" / "video_00000.jpg").convert("RGB"))
         x0, y0, x1, y1 = mr.pixel_box(first["regions"][0]["box"], 160, 120)
         self.assertTrue(is_flat(dataset[y0:y1, x0:x1]))
-        self.assertTrue(inside(original[y0:y1, x0:x1]))
+        self.assertTrue(is_flat(thumb[y0:y1, x0:x1]))
 
-    def test_a_review_copy_that_cannot_be_written_stops_the_run_and_is_not_reported_as_unreadable(self):
-        """A full disk while the unmasked copy is written is not a photo the decoder could not read. The run stops and the
-        partial copy goes; before, the photo was dropped and the run then reported that no view was usable."""
+    def test_a_blurred_thumbnail_that_cannot_be_written_stops_the_run(self):
         capture = self.capture(1)
         work = self.root / "work_full_disk"
         real_save = Image.Image.save
 
-        def full_disk_for_originals(image, target, *args, **kwargs):
-            if "original" in pathlib.Path(target).parts:
+        def full_disk_for_thumbnail(image, target, *args, **kwargs):
+            if pathlib.Path(target).parent.name == "thumb":
                 pathlib.Path(target).write_bytes(b"partial")
                 raise OSError(28, "No space left on device")
             return real_save(image, target, *args, **kwargs)
 
-        with mock.patch.object(Image.Image, "save", full_disk_for_originals):
+        with mock.patch.object(Image.Image, "save", full_disk_for_thumbnail):
             with self.assertRaises(vp.WorkerError) as raised:
                 ss.prepare_source_set(FakeColmap(), capture, work, self.progress, masker=FlaggingMasker([MASKED], [FLAGGED]),
                                       convert=fake_convert(first_n(10_000)), review_dir=work / "review")
         self.assertEqual(raised.exception.code, "mask_review_write_failed")
-        self.assertFalse((work / "review" / "original" / "photo_00000.jpg").exists())
+        self.assertFalse((work / "review" / "thumb" / "photo_00000.jpg").exists())
 
-    def test_a_review_copy_that_fails_without_an_os_error_takes_its_photo_and_its_partial_copy_with_it(self):
-        """An encoder error other than an OS error is an unreadable photo, as before, and its partial review copy goes with the
-        dataset copy. Every file left under review/original is one the review manifest names, so nothing unnamed stays on the Node."""
+    def test_a_thumbnail_encoder_error_drops_the_photo_and_its_partial_thumbnail(self):
         capture = self.capture(30)
         work = self.root / "work_partial_copy"
         real_save = Image.Image.save
 
         def partial_copy_then_encoder_error(image, target, *args, **kwargs):
-            # Only the review copy is a file path; the encoder also writes to memory buffers, which pass through untouched.
-            if isinstance(target, (str, os.PathLike)) and pathlib.Path(target).parent.name == "original" and pathlib.Path(target).name == "photo_00000.jpg":
+            # Only the review thumbnail is a file path; the encoder also writes to memory buffers, which pass through untouched.
+            if isinstance(target, (str, os.PathLike)) and pathlib.Path(target).parent.name == "thumb" and pathlib.Path(target).name == "photo_00000.jpg":
                 pathlib.Path(target).write_bytes(b"partial")
                 raise ValueError("synthetic encoder failure")
             return real_save(image, target, *args, **kwargs)
@@ -422,24 +352,22 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         dropped = [item for item in result["inputs"] if item.get("reason") == "unreadable"]
         self.assertEqual(len(dropped), 1)
         self.assertFalse((work / "dataset" / "images" / "photo_00000.jpg").exists())
-        self.assertFalse((work / "review" / "original" / "photo_00000.jpg").exists())
+        self.assertFalse((work / "review" / "thumb" / "photo_00000.jpg").exists())
         manifest = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
         names = {image["name"] for image in manifest["images"]}
         self.assertNotIn("photo_00000", names)
         self.assertEqual(len(names), 29)
-        originals = {path.name for path in (work / "review" / "original").iterdir()}
-        self.assertEqual(originals, {f"{name}.jpg" for name in names})
+        thumbnails = {path.name for path in (work / "review" / "thumb").iterdir()}
+        self.assertEqual(thumbnails, {f"{name}.jpg" for name in names})
 
-    def test_a_review_original_of_another_size_is_a_worker_fault_not_an_artist_error(self):
-        masked, original = self.root / "masked.jpg", self.root / "original.jpg"
-        Image.new("RGB", (10, 10)).save(masked, "JPEG")
-        Image.new("RGB", (12, 12)).save(original, "JPEG")
-        review = self.root / "review_fault"
+    def test_thumbnail_write_uses_only_the_masked_dataset_path(self):
+        masked = self.root / "masked.jpg"
+        Image.new("RGB", (10, 10), (40, 100, 160)).save(masked, "JPEG")
+        review = self.root / "review_masked_only"
         for folder in mr.REVIEW_FOLDERS:
             (review / folder).mkdir(parents=True)
-        with self.assertRaises(vp.WorkerError) as raised:
-            mr.write_derivatives(review, "photo_00000", masked, original, [])
-        self.assertEqual((raised.exception.code, raised.exception.status), ("prepared_dataset_invalid", 500))
+        mr.write_derivatives(review, "photo_00000", masked)
+        self.assertEqual(sorted(path.relative_to(review).as_posix() for path in review.rglob("*.jpg")), ["thumb/photo_00000.jpg"])
 
     def test_too_many_regions_in_one_image_stops_the_collection(self):
         boxes = [(index * 8, 0, index * 8 + 6, 6) for index in range(65)]
@@ -467,20 +395,20 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         self.assertFalse((work / "review").exists())
 
     @unittest.skipUnless(os.name == "posix", "file modes are a POSIX matter")
-    def test_the_review_set_and_its_unmasked_photographs_are_the_worker_users_alone(self):
+    def test_the_blurred_review_set_is_the_worker_users_alone(self):
         work, _ = self.collect()
         review = work / "review"
         for directory in (review, *(review / folder for folder in mr.REVIEW_FOLDERS)):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
         files = [path for path in review.rglob("*") if path.is_file()]
-        self.assertIn(review / "original" / "photo_00000.jpg", files)
+        self.assertIn(review / "thumb" / "photo_00000.jpg", files)
         for path in files:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
 
 
 class StageBAppliesTheDecisions(MaskReviewCase):
     def shown_flagged_everywhere(self, names, **extra):
-        """Every flagged region shown (so no image changes) unless `extra` gives an image its own decision."""
+        """Every flagged region gets a compatibility `show` action; pixels stay blurred."""
         decisions = {name: {"regions": {"1": "show"}} for name in names}
         decisions.update(extra)
         return decisions
@@ -491,7 +419,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
     def test_compatibility_show_keeps_every_face_blurred(self):
         work, stage_a = self.collect()
         applied, out, runner = self.apply(work, self.shown_flagged_everywhere(self.names()))
-        self.assertTrue(runner.calls)
+        self.assertFalse(runner.calls)
         for name in self.names():
             self.assertEqual((out / "dataset" / "images" / f"{name}.jpg").read_bytes(), (work / "dataset" / "images" / f"{name}.jpg").read_bytes())
         for file in ("transforms.json", "sparse_pc.ply"):
@@ -508,7 +436,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         work, _ = self.collect()
         unchanged, _, quiet = self.apply(work, self.shown_flagged_everywhere(self.names()))
         solved, _, busy = self.apply(work, self.shown_flagged_everywhere(self.names(), photo_00005={"exclude": True}))
-        self.assertEqual((bool(quiet.calls), bool(busy.calls)), (True, True))
+        self.assertEqual((bool(quiet.calls), bool(busy.calls)), (False, True))
         self.assertEqual([entry for entry in unchanged["inputs"] + solved["inputs"] if "faceReview" in entry], [])
         self.assertEqual({tuple(sorted(entry)) for entry in unchanged["inputs"]}, {tuple(sorted(entry)) for entry in solved["inputs"]})
         by_input = {entry["input"]: entry for entry in unchanged["inputs"]}
@@ -516,25 +444,26 @@ class StageBAppliesTheDecisions(MaskReviewCase):
             if entry["input"] != "photos/IMG_6.jpg":  # the one input the artist left out
                 self.assertEqual(entry, by_input[entry["input"]])
 
-    def test_a_legacy_show_action_rebuilds_blurred_regions_without_restoring_pixels(self):
+    def test_a_legacy_show_action_does_not_change_blurred_pixels(self):
         work, _ = self.collect()
         decisions = self.shown_flagged_everywhere(self.names(), photo_00003={"regions": {"0": "show", "1": "show"}})
         applied, out, runner = self.apply(work, decisions)
-        self.assertTrue(runner.calls)
+        self.assertFalse(runner.calls)
         self.assertEqual((out / "dataset" / "images" / "photo_00000.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00000.jpg").read_bytes())
-        self.assertNotEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
+        self.assertEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
         self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
         self.assertEqual(applied["maskReview"]["shownRegions"], 0)
         self.assertEqual(applied["faceMasking"]["photos"]["regions"], 60)
         self.assertEqual(applied["faceMasking"]["photos"]["imagesWithRegions"], 30)
 
-    def test_a_flagged_region_masked_is_filled_flat_in_its_rebuilt_image(self):
+    def test_a_flagged_region_masked_keeps_the_existing_blurred_image(self):
         work, _ = self.collect()
         applied, out, _ = self.apply(work, self.shown_flagged_everywhere(self.names(), photo_00004={"regions": {"1": "mask"}}))
         fx0, fy0, fx1, fy1 = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, 640, 480), 640, 480), 640, 480)
-        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))
-        self.assertTrue(is_flat(rebuilt[fy0:fy1, fx0:fx1]))
+        rebuilt_path = out / "dataset" / "images" / "photo_00004.jpg"
+        self.assertTrue(is_flat(np.asarray(Image.open(rebuilt_path).convert("RGB"))[fy0:fy1, fx0:fx1]))
+        self.assertEqual(rebuilt_path.read_bytes(), (work / "dataset" / "images" / "photo_00004.jpg").read_bytes())
         self.assertEqual(applied["maskReview"]["addedMasks"], 30)
         self.assertEqual(applied["maskReview"]["shownRegions"], 0)
 
@@ -585,8 +514,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
                 self.assertEqual(raised.exception.code, "mask_review_invalid")
                 self.assertFalse((self.root / "out_b" / "dataset").exists())
 
-    def test_stage_b_never_runs_the_detector_or_restores_pixels_for_legacy_show(self):
-        """Stage B maps compatibility show actions to masks and rebuilds only blurred output pixels."""
+    def test_stage_b_never_runs_the_detector_and_copies_only_blurred_dataset_images(self):
         work, _ = self.collect()
         decisions = self.shown_flagged_everywhere(self.names(), photo_00003={"regions": {"0": "show", "1": "mask"}},
                                                   photo_00004={"regions": {"1": "mask"}})
@@ -594,29 +522,16 @@ class StageBAppliesTheDecisions(MaskReviewCase):
         with mock.patch.multiple(fm.FaceMasker, __init__=never, detect=never, detect_detailed=never, find_regions=never, mask_array=never):
             with mock.patch.object(fm, "mask_frame_sequence", never), mock.patch.object(ss, "prepare_photo", never):
                 _, out, _ = self.apply(work, decisions)
-        originals = [path.read_bytes() for path in (work / "review" / "original").glob("*.jpg")]
-        originals += [path.read_bytes() for path in (work / "review" / "thumb-original").glob("*.jpg")]
         self.assertFalse((out / "review").exists())
         self.assertFalse((out / "dataset" / "original").exists())
         for written in (out / "dataset" / "images").glob("*.jpg"):
-            self.assertNotIn(written.read_bytes(), originals)
-        x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, 640, 480), 640, 480), 640, 480)
-        self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00004.jpg").convert("RGB"))[y0:y1, x0:x1]))
-        # Both regions are filled, including the legacy show request.
-        width, height = 640, 480
-        shown = mr.pixel_box(mr.box_fraction(fm.grow_box(MASKED, width, height), width, height), width, height)
-        filled = mr.pixel_box(mr.box_fraction(fm.grow_box(FLAGGED, width, height), width, height), width, height)
-        original = np.asarray(Image.open(work / "review" / "original" / "photo_00003.jpg").convert("RGB")).astype(np.int16)
-        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB")).astype(np.int16)
-        sx0, sy0, sx1, sy1 = shown
-        mx0, my0, mx1, my1 = filled
-        self.assertTrue(is_flat(rebuilt[sy0:sy1, sx0:sx1]))
-        self.assertTrue(is_flat(rebuilt[my0:my1, mx0:mx1]))
-        # Outside both regions the rebuilt picture is the original (the same pixels, encoded once more).
-        outside = np.ones((height, width), dtype=bool)
-        outside[sy0:sy1, sx0:sx1] = False
-        outside[my0:my1, mx0:mx1] = False
-        self.assertLess(float(np.abs(rebuilt - original)[outside].mean()), 4.0)
+            self.assertEqual(written.read_bytes(), (work / "dataset" / "images" / written.name).read_bytes())
+            pixels = np.asarray(Image.open(written).convert("RGB"))
+            for region in json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))["images"]:
+                if region["name"] == written.stem:
+                    for entry in region["regions"]:
+                        x0, y0, x1, y1 = mr.pixel_box(entry["box"], region["width"], region["height"])
+                        self.assertTrue(is_flat(pixels[y0:y1, x0:x1]))
 
     def test_the_provider_gate_refuses_stage_a_flags_and_accepts_the_reviewed_record(self):
         work, stage_a = self.collect()
@@ -627,7 +542,7 @@ class StageBAppliesTheDecisions(MaskReviewCase):
 
 
 class StageBForClips(MaskReviewCase):
-    """Stage B for the frames of a clip: the same decisions, a frame rebuilt from its own original, the same checks."""
+    """Stage B for clip frames: compatibility region decisions preserve the already blurred frame pixels."""
 
     def collect_clip(self, work_name):
         capture = self.root / "capture_clip"
@@ -654,7 +569,7 @@ class StageBForClips(MaskReviewCase):
     def test_frames_with_legacy_show_remain_masked(self):
         work = self.collect_clip("clip_shown")
         applied, out, runner = self.apply(work, self.show_every_flag(work))
-        self.assertTrue(runner.calls)
+        self.assertFalse(runner.calls)
         for frame in (out / "dataset" / "images").glob("video_*.jpg"):
             self.assertEqual(frame.read_bytes(), (work / "dataset" / "images" / frame.name).read_bytes())
         self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
@@ -673,7 +588,7 @@ class StageBForClips(MaskReviewCase):
         self.assertEqual(after["submittedViews"], before["submittedViews"])
         self.assertEqual(after["usableViews"], before["submittedViews"] - 1)
 
-    def test_a_frame_flag_masked_is_filled_flat_in_its_rebuilt_frame_and_the_poses_are_solved_again(self):
+    def test_a_frame_flag_masked_keeps_its_blurred_pixels_without_resolving_poses(self):
         work = self.collect_clip("clip_masked")
         decisions = self.show_every_flag(work)
         review = json.loads((work / "review" / "review.json").read_text(encoding="utf-8"))
@@ -681,22 +596,24 @@ class StageBForClips(MaskReviewCase):
         flagged = next(region for region in first["regions"] if region["kind"] == "flagged")
         decisions[first["name"]] = {"regions": {str(flagged["index"]): "mask"}}
         applied, out, runner = self.apply(work, decisions)
-        self.assertTrue(runner.calls)
+        self.assertFalse(runner.calls)
         x0, y0, x1, y1 = mr.pixel_box(flagged["box"], first["width"], first["height"])
         rebuilt = np.asarray(Image.open(out / "dataset" / "images" / f"{first['name']}.jpg").convert("RGB"))
         self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
+        self.assertEqual((out / "dataset" / "images" / f"{first['name']}.jpg").read_bytes(), (work / "dataset" / "images" / f"{first['name']}.jpg").read_bytes())
         self.assertEqual(applied["maskReview"]["addedMasks"], len(review["images"]))
         self.assertEqual(applied["faceMasking"]["video"]["needsLook"]["images"], 0)
 
     @unittest.skipUnless(os.name == "posix", "file modes are a POSIX matter")
-    def test_the_frames_and_their_crops_of_the_review_set_are_the_worker_users_alone(self):
+    def test_the_frame_thumbnails_are_the_worker_users_alone(self):
         work = self.collect_clip("clip_modes")
         review = work / "review"
-        self.assertTrue(list((review / "original").glob("video_*.jpg")))
+        self.assertTrue(list((review / "thumb").glob("video_*.jpg")))
+        self.assertFalse(any((review / folder).exists() for folder in ("original", "thumb-original", "crop")))
         for directory in (review, *(review / folder for folder in mr.REVIEW_FOLDERS)):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
         files = [path for path in review.rglob("*") if path.is_file()]
-        self.assertTrue(any(path.parent.name == "crop" for path in files))
+        self.assertTrue(any(path.parent.name == "thumb" for path in files))
         for path in files:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
 
@@ -780,7 +697,7 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
         work, _ = self.collect(capture=capture)
         self.change_record(work, self.cut_list)
         _, _, runner = self.apply(work, self.decide_shown())
-        self.assertTrue(runner.calls)  # every legacy show becomes a mask action
+        self.assertFalse(runner.calls)  # no image was excluded, so the existing poses remain valid
         damaged, _ = self.collect(capture=capture, work_name="work_cut")
         self.change_record(damaged, self.cut_list)
         self.drop_flagged(damaged, "photo_00000")
@@ -814,7 +731,7 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
                     self.apply(work, self.decide_shown())
                 self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
 
-    def test_a_masked_box_moved_onto_a_face_stage_a_left_unmasked_is_refused_before_anything_is_written(self):
+    def test_a_review_box_moved_onto_another_flat_fill_cannot_change_blurred_pixels(self):
         work, _ = self.collect()
         path = work / "review" / "review.json"
         review = json.loads(path.read_text(encoding="utf-8"))
@@ -823,11 +740,12 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
         flagged = next(region for region in image["regions"] if region["kind"] == "flagged")
         masked["box"] = flagged["box"]  # the masked box now names the face stage A left unmasked
         path.write_text(json.dumps(review, sort_keys=True), encoding="utf-8")
-        # The artist shows that region: stage B would rebuild photo_00003 from its original, unmasking that face.
         decisions = {**self.decide_shown(), "photo_00003": {"regions": {"0": "show", "1": "show"}}}
-        with self.assertRaises(vp.WorkerError) as raised:
-            self.apply(work, decisions)
-        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+        _, out, runner = self.apply(work, decisions)
+        self.assertFalse(runner.calls)
+        self.assertEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
+        x0, y0, x1, y1 = mr.pixel_box(flagged["box"], 640, 480)
+        self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
         self.assertFalse((self.root / "out_b" / "dataset").exists())
 
     def gradient_capture(self):
@@ -842,18 +760,19 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
             Image.fromarray(np.stack([ramp, ramp, ramp], axis=2)).save(capture / "photos" / f"IMG_{index + 1}.jpg", quality=95)
         return capture
 
-    def test_overlapping_fills_are_each_checked_on_the_pixels_only_their_own_box_covers(self):
+    def test_overlapping_blurred_regions_remain_unchanged_in_stage_b(self):
         overlap = (150, 150, 260, 260)  # overlaps MASKED: the later fill shows where the two meet
         names = [f"photo_{index:05d}" for index in range(30)]
         work, _ = self.collect(capture=self.gradient_capture(), masker=FlaggingMasker([MASKED, overlap], [FLAGGED]))
         decisions = {name: {"regions": {"2": "show"}} for name in names}
         decisions["photo_00000"] = {"regions": {"0": "show", "2": "show"}}  # the masked and flagged regions stay blurred
         applied, out, runner = self.apply(work, decisions)
-        self.assertTrue(runner.calls)  # photo_00000 was rebuilt, and the run went on past the check
+        self.assertFalse(runner.calls)
         self.assertEqual(applied["faceMasking"]["photos"]["regions"], 90)
         x0, y0, x1, y1 = mr.pixel_box(mr.box_fraction(fm.grow_box(overlap, 640, 480), 640, 480), 640, 480)
-        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00000.jpg").convert("RGB"))
-        self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
+        rebuilt = out / "dataset" / "images" / "photo_00000.jpg"
+        self.assertTrue(is_flat(np.asarray(Image.open(rebuilt).convert("RGB"))[y0:y1, x0:x1]))
+        self.assertEqual(rebuilt.read_bytes(), (work / "dataset" / "images" / "photo_00000.jpg").read_bytes())
 
 
 class FillsAreFlat(MaskReviewCase):
@@ -896,101 +815,38 @@ class FillsAreFlat(MaskReviewCase):
         self.assertFalse(mr.fills_are_flat(path, [mr.box_fraction((40, 40, 140, 140), 100, 100)], 100, 100))
 
 
-class FillsAreCovered(MaskReviewCase):
-    """The check that every fill stage A put in its copy is named by a masked box of the review (`fills_are_covered`)."""
+class ReviewSetFilesFailClosed(MaskReviewCase):
+    def show_flags(self):
+        return {f"photo_{index:05d}": {"regions": {"1": "show"}} for index in range(30)}
 
-    def pair(self, fills):
-        """The review's unmasked original (a texture) and stage A's copy of it, with each (box, colour) filled in order."""
-        texture = np.random.default_rng(3).integers(0, 256, (200, 200, 3), dtype=np.uint8)
-        copy = texture.copy()
-        for (x0, y0, x1, y1), colour in fills:
-            copy[y0:y1, x0:x1] = colour
-        original, source = self.root / "original.jpg", self.root / "copy.jpg"
-        Image.fromarray(texture).save(original, "JPEG", quality=95)
-        Image.fromarray(copy).save(source, "JPEG", quality=95)
-        return original, source
-
-    @staticmethod
-    def fractions(boxes):
-        return [mr.box_fraction(box, 200, 200) for box in boxes]
-
-    def test_a_fill_its_box_names_is_covered(self):
-        box = (40, 40, 140, 140)
-        original, source = self.pair([(box, (40, 90, 160))])
-        self.assertTrue(mr.fills_are_covered(original, source, self.fractions([box]), 200, 200))
-
-    def test_nothing_filled_needs_no_box(self):
-        original, source = self.pair([])
-        self.assertTrue(mr.fills_are_covered(original, source, [], 200, 200))
-
-    def test_a_fill_no_box_names_is_not_covered(self):
-        original, source = self.pair([((40, 40, 140, 140), (40, 90, 160))])
-        self.assertFalse(mr.fills_are_covered(original, source, self.fractions([(0, 0, 20, 20)]), 200, 200))
-
-    def test_a_box_moved_off_a_fill_by_more_than_the_margin_leaves_part_of_it_uncovered(self):
-        # The fill's left strip is twelve pixels from the moved box: the box covers the fill only within the margin.
-        box, moved = (40, 40, 140, 140), (52, 40, 152, 140)
-        original, source = self.pair([(box, (40, 90, 160))])
-        self.assertFalse(mr.fills_are_covered(original, source, self.fractions([moved]), 200, 200))
-
-    def test_a_box_moved_off_a_fill_by_less_than_the_margin_still_covers_it(self):
-        box, moved = (40, 40, 140, 140), (43, 40, 143, 140)
-        original, source = self.pair([(box, (40, 90, 160))])
-        self.assertTrue(mr.fills_are_covered(original, source, self.fractions([moved]), 200, 200))
-
-    def test_the_margin_stays_narrower_than_the_maskers_grown_pad(self):
-        # The review's boxes are the masker's grown boxes, which reach MIN_PAD_PIXELS beyond the detected face.
-        self.assertLess(mr.COVER_MARGIN, fm.MIN_PAD_PIXELS)
-
-    def test_a_copy_or_original_of_another_size_is_not_covered(self):
-        original, source = self.pair([((40, 40, 140, 140), (40, 90, 160))])
-        self.assertFalse(mr.fills_are_covered(original, source, self.fractions([(40, 40, 140, 140)]), 100, 100))
-
-
-class StageBCoversEveryFill(MaskReviewCase):
-    """A box moved off a face stage A filled, onto a flat wall, lies on a fill and so passes `_check_fills`; the rebuild
-    would then write the face unmasked. `_check_covered` refuses it, and the honest review of the same capture is rebuilt."""
-
-    def wall_capture(self):
-        """Photographs with a flat wall, and a textured face where the masker's box is, which stage A fills."""
-        capture = self.root / "wall"
-        (capture / "photos").mkdir(parents=True)
-        x0, y0, x1, y1 = MASKED
-        for index in range(30):
-            pixels = np.full((480, 640, 3), 200, dtype=np.uint8)
-            pixels[y0:y1, x0:x1] = np.random.default_rng(index).integers(0, 256, (y1 - y0, x1 - x0, 3), dtype=np.uint8)
-            Image.fromarray(pixels).save(capture / "photos" / f"IMG_{index + 1}.jpg", quality=95)
-        return capture
-
-    def decisions(self):
-        """Every flagged region shown, and the flagged region of photo_00003 masked: that makes photo_00003 a rebuilt image."""
-        names = [f"photo_{index:05d}" for index in range(30)]
-        decisions = {name: {"regions": {"1": "show"}} for name in names}
-        decisions["photo_00003"] = {"regions": {"1": "mask"}}
-        return decisions
-
-    def test_a_masked_box_moved_off_a_fill_onto_a_flat_wall_is_refused_before_anything_is_written(self):
-        work, _ = self.collect(capture=self.wall_capture(), masker=FlaggingMasker([MASKED], [FLAGGED]))
-        path = work / "review" / "review.json"
-        review = json.loads(path.read_text(encoding="utf-8"))
-        image = next(image for image in review["images"] if image["name"] == "photo_00003")
-        masked = next(region for region in image["regions"] if region["kind"] == "masked")
-        masked["box"] = mr.box_fraction((400, 300, 590, 450), 640, 480)  # flat wall in stage A's copy: passes _check_fills
-        path.write_text(json.dumps(review, sort_keys=True), encoding="utf-8")
+    def test_stage_b_rejects_a_legacy_unblurred_review_folder(self):
+        work, _ = self.collect()
+        (work / "review" / "crop").mkdir()
+        (work / "review" / "crop" / "photo_00000.0.jpg").write_bytes(b"legacy unblurred crop")
         with self.assertRaises(vp.WorkerError) as raised:
-            self.apply(work, self.decisions())
-        self.assertEqual((raised.exception.code, raised.exception.status), ("prepared_dataset_invalid", 422))
-        self.assertIn("does not name", raised.exception.message)  # refused by the coverage check, not the flat-fill check
+            self.apply(work, self.show_flags())
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
         self.assertFalse((self.root / "out_b" / "dataset").exists())
 
-    def test_the_honest_review_of_the_same_capture_is_rebuilt_and_its_face_stays_masked(self):
-        work, _ = self.collect(capture=self.wall_capture(), masker=FlaggingMasker([MASKED], [FLAGGED]))
-        applied, out, runner = self.apply(work, self.decisions())
-        self.assertTrue(runner.calls)  # photo_00003 changed, so the poses were solved again
-        self.assertEqual(applied["maskReview"]["addedMasks"], 30)
-        x0, y0, x1, y1 = MASKED
-        rebuilt = np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))
-        self.assertTrue(is_flat(rebuilt[y0:y1, x0:x1]))
+    def test_stage_b_rejects_an_unknown_entry_inside_the_thumbnail_folder(self):
+        work, _ = self.collect()
+        (work / "review" / "thumb" / "debug.jpg").write_bytes(b"unknown thumbnail")
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, self.show_flags())
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+        self.assertFalse((self.root / "out_b" / "dataset").exists())
+
+    def test_stage_b_rejects_a_legacy_manifest_without_a_blurred_only_artifact_policy(self):
+        work, _ = self.collect()
+        path = work / "review" / "review.json"
+        review = json.loads(path.read_text(encoding="utf-8"))
+        review.pop("artifactPolicy")
+        review.pop("artifacts")
+        path.write_text(json.dumps(review), encoding="utf-8")
+        with self.assertRaises(vp.WorkerError) as raised:
+            self.apply(work, self.show_flags())
+        self.assertEqual(raised.exception.code, "prepared_dataset_invalid")
+        self.assertFalse((self.root / "out_b" / "dataset").exists())
 
 
 class StageBRefusesItsOwnCapture(MaskReviewCase):
@@ -1058,9 +914,9 @@ class ReviewHoldsSweep(MaskReviewCase):
 
     def review_set(self, body=b'{"schema": "kubus.mask-review-set/1"}'):
         review = self.shared / "job" / "output" / "review"
-        (review / "original").mkdir(parents=True)
+        (review / "thumb").mkdir(parents=True)
         (review / "review.json").write_bytes(body)
-        (review / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+        Image.new("RGB", (32, 32), (80, 90, 100)).save(review / "thumb" / "photo_00000.jpg", "JPEG")
         return review
 
     def records(self):
@@ -1071,7 +927,7 @@ class ReviewHoldsSweep(MaskReviewCase):
         self.holds.hold(self.JOB, review)
         self.clock[0] += 99
         self.assertEqual(self.holds.sweep(), 0)
-        self.assertTrue((review / "original" / "photo_00000.jpg").is_file())
+        self.assertTrue((review / "thumb" / "photo_00000.jpg").is_file())
         self.clock[0] += 1
         self.assertEqual(self.holds.sweep(), 1)
         self.assertFalse(review.exists())
@@ -1092,13 +948,14 @@ class ReviewHoldsSweep(MaskReviewCase):
         (review / "review.json").write_bytes(b'{"a": 2}')  # a later collect into the same directory
         self.clock[0] += 1000
         self.assertEqual(self.holds.sweep(), 0)
-        self.assertTrue((review / "original" / "photo_00000.jpg").is_file())
+        self.assertTrue((review / "thumb" / "photo_00000.jpg").is_file())
         self.assertEqual(self.records(), [])
 
     def test_a_record_that_names_a_path_outside_the_shared_runtime_removes_nothing(self):
         outside = self.root / "elsewhere" / "review"
-        (outside / "original").mkdir(parents=True)
+        (outside / "thumb").mkdir(parents=True)
         (outside / "review.json").write_bytes(b"{}")
+        Image.new("RGB", (32, 32), (80, 90, 100)).save(outside / "thumb" / "photo_00000.jpg", "JPEG")
         self.holds.hold(self.JOB, outside)
         self.clock[0] += 1000
         self.assertEqual(self.holds.sweep(), 0)
@@ -1141,12 +998,12 @@ class ReviewHoldsSweep(MaskReviewCase):
 
     def test_a_collect_that_dies_is_swept_by_the_next_process_and_never_by_one_still_running(self):
         review = self.shared / "job" / "output" / "review"
-        (review / "original").mkdir(parents=True)
-        (review / "original" / "photo_00000.jpg").write_bytes(b"unmasked pixels")
+        (review / "thumb").mkdir(parents=True)
+        Image.new("RGB", (32, 32), (80, 90, 100)).save(review / "thumb" / "photo_00000.jpg", "JPEG")
         self.holds.begin(self.JOB, review)  # the collect runs in this process: its set is not due, whatever the clock says
         self.clock[0] += 10_000
         self.assertEqual(self.holds.sweep(), 0)
-        self.assertTrue((review / "original" / "photo_00000.jpg").is_file())
+        self.assertTrue((review / "thumb" / "photo_00000.jpg").is_file())
         # The process dies here, having written no hold. The next process removes the set at once: nothing runs it any more.
         restarted = mr.ReviewHolds(self.root / "holds", containment=self.shared, hold_seconds=100, clock=lambda: self.clock[0])
         self.assertEqual(restarted.sweep(), 1)

@@ -13,9 +13,9 @@ Layout of the source set:
 The result names every input (`photos/<name>`, `videos/<name>`) with how many of its views were usable and, if none
 were, a reason code, so the artist can see what to reshoot.
 
-With a `review_dir` (the managed requester's `maskReview: "collect"`) the same run also keeps the mask review set beside
-the dataset (`mask_review.py`): the unmasked originals, thumbnails and crops, and `review.json`. Stage B
-(`apply_reviewed_set`) then applies the artist's decisions to this dataset, from those originals.
+With a `review_dir` (the managed requester's `maskReview: "collect"`) the same run also keeps a blurred thumbnail per image,
+region positions and `review.json` beside the dataset (`mask_review.py`). Stage B (`apply_reviewed_set`) checks and copies
+the already blurred images; an artist's decision cannot restore source pixels.
 """
 from __future__ import annotations
 
@@ -27,14 +27,12 @@ from typing import Any, Callable
 from face_mask import needs_look, summarise
 from mask_review import (
     ReviewCollector,
-    copy_original,
-    fills_are_covered,
     fills_are_flat,
     read_apply,
     read_review,
     region_fractions,
-    rebuild_masked,
     resolve,
+    validate_review_files,
     write_derivatives,
 )
 from mask_review import summary as mask_review_summary
@@ -88,15 +86,9 @@ def _flagged_names(names: list, reviews: list) -> set:
     return {name for name, review in zip(names, reviews) if isinstance(review, dict) and (review.get("weakExcluded") or review.get("largeBelowCertain"))}
 
 
-def _drop_photo(dataset_image: pathlib.Path, original: pathlib.Path | None) -> None:
-    """A photo that does not make the dataset leaves nothing behind: neither its dataset copy nor its unmasked review copy.
-
-    The review copy is written after the dataset copy, so a failure while it is written can leave a partial file that no
-    manifest entry names. The Node uploads only named files, so such a file would stay on the Node until the review is gone.
-    """
+def _drop_photo(dataset_image: pathlib.Path) -> None:
+    """A photo that does not make the dataset leaves no partial dataset image behind."""
     dataset_image.unlink(missing_ok=True)
-    if original is not None:
-        original.unlink(missing_ok=True)
 
 
 def prepare_source_set(
@@ -150,16 +142,15 @@ def prepare_source_set(
             name = f"photo_{position - 1:05d}.jpg"
             entry = {"input": f"photos/{path.name}", "kind": "photo", "names": []}
             inputs.append(entry)
-            original = review.root / "original" / name if review is not None else None
             try:
-                facts = prepare_photo(path, images / name, masker=masker if mask else None, original=original)
+                facts = prepare_photo(path, images / name, masker=masker if mask else None)
             except FaceMaskingError:
-                _drop_photo(images / name, original)
+                _drop_photo(images / name)
                 raise
             except WorkerError:
                 raise  # a review copy that could not be written: the photo was fine, so it is not counted as unreadable
             except Exception:  # decoder errors come in many types
-                _drop_photo(images / name, original)
+                _drop_photo(images / name)
                 entry["reason"] = "unreadable"
                 continue
             entry["names"].append(name)
@@ -173,7 +164,7 @@ def prepare_source_set(
                                            facts["sourceWidth"], facts["sourceHeight"])
                 review.add(pathlib.Path(name).stem, input_path=entry["input"], kind="photo",
                            width=facts["width"], height=facts["height"], regions=regions)
-                write_derivatives(review.root, pathlib.Path(name).stem, images / name, original, regions)
+                write_derivatives(review.root, pathlib.Path(name).stem, images / name)
         if photo_names:
             groups.append((photo_names, False))
 
@@ -192,9 +183,6 @@ def prepare_source_set(
 
         def mask_selected(directory: pathlib.Path, selected: list) -> None:
             nonlocal regions
-            if review is not None:
-                for position, name in enumerate(selected):
-                    copy_original(directory / name, review.root / "original" / f"video_{first + position:05d}.jpg")
             progress("masking_faces", {"images": len(selected)})
             regions = mask_frame_sequence(masker, directory, selected, review=clip_review)
 
@@ -227,7 +215,7 @@ def prepare_source_set(
                     frame_regions = region_fractions(frame_review.get("filled", []), frame_review.get("flagged", []), width, height)
                     review.add(pathlib.Path(target).stem, input_path=entry["input"], kind="frame", width=width, height=height,
                                regions=frame_regions, seconds=video_seconds[-1])
-                    write_derivatives(review.root, pathlib.Path(target).stem, images / target, review.root / "original" / target, frame_regions)
+                    write_derivatives(review.root, pathlib.Path(target).stem, images / target)
             entry["names"] = clip_names
             if clip_names:
                 # Each clip is one camera; frames of different clips may come from different phones or zoom levels.
@@ -333,7 +321,7 @@ def _check_flags_against_stage_a(review: dict, previous: dict) -> None:
     for part, prefix in (("photos", "photo_"), ("video", "video_")):
         held = {name: count for name, count in held_by_image.items() if name.startswith(prefix)}
         record = previous.get(part)
-        if record is None:  # this kind of input was not masked, so the review holds none of its images
+        if record is None:  # no masking record exists for this part; the region check below rejects any review images
             if held:
                 raise _mismatch(part)
             continue
@@ -360,15 +348,14 @@ def _check_flags_against_stage_a(review: dict, previous: dict) -> None:
 def _check_regions_against_stage_a(review: dict, previous: dict) -> None:
     """Stage A's record says how many masked regions each image had, and the review must hold the same count for each.
 
-    The flag check above cannot see this. A masked region removed from the review, with a flagged region of the same image
-    set to mask, leaves the flags exactly as stage A recorded them; the image is then rebuilt from its original with the
-    flagged box alone, and the face is written unmasked. `regionsPerImage` lists the images of a part in dataset order,
+    The flag check above cannot see this. A masked region removed from the review while a flagged region takes its place
+    would leave the flags exactly as stage A recorded them. `regionsPerImage` lists the images of a part in dataset order,
     which is the order of their names, so the masked regions are counted per image in that order and any difference is refused.
     """
     for part, prefix in (("photos", "photo_"), ("video", "video_")):
         images = sorted((image for image in review["images"] if image["name"].startswith(prefix)), key=lambda image: image["name"])
         record = previous.get(part)
-        if record is None:  # this kind of input was not masked, so the review holds none of its images
+        if record is None:  # without a masking record the worker cannot prove this part's images were blurred
             if images:
                 raise _mismatch(part)
             continue
@@ -399,36 +386,17 @@ def _final_masking(previous: dict, kept: list, plans: dict) -> dict:
 
 
 def _check_fills(source: pathlib.Path, image: dict) -> None:
-    """A rebuilt image's masked boxes must lie on the fills stage A wrote, in stage A's copy of the image.
-
-    A box rebuilt from the unmasked original must lie on a flat fill in the stage A copy. The other direction, a fill that
-    no masked box names, is `_check_covered`.
-    """
+    """Every region the review names must already hold a flat fill in stage A's image."""
     if not source.is_file():
         raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
     masked = [region["box"] for region in image["regions"]]
     if masked and not fills_are_flat(source, masked, image["width"], image["height"]):
         raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} does not hold the mask fills its review names", 422)
 
-
-def _check_covered(source: pathlib.Path, original: pathlib.Path, image: dict) -> None:
-    """Every fill stage A put in the copy must be named by a masked box of the review, or the rebuild unmasks it.
-
-    `_check_fills` cannot see this. A masked box moved off a face onto a flat wall lies on a fill, so it passes, but the
-    face then has no box, and the rebuild from the original could write it unmasked. The copy is compared with the review's
-    original here, pixel by pixel (`mask_review.fills_are_covered`), before anything is written.
-    """
-    if not original.is_file():
-        raise WorkerError("mask_review_invalid", "The review set has no unmasked original for an image that changed", 422)
-    masked = [region["box"] for region in image["regions"]]
-    if not fills_are_covered(original, source, masked, image["width"], image["height"]):
-        raise WorkerError("prepared_dataset_invalid", f"The collected dataset's image {image['name']} has a fill its mask review does not name", 422)
-
-
 def _refuse_shared_directory(capture: pathlib.Path, work: pathlib.Path) -> None:
     """Stage B's output replaces `work/dataset`, so that directory must not be, or hold, what stage B reads from.
 
-    A Node that passed one directory as both capture and output would have stage A's dataset removed before the rebuild
+    A Node that passed one directory as both capture and output would have stage A's dataset removed before the copy
     reads it. The run fails closed either way, so this only refuses the misuse earlier, before anything is removed. It is a
     worker-side fault, not an artist's error, hence 500.
     """
@@ -440,17 +408,16 @@ def _refuse_shared_directory(capture: pathlib.Path, work: pathlib.Path) -> None:
 
 
 def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
-    """Stage B (`reviewed_set`): the artist's decisions applied to stage A's dataset, from the review set's originals.
+    """Stage B (`reviewed_set`): validate the blurred review set and apply image-level exclusions.
 
-    Images that need a new fill are rebuilt from their private originals, with every face region filled as in stage A;
-    already blurred images are copied byte-identically. An explicit decision to mask a flagged region, including a
-    compatibility `show`, triggers pose solving again, as does leaving an image out. If neither happens, the poses are
-    copied and COLMAP does not run. This never runs the detector or restores source pixels in `work/dataset`. Returns
-    the parts of the prepared record; the caller adds the worker version and writes `prepared.json`.
+    Every listed region must already be a flat fill in stage A. Kept dataset images are copied as-is, so neither `mask`
+    nor compatibility `show` can alter pixels. Poses are solved again only when an image is excluded. This never runs
+    the detector or restores source pixels in `work/dataset`.
     """
     _refuse_shared_directory(capture, work)
     review_dir = capture / "review"
     review = read_review(review_dir)
+    validate_review_files(review_dir, review)
     digest, decisions = read_apply(capture / "apply.json", review)
     stage_a = read_prepared_record(capture / "dataset")
     previous = stage_a.get("faceMasking")
@@ -463,13 +430,9 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     if not kept:
         raise WorkerError("mask_review_invalid", "Every image was left out; at least one must stay", 422)
     source_images = capture / "dataset" / "images"
-    # Every image affected by a review decision is checked before anything is written, even when its existing blurred
-    # bytes can be copied without rebuilding.
+    # Every reported region must already be blurred before anything is retained or copied.
     for image in kept:
-        name = image["name"]
-        if plans[name]["changed"]:
-            _check_fills(source_images / f"{name}.jpg", image)
-            _check_covered(source_images / f"{name}.jpg", review_dir / "original" / f"{name}.jpg", image)
+        _check_fills(source_images / f"{image['name']}.jpg", image)
     dataset = work / "dataset"
     images = dataset / "images"
     shutil.rmtree(dataset, ignore_errors=True)
@@ -482,11 +445,8 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
         source, target = source_images / f"{name}.jpg", images / f"{name}.jpg"
         if not source.is_file():
             raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
-        if not plans[name]["rebuild"]:
-            shutil.copyfile(source, target)
-            continue
-        rebuild_masked(review_dir / "original" / f"{name}.jpg", source, target, plans[name]["masked"], image["width"], image["height"])
-    if changed or left_out:
+        shutil.copyfile(source, target)
+    if left_out:
         kept_files = {f"{image['name']}.jpg" for image in kept}
         groups = []
         for group in review["groups"]:

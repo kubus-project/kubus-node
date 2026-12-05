@@ -162,8 +162,8 @@ export function maskingNeedsLook(masking: unknown): number {
 }
 
 /**
- * The face-masking record of a new spatial record: what the worker reported for the parts it masked, plus the
- * operator's report for photos that were masked before import. `undefined` for a capture masking does not apply to.
+ * The face-masking record of a new spatial record: what the worker reported for the parts it masked. A legacy
+ * import report is metadata only and never substitutes for the worker pass. `undefined` when masking does not apply.
  */
 export function faceMaskingProvenance(capture: { kind?: string; faceMasking?: unknown; artworkId?: string }, worker: unknown): Record<string, unknown> | undefined {
   const kind = capture.kind ?? 'frames';
@@ -181,15 +181,13 @@ export function faceMaskingProvenance(capture: { kind?: string; faceMasking?: un
   const reported = (worker && typeof worker === 'object' ? (worker as Record<string, unknown>).faceMasking : undefined) as Record<string, unknown> | undefined;
   const out: Record<string, unknown> = {};
   if (kind !== 'video') {
-    if (masking.photos === 'premasked' && masking.report) out.photos = cleanMaskingPart({ source: 'premasked', ...masking.report });
-    else if (masking.photos === 'worker') out.photos = cleanMaskingPart({ ...(reported?.photos as object | undefined), source: 'worker', weightsPinned: pinned(reported?.photos) });
+    if (masking.photos === 'worker') out.photos = cleanMaskingPart({ ...(reported?.photos as object | undefined), source: 'worker', weightsPinned: pinned(reported?.photos) });
   }
   if (kind === 'video' || kind === 'mixed') {
     if (masking.video === 'worker') out.video = cleanMaskingPart({ ...(reported?.video as object | undefined), source: 'worker', weightsPinned: pinned(reported?.video) });
   }
   const ran = Boolean(out.photos || out.video);
-  // `--no-mask-faces` is the operator's explicit choice; say so, so "not masked" is not read as "not applicable".
-  return ran ? { ran: true, ...out } : { ran: false, ...(masking.optedOut ? { reason: 'operator_opted_out' } : {}) };
+  return ran ? { ran: true, ...out } : { ran: false };
 }
 
 /**
@@ -687,7 +685,7 @@ export class JobRuntime {
       // pose solving happen there, where ffmpeg and COLMAP live.
       if (job.type === 'spatial.reconstruct' && !videoJob) {
         const datasetDirectory = path.join(outputDirectory, 'dataset');
-        const dataset = await buildNerfstudioDataset(capture.directory, datasetDirectory, { stageImagesForMasking: true });
+        const dataset = await buildNerfstudioDataset(capture.directory, datasetDirectory);
         workerCaptureDirectory = dataset.datasetDirectory;
         await this.patchJob(id, (current) => {
           current.logs.push({
@@ -1047,13 +1045,13 @@ export class JobRuntime {
     await this.patchJob(id, (current) => {
       const at = new Date().toISOString();
       if (parts.length) current.logs.push({ at, level: 'info', message: parts.join('; ') });
-      // Face masking is tuned for recall but a run cannot decide everything; say so where the operator reads the job.
+      // The reported regions are blurred, but the detector can still miss a face; say why the image needs a human look.
       if (toLook.images) {
         const kinds = [
-          toLook.largeBelowCertain ? `${toLook.largeBelowCertain} large detection(s) it did not mask (a person close to the camera, or a painted head)` : '',
-          toLook.weakExcluded ? `${toLook.weakExcluded} weaker detection(s) inside an exclude box (a real face next to a painted one)` : '',
+          toLook.largeBelowCertain ? `${toLook.largeBelowCertain} lower-confidence large face-like region(s) were blurred and flagged` : '',
+          toLook.weakExcluded ? `${toLook.weakExcluded} weaker region(s) were reported by a legacy mask record` : '',
         ].filter(Boolean).join('; ');
-        current.logs.push({ at, level: 'warn', message: `Face masking left ${toLook.images} image(s) a human has to look at: ${kinds}. The job record lists which images; this record cannot be published until that look is acknowledged` });
+        current.logs.push({ at, level: 'warn', message: `Face masking flagged ${toLook.images} image(s) for a human look: ${kinds}. Reported regions are blurred. The job record lists which images; it cannot be published until that look is acknowledged` });
       }
     }).catch(() => undefined);
   }

@@ -332,11 +332,11 @@ class FaceMasker:
                 tile = bgr[top:min(height, top + TILE_SIZE), left:min(width, left + TILE_SIZE)]
                 boxes += self._faces(tile, 1.0, left, top, min(width, height))
         merged = merge_detections(boxes)
-        # Large detections that were not masked (not near-certain), once per face and not where a mask already is.
-        unmasked = [box for box, _ in merge_detections(self._large_skipped)
+        # Large detections below the near-certain threshold, once per face and not where another mask already is.
+        flagged = [box for box, _ in merge_detections(self._large_skipped)
                     if not any(_iou(box, kept) >= MERGE_IOU or _overlap_of_smaller(box, kept) >= MERGE_CONTAINED for kept, _ in merged)]
-        # The boxes themselves are kept for the mask review (`find_regions` grows them into the flagged regions).
-        self.last_review = {"largeBelowCertain": len(unmasked), "boxes": unmasked}
+        # These boxes are blurred and retained as review markers (`find_regions` grows them into flagged regions).
+        self.last_review = {"largeBelowCertain": len(flagged), "boxes": flagged}
         return merged
 
     def find_regions(self, rgb: Any, manual: dict | None = None, audit: list | None = None, review: dict | None = None) -> list:
@@ -746,9 +746,8 @@ def mask_directory(input_dir: pathlib.Path, output_dir: pathlib.Path, manual: di
     """Writes masked copies of every JPEG/PNG in `input_dir` (non-recursive) to `output_dir`, never modifying the input.
 
     ICC profiles other than sRGB are converted to sRGB pixels (the copy carries an sRGB profile); location, thumbnail,
-    XMP and the multi-picture (gain map) data are not carried. A manual exclude box whose count of swallowed
-    near-certain detections differs from its `expectStrong` stops the run before the report is written; with
-    `discover` the mismatches are returned in `excludeAudit` instead, for a reviewer to look at.
+    XMP and the multi-picture (gain map) data are not carried. Manual `add` boxes can only add filled regions. Manual
+    `exclude` boxes are refused while the face-keep decision is disabled.
     """
     import numpy as np
     from PIL import Image, ImageOps
