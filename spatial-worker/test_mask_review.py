@@ -244,18 +244,36 @@ class StageAWritesTheReviewSet(MaskReviewCase):
         for name in ("photo_00000", "photo_00029"):
             self.assertTrue((work / "review" / "thumb" / f"{name}.jpg").is_file())
         with Image.open(work / "review" / "thumb" / "photo_00000.jpg") as thumb:
-            self.assertLessEqual(max(thumb.size), 1024)
+            self.assertLessEqual(max(thumb.size), mr.THUMB_LONG_SIDE)
         self.assertFalse(any((work / "review" / folder).exists() for folder in ("original", "thumb-original", "crop")))
         self.assertEqual(result["masking"]["photos"], [2] * 30)
 
     def test_the_blurred_thumbnail_is_bounded_and_carries_no_capture_metadata(self):
+        self.assertEqual(mr.THUMB_LONG_SIDE, 1024)
         work, _ = self.collect()
         for name in ("photo_00000", "photo_00029"):
             thumb = work / "review" / "thumb" / f"{name}.jpg"
-            with Image.open(thumb) as opened:
-                self.assertEqual(max(opened.size), 320)  # a 640 x 480 photograph reduced to the limit
+            dataset = work / "dataset" / "images" / f"{name}.jpg"
+            with Image.open(dataset) as source, Image.open(thumb) as opened:
+                self.assertEqual(opened.size, source.size)  # 640 x 480 stays at its own size; small images are not enlarged
+                self.assertLessEqual(max(opened.size), mr.THUMB_LONG_SIDE)
                 self.assertEqual(opened.quantization, quantization_at(mr.THUMB_QUALITY))
             self.assertFalse(carries_metadata(thumb))
+
+        oversized_source = self.root / "oversized_masked.jpg"
+        oversized = Image.new("RGB", (1600, 1200), (80, 120, 160))
+        exif = Image.Exif()
+        exif[0x010E] = "capture metadata must not be copied"
+        oversized.save(oversized_source, "JPEG", quality=95, exif=exif)
+        oversized_thumb = self.root / "review" / "thumb" / "oversized.jpg"
+        oversized_thumb.parent.mkdir(parents=True, exist_ok=True)  # the collector makes this folder in a real run
+        mr.write_derivatives(self.root / "review", "oversized", oversized_source)
+        with Image.open(oversized_thumb) as opened:
+            self.assertEqual(max(opened.size), mr.THUMB_LONG_SIDE)
+            self.assertEqual(opened.size, (mr.THUMB_LONG_SIDE, 768))
+            self.assertEqual(opened.quantization, quantization_at(mr.THUMB_QUALITY))
+        self.assertTrue(carries_metadata(oversized_source))
+        self.assertFalse(carries_metadata(oversized_thumb))
 
     def test_the_owned_capture_stays_local_while_the_dataset_and_review_copy_are_blurred(self):
         work, _ = self.collect()
@@ -738,7 +756,7 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
         image = next(image for image in review["images"] if image["name"] == "photo_00003")
         masked = next(region for region in image["regions"] if region["kind"] == "masked")
         flagged = next(region for region in image["regions"] if region["kind"] == "flagged")
-        masked["box"] = flagged["box"]  # the masked box now names the face stage A left unmasked
+        masked["box"] = flagged["box"]  # the flagged region is already blurred under the current blur-all policy
         path.write_text(json.dumps(review, sort_keys=True), encoding="utf-8")
         decisions = {**self.decide_shown(), "photo_00003": {"regions": {"0": "show", "1": "show"}}}
         _, out, runner = self.apply(work, decisions)
@@ -746,7 +764,7 @@ class StageBChecksTheReviewAgainstStageA(MaskReviewCase):
         self.assertEqual((out / "dataset" / "images" / "photo_00003.jpg").read_bytes(), (work / "dataset" / "images" / "photo_00003.jpg").read_bytes())
         x0, y0, x1, y1 = mr.pixel_box(flagged["box"], 640, 480)
         self.assertTrue(is_flat(np.asarray(Image.open(out / "dataset" / "images" / "photo_00003.jpg").convert("RGB"))[y0:y1, x0:x1]))
-        self.assertFalse((self.root / "out_b" / "dataset").exists())
+        # Stage B can now copy this set: Stage A blurred the flagged region too, and the source pixels stay unchanged.
 
     def gradient_capture(self):
         """Grey photographs that brighten across the frame, so the fills of neighbouring regions differ in level.

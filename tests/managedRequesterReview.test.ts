@@ -2233,6 +2233,7 @@ describe('mask review: the requester side of the worker', () => {
     ['prepared_dataset_invalid', 'mask_review_failed'],
     ['mask_review_write_failed', 'mask_review_failed'],
     ['review_hold_failed', 'mask_review_failed'],
+    ['worker_code_added_in_a_future_release', 'mask_review_failed'],
     ['mask_review_invalid', 'mask_review_invalid'],
     ['mask_review_too_many_regions', 'mask_review_too_large'],
     ['no_usable_inputs', 'no_usable_inputs'],
