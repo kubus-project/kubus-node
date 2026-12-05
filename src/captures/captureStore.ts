@@ -7,7 +7,8 @@ import { createReadStream } from 'node:fs';
 import { declaredFrameCount, inspectCapturePackage, isPlainObject, type CapturePackageKind, type CapturePackageReport } from './capturePackage.js';
 import { VIDEO_EXTENSIONS, VIDEO_MAX_BYTES, VIDEO_MIN_BYTES, type VideoExtension } from './videoPackage.js';
 import { PHOTO_EXTENSIONS, PHOTO_MAX_BYTES, PHOTO_MAX_COUNT, PHOTO_MIN_COUNT, listPhotoSources, type PhotoFacts } from './photoPackage.js';
-import { FaceMaskingReportError, readPremaskedReport, resolveMasking, effectiveMasking, choseNoMasking, type CaptureFaceMasking } from './faceMasking.js';
+import { FaceMaskingReportError, readPremaskedReport, type CaptureFaceMasking } from './faceMasking.js';
+import { newFaceKeepRecord, type FaceKeepRecord } from './faceKeep.js';
 
 export interface CaptureFilePayload { path: string; contentBase64: string; mimeType?: string }
 export interface CapturePackagePayload {
@@ -70,9 +71,11 @@ export interface CaptureRecord {
   mediaCapturedAt?: { photos?: string; video?: string };
   /**
    * How faces in this capture's images are masked before reconstruction (see `faceMasking.ts`).
-   * Absent on captures made before the feature; those get the default for their artwork at processing time.
+   * Legacy values are retained for history; processing always requests worker blur.
    */
   faceMasking?: CaptureFaceMasking;
+  /** Versioned per-face decision log. New records start blurred with no keep events. */
+  faceKeep?: FaceKeepRecord;
 
   /**
    * Client-supplied idempotency key from `metadata.localCaptureId`.
@@ -97,21 +100,25 @@ function localCaptureIdOf(payload: { metadata?: Record<string, unknown> }): stri
 }
 
 /** `derivedFrom`, `capturedBy` and per-medium times that an import wrote into a media capture's metadata. */
-function mediaMetadata(metadata: Record<string, unknown> | undefined): Partial<CaptureRecord> {
+function safePackageMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const safe = { ...metadata };
+  // These are node-owned assertions. A package cannot pre-declare that its media is blurred or that a face was kept.
+  delete safe.faceMasking;
+  delete safe.faceKeep;
+  return safe;
+}
+
+function mediaMetadata(metadata: Record<string, unknown> | undefined, kind: CapturePackageKind): Partial<CaptureRecord> {
   const out: Partial<CaptureRecord> = {};
   const text = (value: unknown, limit = 200) => (typeof value === 'string' && value.trim() && value.length <= limit ? value.trim() : undefined);
   const derivedFrom = text(metadata?.derivedFromCaptureId);
   if (derivedFrom) out.derivedFrom = { captureId: derivedFrom };
   const capturedBy = text(metadata?.capturedBy);
   if (capturedBy) out.capturedBy = capturedBy;
-  const masking = metadata?.faceMasking;
-  if (isPlainObject(masking)) {
-    const photos = masking.photos === 'premasked' || masking.photos === 'worker' || masking.photos === 'none' ? masking.photos : undefined;
-    const video = masking.video === 'worker' || masking.video === 'none' ? masking.video : undefined;
-    if (photos || video) {
-      out.faceMasking = { ...(photos ? { photos } : {}), ...(video ? { video } : {}), ...(masking.optedOut === true ? { optedOut: true } : {}), ...(isPlainObject(masking.report) ? { report: masking.report as unknown as CaptureFaceMasking['report'] } : {}) };
-    }
-  }
+  // Raw media is always blurred by the worker before reconstruction, regardless of package claims or legacy flags.
+  if (kind === 'photos') out.faceMasking = { photos: 'worker' };
+  else if (kind === 'video') out.faceMasking = { video: 'worker' };
+  else if (kind === 'mixed') out.faceMasking = { photos: 'worker', video: 'worker' };
   const media = metadata?.mediaCapturedAt;
   if (isPlainObject(media)) {
     const photos = text(media.photos, 40);
@@ -358,8 +365,9 @@ export class CaptureStore {
         fileCount: payload.files.length,
         directory,
         retention: payload.retention,
+        faceKeep: newFaceKeepRecord(),
       };
-      await fs.writeFile(path.join(directory, 'capture.json'), `${JSON.stringify({ ...payload, files: payload.files.map(({ path: filePath, mimeType }) => ({ path: safeRelativePath(filePath), mimeType })) }, null, 2)}\n`, { mode: 0o600 });
+      await fs.writeFile(path.join(directory, 'capture.json'), `${JSON.stringify({ ...payload, metadata: safePackageMetadata(payload.metadata), files: payload.files.map(({ path: filePath, mimeType }) => ({ path: safeRelativePath(filePath), mimeType })) }, null, 2)}\n`, { mode: 0o600 });
       await this.store.update((state) => { (state.captures ??= {})[id] = record; });
       return record;
     } catch (error) {
@@ -399,7 +407,7 @@ export class CaptureStore {
     // never observe the directory without its owner.
     this.drafts.set(id, {
       draft,
-      payload,
+      payload: { ...payload, metadata: safePackageMetadata(payload.metadata) },
       files: new Map(),
       lock: Promise.resolve(),
       markerTouchedAt: Date.now(),
@@ -624,6 +632,7 @@ export class CaptureStore {
         directory: draft.directory,
         retention: payload.retention,
         localCaptureId,
+        faceKeep: newFaceKeepRecord(),
         ...(inspection.kind && inspection.kind !== 'frames' ? {
           kind: inspection.kind,
           ...(inspection.video ? { video: {
@@ -632,12 +641,12 @@ export class CaptureStore {
             durationSeconds: inspection.video.durationSeconds,
           } } : {}),
           ...(inspection.photos ? { photos: inspection.photos } : {}),
-          ...mediaMetadata(payload.metadata),
+          ...mediaMetadata(payload.metadata, inspection.kind!),
         } : {}),
       };
       await fs.writeFile(
         path.join(draft.directory, 'capture.json'),
-        `${JSON.stringify({ ...payload, files }, null, 2)}\n`,
+        `${JSON.stringify({ ...payload, metadata: safePackageMetadata(payload.metadata), files }, null, 2)}\n`,
         { mode: 0o600 },
       );
       // One state write both installs the replacement and retires what it
@@ -712,10 +721,9 @@ export class CaptureStore {
     const hash = crypto.createHash('sha256');
     for await (const chunk of createReadStream(resolved)) hash.update(chunk as Buffer);
     const sha256 = hash.digest('hex');
-    const videoMasking = resolveMasking({ maskFaces: options.maskFaces, artworkId: options.artworkId }) ? 'worker' : 'none';
-    // The masking decision is part of the identity: the same footage imported with and without masking is two captures.
-    const optedOut = choseNoMasking({ maskFaces: options.maskFaces });
-    const localCaptureId = `video-import:${sha256}:${options.artworkId ?? ''}:${options.markerId ?? ''}${videoMasking === 'none' ? ':masking=none' : ''}${optedOut && !options.artworkId ? ':optout' : ''}`;
+    const videoMasking = 'worker' as const;
+    // Legacy mask opt-outs do not alter capture identity or pipeline behavior while Q9 is unresolved.
+    const localCaptureId = `video-import:${sha256}:${options.artworkId ?? ''}:${options.markerId ?? ''}`;
 
     const capturedAt = options.capturedAt && !Number.isNaN(Date.parse(options.capturedAt))
       ? new Date(options.capturedAt).toISOString()
@@ -729,7 +737,7 @@ export class CaptureStore {
       // a phone recording is still personal data nothing downstream needs.
       metadata: {
         kind: 'video', source: 'local_import', localCaptureId, sha256, sourceBytes: stat.size,
-        faceMasking: { video: videoMasking, ...(optedOut ? { optedOut: true } : {}) },
+        faceMasking: { video: videoMasking },
       },
     });
     try {
@@ -793,28 +801,19 @@ export class CaptureStore {
     }
     if (video) setHash.update(video.sha256);
     // Masked copies come with a report that names each file by SHA-256; without one the worker masks as a job step.
-    let report;
     try {
-      report = await readPremaskedReport(resolved, photoHashes);
+    // Validate a supplied report against these exact files, but do not use it to bypass the worker blur.
+    await readPremaskedReport(resolved, photoHashes);
     } catch (error) {
       if (error instanceof FaceMaskingReportError) throw localError(422, error.code, { message: error.message });
       throw error;
     }
-    if (report && options.maskFaces === false) {
-      throw localError(422, 'face_masking_conflict', { message: 'The directory holds a face-masking report; remove it to import without masking' });
-    }
-    const wantsMasking = resolveMasking({ maskFaces: options.maskFaces, artworkId: options.artworkId });
     const faceMasking: CaptureFaceMasking = {
-      photos: report ? 'premasked' : wantsMasking ? 'worker' : 'none',
-      ...(video ? { video: wantsMasking ? 'worker' as const : 'none' as const } : {}),
-      ...(report ? { report } : {}),
-      ...(choseNoMasking({ maskFaces: options.maskFaces }) ? { optedOut: true } : {}),
+      // Every input is masked again by the worker, even when import validated an older report.
+      photos: 'worker',
+      ...(video ? { video: 'worker' as const } : {}),
     };
-    // The masking decision is part of the identity (the default, worker masking, adds nothing so earlier keys still match).
-    const maskingKey = faceMasking.photos === 'worker' && (!video || faceMasking.video === 'worker') ? '' : `:masking=${faceMasking.photos}/${faceMasking.video ?? '-'}`;
-    // An explicit opt-out is not the default of a capture without an artwork, so the two are different captures.
-    const optOutKey = faceMasking.optedOut && !options.artworkId ? ':optout' : '';
-    const localCaptureId = `photos-import:${setHash.digest('hex')}:${options.artworkId ?? ''}:${options.markerId ?? ''}${maskingKey}${optOutKey}`;
+    const localCaptureId = `photos-import:${setHash.digest('hex')}:${options.artworkId ?? ''}:${options.markerId ?? ''}`;
     // The import is idempotent on the files, so a retry converges on the capture that exists. A retry that states a
     // different operator or capture time must not silently get the old record back: say so.
     const stated = validIso(options.capturedAt);
@@ -889,11 +888,8 @@ export class CaptureStore {
     const video = await this.resolveVideoFile(videoPath);
     const photos = await listPhotoSources(base.directory);
     if (photos.length === 0) throw localError(422, 'capture_extension_invalid', { message: 'The photo capture no longer holds its photos' });
-    const videoMasking = resolveMasking({ maskFaces: options.maskFaces, artworkId: base.artworkId }) ? 'worker' as const : 'none' as const;
-    // Opted out as a whole only when the base capture was, or the caller opted the video out while its photos are masked:
-    // photos that are unmasked by default (no artwork) stay unmasked by default.
-    const optedOut = base.faceMasking?.optedOut === true || (choseNoMasking({ maskFaces: options.maskFaces }) && (effectiveMasking(base).photos ?? 'none') !== 'none');
-    const localCaptureId = `video-extension:${base.id}:${video.sha256}${videoMasking === 'none' ? ':masking=none' : ''}${optedOut && !base.artworkId ? ':optout' : ''}`;
+    const videoMasking = 'worker' as const;
+    const localCaptureId = `video-extension:${base.id}:${video.sha256}`;
     const videoCapturedAt = validIso(options.capturedAt) ?? video.mtime.toISOString();
     const photosCapturedAt = base.mediaCapturedAt?.photos ?? base.capturedAt;
     const draft = await this.beginDraft({
@@ -904,12 +900,10 @@ export class CaptureStore {
       capturedAt: videoCapturedAt < photosCapturedAt ? videoCapturedAt : photosCapturedAt,
       metadata: {
         kind: 'mixed', source: 'video_extension', localCaptureId, derivedFromCaptureId: base.id, photoCount: photos.length,
-        // The photos keep whatever masking the base capture had; the video follows the default or the caller's choice.
+        // The photos and video are both re-masked at reconstruction time.
         faceMasking: {
-          photos: effectiveMasking(base).photos ?? 'none',
+          photos: 'worker',
           video: videoMasking,
-          ...(optedOut ? { optedOut: true } : {}),
-          ...(base.faceMasking?.report ? { report: base.faceMasking.report } : {}),
         },
         ...(base.capturedBy ? { capturedBy: base.capturedBy } : {}),
         mediaCapturedAt: { photos: photosCapturedAt, video: videoCapturedAt },

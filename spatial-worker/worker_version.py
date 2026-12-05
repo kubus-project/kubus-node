@@ -5,4 +5,4 @@ must not load torch or FastAPI to do it, which `server.py` does. `/health` and e
 string, so it is kept in one place.
 """
 
-WORKER_VERSION = "kubus-spatial-worker/14"
+WORKER_VERSION = "kubus-spatial-worker/15"

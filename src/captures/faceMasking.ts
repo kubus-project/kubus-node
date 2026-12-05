@@ -17,12 +17,10 @@ import path from 'node:path';
  * - `worker`: the worker masks every photo and every video frame as the first
  *   step of the job, before COLMAP and training. The unmasked source files stay
  *   in the (private) capture store; only masked pixels reach the trainer.
- * - `none`: no masking (a private capture, or an explicit `--no-mask-faces`),
- *   recorded as such.
+ * - `none`: a legacy stored value. Processing converts it to worker masking.
  *
- * Default: a capture bound to an artwork (public art) is masked unless the
- * operator opts out; a capture without an artwork is not. The decision is
- * stored on the capture so reprocessing it cannot silently differ.
+ * All production captures are masked. The per-face keep policy is stored in
+ * `faceKeep.ts`, but remains disabled until owner decision Q9 is recorded.
  */
 
 export type PhotoMasking = 'premasked' | 'worker' | 'none';
@@ -79,10 +77,7 @@ export interface CaptureFaceMasking {
   video?: VideoMasking;
   /** Present for `premasked` photos: what the operator's report says, bound to the imported files by SHA-256. */
   report?: FaceMaskingSummary;
-  /**
-   * The operator passed `--no-mask-faces`. Without it a `none` on a capture that names no artwork is only the
-   * default for a private capture, and a job that binds such a capture to an artwork is refused (see `JobRuntime`).
-   */
+  /** Legacy field read from old records. It never disables current worker masking. */
   optedOut?: boolean;
 }
 
@@ -99,9 +94,11 @@ export interface MaskingChoice {
   artworkId?: string;
 }
 
-/** Did the operator choose no masking (`--no-mask-faces`), as opposed to the default for a capture without an artwork? */
+/** Compatibility helper: legacy opt-outs no longer disable masking. */
 export function choseNoMasking(choice: MaskingChoice): boolean {
-  return choice.maskFaces === false;
+  // The legacy whole-capture opt-out is ignored while the consent policy is unresolved.
+  void choice;
+  return false;
 }
 
 /**
@@ -123,17 +120,19 @@ export function unmaskedForJobArtwork(
   return out;
 }
 
-/** What the default is for a capture, and whether the caller changed it. */
+/** Whether the worker must blur this capture. The unresolved consent gate keeps this true for every input. */
 export function resolveMasking(choice: MaskingChoice): boolean {
-  if (choice.maskFaces !== undefined) return choice.maskFaces;
-  return Boolean(choice.artworkId);
+  // Fail closed for private captures, old clients, and explicit legacy opt-outs alike.
+  void choice;
+  return true;
 }
 
-/** The masking a stored capture needs when its record predates the feature: the default for its artwork. */
+/** The masking a stored capture needs, including records from versions that predate the keep schema. */
 export function effectiveMasking(capture: { artworkId?: string; kind?: string; faceMasking?: CaptureFaceMasking }): CaptureFaceMasking {
-  if (capture.faceMasking) return capture.faceMasking;
-  const wanted = resolveMasking({ artworkId: capture.artworkId });
-  return wanted ? { photos: 'worker', video: 'worker' } : { photos: 'none', video: 'none' };
+  // Legacy records may contain `none`, be missing this field, or name an
+  // unsupported version. Reprocessing any of them still requests worker blur.
+  void capture;
+  return { photos: 'worker', video: 'worker' };
 }
 
 function sha256(buffer: Buffer): string {

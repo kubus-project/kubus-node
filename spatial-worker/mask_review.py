@@ -13,15 +13,14 @@ The unmasked pictures are kept small on purpose: the backend holds them until th
 larger than these limits (see ORIGINAL_LONG_SIDE and CROP_LONG_SIDE below). Each is also held to a byte limit: a body over
 it is encoded again at a lower quality (see BODY_STEP_DOWN), and a picture still over it fails stage A.
 
-A region is `masked` (the masker filled it) or `flagged` (a large detection the masker did not fill and left for a
-look). Its box is a fraction of the image, rounded outwards to six decimals so a box never shrinks. The boxes come from
+A region is `masked` (a detected face was filled) or `flagged` (a lower-confidence large face-like detection was also
+filled and is kept as a separate review marker). Its box is a fraction of the image, rounded outwards to six decimals so a box never shrinks. The boxes come from
 the masker's own review output (`face_mask.FaceMasker.find_regions`); nothing is detected a second time.
 
 Stage B is the `reviewed_set` mode. The Node assembles the stage A dataset, the review set and the artist's
-`apply.json`. The worker rebuilds only the images whose masking changed, from their unmasked originals, filling every
-box that is still masked with the same flat fill as stage A. Stage B never runs the detector. It writes an unmasked pixel
-only inside a region the artist chose to show: every other pixel of every region is filled, and outside every region the
-picture is the original, as stage A wrote it.
+`apply.json`. The worker rebuilds only images whose masking changed, from their private originals, and fills every
+retained region. A compatibility `show` action is resolved as `mask` while Q9 is unanswered; Stage B never writes source
+pixels back into a dataset. It never runs the detector.
 
 Nothing here imports torch, FastAPI or NumPy at import time.
 """
@@ -233,11 +232,10 @@ def copy_original(source: pathlib.Path, target: pathlib.Path) -> None:
 
 
 def _blurred(masked: Any, original: Any, flagged: list) -> Any:
-    """The dataset copy with every flagged region filled as well.
+    """The review thumbnail with every flagged region filled.
 
-    Stage A fills the masked regions and leaves a flagged one clear for a look, so the copy still shows that face. The
-    review's thumbnail is the "Blurred" view, and it must blur every region whatever the artist decides about the flagged
-    one, so each flagged box is filled here from the unmasked original with the flat fill stage B uses for a box it masks.
+    Stage A already fills flagged regions in its publishable dataset copy. This keeps the private "Blurred" view aligned
+    by filling them again from the original with the same flat fill Stage B uses.
     """
     if not flagged:
         return masked
@@ -610,14 +608,12 @@ def resolve(review: dict, decisions: dict) -> dict:
     """Per image: whether it is left out, the boxes that stay masked, how many regions the artist shows, whether its
     masking changed, and how many of its flagged regions have no decision.
 
-    The final action of a region: an explicit decision wins (`show` lifts a masked region or keeps a flagged one as it is,
-    `mask` masks a flagged one); a masked region with no decision stays masked; a flagged region of a kept image needs one.
+    The final action of a region: `show` is accepted for compatibility but is conservatively resolved as `mask` until
+    consent policy Q9 is answered; an already blurred region stays blurred; a flagged region of a kept image needs a review decision.
     Any that has none is refused, so every plan returned has `undecided` 0. The count is still carried, so what is left
     flagged in the final record is counted from the plans and not assumed.
 
-    `shown` counts every region the artist shows, of either kind: a region the artist decided to leave visible is a decision
-    too, and the summary's `shownRegions` reports it. Only a masked region shown changes the image (`lifted`), and so only
-    that, with a flagged region masked, makes the image `changed` and rebuilt.
+    `shown` is always zero under the current policy. A `show` request never restores source pixels.
     """
     plans: dict = {}
     for image in review["images"]:
@@ -625,26 +621,20 @@ def resolve(review: dict, decisions: dict) -> dict:
         decision = decisions.get(name, {"exclude": False, "regions": {}})
         excluded = decision["exclude"]
         masked: list = []
-        shown = lifted = added = undecided = 0
+        shown = added = undecided = 0
         for region in image["regions"]:
             action = decision["regions"].get(region["index"])
             if region["kind"] == "masked":
-                if action == "show":
-                    shown += 1
-                    lifted += 1
-                else:
-                    masked.append(region["box"])
-            elif action == "mask":
+                masked.append(region["box"])
+            elif action in ("mask", "show"):
                 masked.append(region["box"])
                 added += 1
-            elif action == "show":
-                shown += 1
             elif action is None and not excluded:
                 undecided += 1
         plans[name] = {
             "excluded": excluded, "masked": masked,
             "shown": 0 if excluded else shown, "added": 0 if excluded else added,
-            "changed": not excluded and (lifted > 0 or added > 0), "undecided": undecided,
+            "changed": not excluded and added > 0, "undecided": undecided,
         }
     unresolved = sum(plan["undecided"] for plan in plans.values())
     if unresolved:

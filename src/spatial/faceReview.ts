@@ -46,7 +46,7 @@ const STORED_NAME = /^(photos|video)-\d{5,6}\.(jpg|jpeg|png)$/;
 const MAX_IMAGE_BYTES = PHOTO_MAX_BYTES;
 
 /** The worker's name for a flagged image, relative to the job's output directory. Anything else is refused. */
-export const WORKER_REVIEW_FILE = /^(?:dataset\/images\/(?:photo|video)_\d{5}\.jpg|selected_frames\/frame_\d{5}\.jpg)$/;
+export const WORKER_REVIEW_FILE = /^(?:dataset\/images\/(?:photo|video)_\d{5}\.jpg|dataset\/images\/frame_\d{5}\.(?:jpg|jpeg|png)|selected_frames\/frame_\d{5}\.jpg)$/;
 
 export function faceReviewDirectory(dataRoot: string, spatialId: string): string {
   if (!RECORD_ID.test(spatialId)) throw new Error('face_review_record_id_invalid');
