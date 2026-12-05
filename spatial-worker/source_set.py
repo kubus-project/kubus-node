@@ -442,12 +442,11 @@ def _refuse_shared_directory(capture: pathlib.Path, work: pathlib.Path) -> None:
 def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path, progress: Progress, convert: Callable[[pathlib.Path, pathlib.Path], int] = default_convert) -> dict:
     """Stage B (`reviewed_set`): the artist's decisions applied to stage A's dataset, from the review set's originals.
 
-    Only images whose masking changed are rebuilt (from their private unmasked originals, every face region filled with
-    the same flat fill as stage A). Unchanged blurred images are copied byte-identical. When nothing changed and nothing was left out,
-    the poses are copied and COLMAP does not run; otherwise they are solved again on the final images. This never runs the
-    detector. A compatibility `show` action is resolved as `mask`; no source pixel is restored in `work/dataset`. Returns
-    the parts of the prepared record; the caller adds the worker version and writes
-    `prepared.json`.
+    Images that need a new fill are rebuilt from their private originals, with every face region filled as in stage A;
+    already blurred images are copied byte-identically. An explicit decision to mask a flagged region, including a
+    compatibility `show`, triggers pose solving again, as does leaving an image out. If neither happens, the poses are
+    copied and COLMAP does not run. This never runs the detector or restores source pixels in `work/dataset`. Returns
+    the parts of the prepared record; the caller adds the worker version and writes `prepared.json`.
     """
     _refuse_shared_directory(capture, work)
     review_dir = capture / "review"
@@ -464,7 +463,8 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
     if not kept:
         raise WorkerError("mask_review_invalid", "Every image was left out; at least one must stay", 422)
     source_images = capture / "dataset" / "images"
-    # Every image that will be rebuilt is checked before anything is written, so a refusal leaves no output behind.
+    # Every image affected by a review decision is checked before anything is written, even when its existing blurred
+    # bytes can be copied without rebuilding.
     for image in kept:
         name = image["name"]
         if plans[name]["changed"]:
@@ -482,7 +482,7 @@ def apply_reviewed_set(runner: Runner, capture: pathlib.Path, work: pathlib.Path
         source, target = source_images / f"{name}.jpg", images / f"{name}.jpg"
         if not source.is_file():
             raise WorkerError("prepared_dataset_invalid", "The collected dataset is missing an image the review lists", 422)
-        if not plans[name]["changed"]:
+        if not plans[name]["rebuild"]:
             shutil.copyfile(source, target)
             continue
         rebuild_masked(review_dir / "original" / f"{name}.jpg", source, target, plans[name]["masked"], image["width"], image["height"])

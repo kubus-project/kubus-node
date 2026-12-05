@@ -605,8 +605,8 @@ def rebuild_masked(original_path: pathlib.Path, source_path: pathlib.Path, targe
 
 
 def resolve(review: dict, decisions: dict) -> dict:
-    """Per image: whether it is left out, the boxes that stay masked, how many regions the artist shows, whether its
-    masking changed, and how many of its flagged regions have no decision.
+    """Per image: whether it is left out, the boxes that stay masked, whether pixels must be rebuilt,
+    whether poses must be solved again, and how many flagged regions have no decision.
 
     The final action of a region: `show` is accepted for compatibility but is conservatively resolved as `mask` until
     consent policy Q9 is answered; an already blurred region stays blurred; a flagged region of a kept image needs a review decision.
@@ -622,19 +622,30 @@ def resolve(review: dict, decisions: dict) -> dict:
         excluded = decision["exclude"]
         masked: list = []
         shown = added = undecided = 0
+        rebuild = False
         for region in image["regions"]:
             action = decision["regions"].get(region["index"])
             if region["kind"] == "masked":
                 masked.append(region["box"])
+                if action == "show":
+                    # A legacy show request is a mask request. Rebuild this
+                    # source-backed image so the output is explicitly refilled.
+                    rebuild = True
             elif action in ("mask", "show"):
                 masked.append(region["box"])
                 added += 1
+                if action == "mask":
+                    # Stage A already blurred flagged regions. An explicit mask
+                    # still rebuilds from the private original; compatibility
+                    # show can keep the existing blurred JPEG byte-for-byte.
+                    rebuild = True
             elif action is None and not excluded:
                 undecided += 1
         plans[name] = {
             "excluded": excluded, "masked": masked,
             "shown": 0 if excluded else shown, "added": 0 if excluded else added,
-            "changed": not excluded and added > 0, "undecided": undecided,
+            "rebuild": not excluded and rebuild,
+            "changed": not excluded and (rebuild or added > 0), "undecided": undecided,
         }
     unresolved = sum(plan["undecided"] for plan in plans.values())
     if unresolved:

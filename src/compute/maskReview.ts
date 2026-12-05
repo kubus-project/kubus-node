@@ -64,7 +64,7 @@ export interface ReviewManifestImage {
 
 export interface ReviewManifest {
   schema: typeof MASK_REVIEW_SET_SCHEMA;
-  /** The worker's version string (`kubus-spatial-worker/14`); no consumer checks it beyond it being present. */
+  /** The worker's version string (`kubus-spatial-worker/15`); no consumer checks it beyond it being present. */
   workerVersion: string;
   /** Stage A's pose groups. Kept on the Node for stage B; the backend drops them before storing. */
   groups?: unknown;

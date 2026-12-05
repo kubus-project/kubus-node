@@ -74,5 +74,5 @@
     }
   ],
   "schema": "kubus.mask-review-set/1",
-  "workerVersion": "kubus-spatial-worker/14"
+  "workerVersion": "kubus-spatial-worker/15"
 }

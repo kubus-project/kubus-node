@@ -1,5 +1,6 @@
 [
   "face_masking_failed",
+  "face_masking_required",
   "face_review_images_unavailable",
   "frames_too_blurry",
   "mask_review_failed",
