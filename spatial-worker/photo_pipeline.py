@@ -98,15 +98,12 @@ def prepare_photo(
     target: pathlib.Path,
     max_long_side: int = PHOTO_MAX_LONG_SIDE,
     masker: FaceMasker | None = None,
-    original: pathlib.Path | None = None,
 ) -> dict:
     """Decode `source`, bake its EXIF orientation, mask faces when asked to, downscale, and write a clean JPEG to `target`.
 
     Masking runs on the full-resolution upright pixels, before the downscale, so no unmasked pixel is ever
     written to the job's image folder. A masking failure is an error, never a skipped image.
 
-    With `original` (the mask review's private copy, never the dataset) the unmasked pixels are written there, at the
-    same size as `target` (the same downscale, the same EXIF) and JPEG quality 95.
     """
     from PIL import Image, ImageOps  # present in the worker image; imported lazily so the module imports anywhere
 
@@ -125,7 +122,6 @@ def prepare_photo(
         image, _ = to_srgb(upright.convert("RGB"), icc)  # a Display P3 photo is read as sRGB by everything downstream
     regions = 0
     review: dict = {}
-    unmasked = image  # kept (never written to the dataset) for the review's original, when one is asked for
     if masker is not None:
         import numpy as np
 
@@ -153,15 +149,6 @@ def prepare_photo(
         clean[TAG_EXIF_IFD] = prior  # assigned whole: Pillow drops a sub-IFD edited in place
     exif_bytes = clean.tobytes()
     image.save(target, "JPEG", quality=95, exif=exif_bytes)
-    if original is not None:
-        # The same downscale as the masked copy, applied to the unmasked upright pixels.
-        try:
-            (unmasked.resize(size, Image.LANCZOS) if size is not None else unmasked).save(original, "JPEG", quality=95, exif=exif_bytes)
-            os.chmod(original, 0o600)  # the unmasked photograph is the worker user's alone, as the review set's folder is
-        except OSError as error:
-            # A full disk is not an unreadable photo: the caller must stop, not drop the photo. The partial copy goes first.
-            original.unlink(missing_ok=True)
-            raise WorkerError("mask_review_write_failed", "The unmasked review copy of a photo could not be written", 500) from error
     return {
         "width": image.size[0], "height": image.size[1],
         "sourceWidth": width, "sourceHeight": height,

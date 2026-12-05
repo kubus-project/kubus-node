@@ -94,10 +94,10 @@ describe('buildNerfstudioDataset', () => {
     expect(after).toEqual(before);
   });
 
-  it('stages posed images outside the nerfstudio publish path until the worker blur pass', async () => {
+  it('always stages posed images outside the nerfstudio publish path until the worker blur pass', async () => {
     await writeCapture(captureDirectory, validFrameSet(MIN_VIEWS_FOR_RECONSTRUCTION));
 
-    const result = await buildNerfstudioDataset(captureDirectory, datasetDirectory, { stageImagesForMasking: true });
+    const result = await buildNerfstudioDataset(captureDirectory, datasetDirectory);
 
     const transforms = JSON.parse(await fs.readFile(result.transformsPath, 'utf8'));
     expect(transforms.frames.every((entry: { file_path: string }) => entry.file_path.startsWith('.face-source/'))).toBe(true);

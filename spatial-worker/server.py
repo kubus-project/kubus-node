@@ -53,7 +53,7 @@ REAPS_ORPHANS = recover_after_restart(control)
 # Every token nonce this worker accepted, until the token expires: a captured header is good once.
 TOKEN_NONCES = NonceCache()
 log = logging.getLogger("kubus.worker.server")
-# The unmasked review sets a finished collect keeps on this host until the Node takes them (mask_review.ReviewHolds).
+# The blurred review sets a finished collect keeps on this host until the Node takes them (mask_review.ReviewHolds).
 REVIEW_HOLDS = ReviewHolds(control.root / "review-holds", containment=SHARED_ROOT, hold_seconds=review_hold_seconds())
 REVIEW_SWEEP_SECONDS = 600
 
@@ -343,11 +343,10 @@ def mask_staged_frame_dataset(dataset: pathlib.Path, output: pathlib.Path) -> di
 def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, mask: bool, review_dir: pathlib.Path | None = None) -> dict[str, Any]:
     """The managed requester's stage: a masked, posed dataset and per-input feedback, without training.
 
-    With `review_dir` (`maskReview: "collect"`) the unmasked review set goes there, beside the dataset and never into it.
+    With `review_dir` (`maskReview: "collect"`) the blurred review set goes there, beside the dataset and never into it.
     It is kept only by a run that finishes, where the Node then takes it. run_reconstruction records the collect before
     this runs (`begin_review_hold`), so a worker that dies here leaves a record the sweep (mask_review.ReviewHolds) acts on.
-    A run that fails, or is cancelled, removes the set here: the unmasked originals must not stay on this host because
-    the node's cleanup did not reach this directory."""
+    A run that fails, or is cancelled, removes the temporary review set because the Node did not take it."""
     finished = False
     try:
         prepared = prepare_source_set(runner, capture, output, progress, mask=mask, review_dir=review_dir)
@@ -367,9 +366,9 @@ def prepare_only(runner, capture: pathlib.Path, output: pathlib.Path, progress, 
 
 
 def begin_review_hold(job_id: str, review_dir: pathlib.Path) -> None:
-    """Records a collect before its first unmasked write, so a worker that dies mid-collect leaves a record for the sweep.
+    """Records a collect before its first review write, so a worker that dies mid-collect leaves a record for the sweep.
 
-    A collect that cannot be recorded writes nothing: the run stops here, before any unmasked pixel reaches the host.
+    A collect that cannot be recorded writes no review artifacts: the run stops here.
     """
     try:
         REVIEW_HOLDS.begin(job_id, review_dir)
@@ -381,7 +380,7 @@ def begin_review_hold(job_id: str, review_dir: pathlib.Path) -> None:
 def hold_review_set(job_id: str, review_dir: pathlib.Path) -> None:
     """Records a finished collect's review set, so the sweep removes it if the Node never takes it.
 
-    A set that cannot be recorded goes now, with its record: an unmasked set this worker cannot account for must not stay on the host.
+    A set that cannot be recorded goes now, with its record, so an untracked review set does not stay on the host.
     """
     try:
         REVIEW_HOLDS.hold(job_id, review_dir)
@@ -417,6 +416,9 @@ def run_reconstruction(request: ProcessRequest):
         "photos": mask_photos,
         "video": mask_video,
         "mixed": mask_photos and mask_video,
+        # A source set may contain photos, clips, or both. Its single blur flag
+        # applies to every source item, so at least one declared medium is required.
+        "source_set": mask_photos or mask_video,
     }
     if mode in required_masks and not required_masks[mode]:
         raise WorkerError("face_masking_required", "This input mode requires the blur-all face-masking policy", 422)
@@ -426,7 +428,7 @@ def run_reconstruction(request: ProcessRequest):
             raise WorkerError("mask_review_invalid", "A mask review needs face masking of the photos or the video", 422)
         review_dir = output / "review" if collecting else None
         if review_dir is not None:
-            begin_review_hold(request.jobId, review_dir)  # recorded before the first unmasked write
+        begin_review_hold(request.jobId, review_dir)  # recorded before the first review artifact is written
         try:
             result = prepare_only(runner, capture, output, progress, mask=mask_photos or mask_video, review_dir=review_dir)
         except BaseException:

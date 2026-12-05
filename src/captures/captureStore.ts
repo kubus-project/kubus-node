@@ -53,8 +53,8 @@ export interface CaptureRecord {
   fileCount: number;
   directory: string;
   retention?: { deleteAfter?: string };
-  /** `video`, `photos` or `mixed` for a media package; absent or `frames` for posed frames. */
-  kind?: CapturePackageKind;
+  /** `video`, `photos` or `mixed` for a media package; absent or `frames` for posed frames; `prepared` for verified blurred provider input. */
+  kind?: CapturePackageKind | 'prepared';
   /** Container facts of the source video, for a `video` or `mixed` capture. */
   video?: { extension: string; sizeBytes: number; durationSeconds?: number };
   /** Counts and sizes of the photo set, for a `photos` or `mixed` capture (never file names). */

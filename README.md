@@ -65,9 +65,12 @@ compute provider is optional. [Runtime guide](docs/node-runtime-guide.md).
 
 **PROCESS ≠ PUBLISH. SYNC ≠ PUBLISH.**
 
-Local processing keeps raw capture processing on your Node. A selected remote
-provider necessarily sees plaintext while processing; transport encryption does
-not make that provider blind. Output in ordinary Kubo is unlisted and
+Local processing keeps original captures on your Node. Before remote processing,
+the Node blurs every detected face in photos, video frames and posed frames and
+sends only a prepared dataset that passes the face review gate. A selected
+provider sees that prepared dataset in plaintext while processing; transport
+encryption does not make the provider blind. The detector can miss a face, and
+review cannot restore unblurred pixels. Output in ordinary Kubo is unlisted and
 non-canonical until publication, but someone who knows its CID may be able to
 retrieve it. Explicit authorized publication creates canonical public state.
 [Privacy details](docs/PRIVACY.md).

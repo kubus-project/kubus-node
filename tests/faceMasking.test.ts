@@ -241,15 +241,15 @@ describe('client claims about masking are ignored', () => {
 });
 
 describe('command lines', () => {
-  it('parses --mask-faces and --no-mask-faces and refuses both together', () => {
+  it('accepts legacy mask flags together while blur-all remains enforced', () => {
     expect(parseImportPhotosArguments(['/p', '--no-mask-faces'])).toMatchObject({ maskFaces: false });
     expect(parseImportPhotosArguments(['/p', '--mask-faces'])).toMatchObject({ maskFaces: true });
     expect(parseImportPhotosArguments(['/p'])).not.toHaveProperty('maskFaces');
-    expect(() => parseImportPhotosArguments(['/p', '--mask-faces', '--no-mask-faces'])).toThrow(/cannot be combined/);
+    expect(parseImportPhotosArguments(['/p', '--mask-faces', '--no-mask-faces'])).toMatchObject({ maskFaces: false });
     expect(parseImportVideoArguments(['v.mp4', '--no-mask-faces'])).toMatchObject({ maskFaces: false });
     expect(parseImportVideoArguments(['v.mp4', '--mask-faces'])).toMatchObject({ maskFaces: true });
-    expect(() => parseImportVideoArguments(['v.mp4', '--mask-faces', '--no-mask-faces'])).toThrow(/cannot be combined/);
-    expect(() => parseImportVideoArguments(['v.mp4', '--no-mask-faces', '--mask-faces'])).toThrow(/cannot be combined/);
+    expect(parseImportVideoArguments(['v.mp4', '--mask-faces', '--no-mask-faces'])).toMatchObject({ maskFaces: false });
+    expect(parseImportVideoArguments(['v.mp4', '--no-mask-faces', '--mask-faces'])).toMatchObject({ maskFaces: false });
     expect(parseAddVideoArguments(['c', 'v.mp4', '--no-mask-faces'])).toMatchObject({ maskFaces: false });
     expect(parseProcessArguments(['c', '--previous', 's', '--revision-note', 'face masking and provenance'])).toEqual({ captureId: 'c', previousSpatialId: 's', revisionNote: 'face masking and provenance' });
     expect(parseSupersedeArguments(['old', '--by', 'new'])).toEqual({ spatialId: 'old', byId: 'new' });
@@ -459,10 +459,10 @@ describe('masking in the job and the record', () => {
     const finished = jobs.get(job.id) as any;
     expect(finished.state).toBe('completed');
     const warning = finished.logs.find((entry: { level: string; message: string }) => entry.level === 'warn');
-    expect(warning.message).toContain('2 image(s) a human has to look at');
-    // The line says which kinds are non-zero, and that publishing needs the acknowledgement.
-    expect(warning.message).toContain('3 large detection(s) it did not mask');
-    expect(warning.message).toContain('1 weaker detection(s) inside an exclude box');
+    expect(warning.message).toContain('2 image(s) for a human look');
+    // The line says which legacy kinds are non-zero, and that publishing needs the acknowledgement.
+    expect(warning.message).toContain('3 lower-confidence large face-like region(s) were blurred and flagged');
+    expect(warning.message).toContain('1 weaker region(s) were reported by a legacy mask record');
     expect(warning.message).toContain('cannot be published until that look is acknowledged');
     // The private job record says which images.
     expect(finished.maskingDetail.photos.needsLook).toMatchObject({ images: 2, largeBelowCertain: 3, items: [{ image: 2, largeBelowCertain: 2 }, { image: 5, weakExcluded: 1, largeBelowCertain: 1 }] });
@@ -546,7 +546,7 @@ describe('masking in the job and the record', () => {
     const job = await jobs.create('spatial.reconstruct', { captureId: capture.id });
     await settle(jobs, job.id);
     const warning = (jobs.get(job.id) as any).logs.find((entry: { level: string }) => entry.level === 'warn');
-    expect(warning.message).toContain('2 weaker detection(s) inside an exclude box');
+    expect(warning.message).toContain('2 weaker region(s) were reported by a legacy mask record');
     expect(warning.message).not.toContain('large detection');
   });
 

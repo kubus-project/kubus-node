@@ -1,7 +1,7 @@
 """The provider-side face-review refusal for a prepared dataset.
 
-The managed requester's worker writes `faceMasking.*.needsLook` into `dataset/prepared.json`: the images the face masker
-flagged for a human look (a large face-like detection it did not mask). The requester must not send such a dataset, and
+The managed requester's worker writes `faceMasking.*.needsLook` into `dataset/prepared.json`: images with large face-like
+regions that the masker blurred and flagged for a human look. The requester must not send such a dataset, and
 a provider worker refuses one before it trains on it, whatever the requester did. A record that cannot be read, or that
 says no masking ran at all, is refused too: nothing may continue with images nobody checked.
 
