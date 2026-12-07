@@ -14,8 +14,8 @@ export type { ComputeKeyEnvelope } from './computeKeyEnvelope.js';
 
 interface PackedCapture { schema: 'kubus.private-capture/1'; capture: Record<string, unknown>; files: Array<{ path: string; contentBase64: string }> }
 
-async function walkFiles(root: string): Promise<Array<{ path: string; bytes: Buffer }>> {
-  const output: Array<{ path: string; bytes: Buffer }> = [];
+async function walkFilePaths(root: string): Promise<string[]> {
+  const output: string[] = [];
   const visit = async (directory: string): Promise<void> => {
     for (const entry of (await fs.readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
       const target = path.join(directory, entry.name);
@@ -24,12 +24,42 @@ async function walkFiles(root: string): Promise<Array<{ path: string; bytes: Buf
       else if (entry.isFile()) {
         const relative = path.relative(root, target).replaceAll('\\', '/');
         if (!relative || relative.startsWith('../')) throw localError(400, 'capture_path_invalid');
-        output.push({ path: relative, bytes: await fs.readFile(target) });
+        output.push(relative);
       }
     }
   };
   await visit(root);
   return output;
+}
+
+const SAFE_PREPARED_FILE = /^(?:capture\.json|dataset\/(?:prepared\.json|transforms\.json|sparse_pc\.ply|images\/(?:photo|video)_\d{5}\.jpg))$/;
+
+function cleanPreparedMaskRecord(value: unknown, filePaths: string[]): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const document = value as Record<string, unknown>;
+  if (document.schema !== 'kubus.prepared-dataset/1' || !document.faceMasking || typeof document.faceMasking !== 'object' || Array.isArray(document.faceMasking)) return false;
+  const masking = document.faceMasking as Record<string, unknown>;
+  const imagePaths = filePaths.filter(file => /^dataset\/images\/(?:photo|video)_\d{5}\.jpg$/.test(file));
+  if (!imagePaths.length) return false;
+  const requiresPhotos = imagePaths.some(file => file.startsWith('dataset/images/photo_'));
+  const requiresVideo = imagePaths.some(file => file.startsWith('dataset/images/video_'));
+  for (const [kind, required] of [['photos', requiresPhotos], ['video', requiresVideo]] as const) {
+    const rawPart = masking[kind];
+    if (rawPart === undefined && !required) continue;
+    if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) return false;
+    const part = rawPart as Record<string, unknown>;
+    if (part.ran !== true) return false;
+    const look = part.needsLook;
+    if (!look || typeof look !== 'object' || Array.isArray(look)) return false;
+    const counts = look as Record<string, unknown>;
+    for (const key of ['images', 'weakExcluded', 'largeBelowCertain']) {
+      const count = counts[key];
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > 100000 || count !== 0) return false;
+    }
+    if (!Array.isArray(counts.items) || counts.items.length !== 0) return false;
+    if (counts.itemsTruncated === true) return false;
+  }
+  return true;
 }
 
 /** Whether a key envelope context is `<nodeId>:<cid>` for exactly this provider and input (the CID compared in canonical form). */
@@ -42,9 +72,10 @@ export class PrivatePayloadTransport {
   constructor(private readonly deps: { captures: CaptureStore; kubo: KuboClient; store: LocalStore; identity: ComputeIdentityService; dataRoot: string; maxInputBytes: number }) {}
 
   /**
-   * Encrypts a stored capture for one provider and pins the ciphertext. `options.pinOwner` lets the caller choose the pin's
-   * owner (it must be a `requester-input:` owner), so a caller that records the owner first can find and release the pin
-   * if the process dies before it learns the CID.
+   * Encrypts a verified, blur-all prepared dataset for one provider and pins the ciphertext. Raw capture packages,
+   * including posed-frame packages, cannot leave this Node. `options.pinOwner` lets the caller choose the pin's owner
+   * (it must be a `requester-input:` owner), so a caller that records the owner first can find and release the pin if the
+   * process dies before it learns the CID.
    */
   async encryptCapture(captureId: string, providerNodeId: string, providerPublicKey: string, options: { pinOwner?: string } = {}): Promise<{ inputCid: string; inputBytes: number; inputHash: string; inputKeyEnvelope: ComputeKeyEnvelope; jobSpec: Record<string, unknown> }> {
     if (options.pinOwner !== undefined && !/^requester-input:[0-9a-f-]{36}$/i.test(options.pinOwner)) throw localError(400, 'requester_input_owner_invalid');
@@ -53,13 +84,21 @@ export class PrivatePayloadTransport {
       providerEncryptionKey = encryptionPublicKey(providerPublicKey);
     } catch { throw localError(400, 'compute_provider_key_invalid'); }
     const capture = this.deps.captures.get(captureId);
-    // Photo and video captures hold the raw, unmasked source of whatever was in
-    // front of the camera; masking happens inside the local worker job, never on
-    // the stored files. Packing them would hand those frames to another node
-    // operator, so they stay on this Node until the Node masks before packing.
-    if (capture.kind === 'photos' || capture.kind === 'video' || capture.kind === 'mixed') throw localError(422, 'remote_compute_media_capture_unsupported');
-    const files = await walkFiles(capture.directory);
-    if (files.some((file) => file.path.startsWith('photos/') || file.path.startsWith('video/'))) throw localError(422, 'remote_compute_media_capture_unsupported');
+    if (capture.kind !== 'prepared') throw localError(422, 'remote_compute_media_capture_unsupported');
+    const filePaths = await walkFilePaths(capture.directory);
+    if (!filePaths.includes('capture.json') || !filePaths.includes('dataset/prepared.json') ||
+        !filePaths.includes('dataset/transforms.json') || !filePaths.some(file => /^dataset\/images\/(?:photo|video)_\d{5}\.jpg$/.test(file)) ||
+        filePaths.some(file => !SAFE_PREPARED_FILE.test(file))) {
+      throw localError(422, 'remote_compute_prepared_dataset_invalid');
+    }
+    let preparedRecord: unknown;
+    try { preparedRecord = JSON.parse(await fs.readFile(path.join(capture.directory, 'dataset', 'prepared.json'), 'utf8')); }
+    catch { throw localError(422, 'remote_compute_prepared_dataset_unverified'); }
+    if (!cleanPreparedMaskRecord(preparedRecord, filePaths)) throw localError(422, 'remote_compute_prepared_dataset_unverified');
+    const files = await Promise.all(filePaths.map(async relative => ({
+      path: relative,
+      bytes: await fs.readFile(path.join(capture.directory, relative)),
+    })));
     const rawBytes = files.reduce((sum, item) => sum + item.bytes.byteLength, 0);
     if (rawBytes > this.deps.maxInputBytes) throw localError(413, 'remote_compute_input_too_large');
     const packed: PackedCapture = { schema: 'kubus.private-capture/1', capture: { ...capture, directory: undefined }, files: files.map((file) => ({ path: file.path, contentBase64: file.bytes.toString('base64') })) };

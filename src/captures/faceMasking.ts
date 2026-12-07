@@ -3,29 +3,18 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 /**
- * Face masking of a capture's images, decided at import and carried in the record.
- *
- * People who happen to stand in front of a mural must not end up in a splat.
- * Masking runs in the spatial worker (the only place with a face detector, see
- * `spatial-worker/face_mask.py`), either
- *
- * - `premasked`: the operator masked the photos before import with
- *   `python face_mask.py mask <in> <out>`, which writes masked copies and a
- *   `kubus-face-masking.json` report next to them. The report names every
- *   masked file by SHA-256, so it cannot be attached to different images. The
- *   unmasked originals never enter the capture store.
- * - `worker`: the worker masks every photo and every video frame as the first
- *   step of the job, before COLMAP and training. The unmasked source files stay
- *   in the (private) capture store; only masked pixels reach the trainer.
- * - `none`: no masking (a private capture, or an explicit `--no-mask-faces`),
- *   recorded as such.
- *
- * Default: a capture bound to an artwork (public art) is masked unless the
- * operator opts out; a capture without an artwork is not. The decision is
- * stored on the capture so reprocessing it cannot silently differ.
+ * Every production capture is blurred by the spatial worker before reconstruction.
+ * Photos, video frames, and posed frames all follow that rule. A supplied legacy
+ * `kubus-face-masking.json` report is validated as metadata only; it never skips
+ * worker masking. Legacy `premasked` and `none` values remain readable in old
+ * records, but reprocessing always requests worker blur. Originals remain in
+ * the private capture store. The face-keep record defaults to blur and cannot
+ * be enabled until the owner decides who may authorize keeping a face.
  */
 
+/** Includes legacy stored values; current processing always requests worker blur. */
 export type PhotoMasking = 'premasked' | 'worker' | 'none';
+/** Includes the legacy stored value; current processing always requests worker blur. */
 export type VideoMasking = 'worker' | 'none';
 
 export const FACE_MASKING_REPORT_NAME = 'kubus-face-masking.json';
@@ -41,7 +30,7 @@ export interface FaceMaskingSummary {
   weightsSha256: string;
   /** Does the report name the pinned weights? A report is the operator's statement; the Node cannot re-run it. */
   weightsPinned: boolean;
-  /** Always `operator_report`: the Node binds the report to the files by checksum but did not mask them. */
+  /** Legacy report attestation; current import still sends every image through worker masking. */
   attestation: 'operator_report';
   scoreThreshold?: number;
   licence?: string;
@@ -54,9 +43,8 @@ export interface FaceMaskingSummary {
   manualAdded: number;
   manualExcluded: number;
   /**
-   * What the masking run left for a human to look at, summed from the report's per-image `needsLook` (a weaker
-   * detection swallowed by an exclude box that the reviewer did not acknowledge with `expectWeak`, a large
-   * detection that was not masked). `images` is how many images carry one. Zero means the report flagged nothing.
+    * Legacy report counts. Current blur-all processing fills flagged detections too; the managed review set carries
+    * the blurred regions and counts used to report a missed face.
    */
   needsLook: NeedsLook;
 }
@@ -77,12 +65,9 @@ export const NEEDS_LOOK_LIST_LIMIT = 1000;
 export interface CaptureFaceMasking {
   photos?: PhotoMasking;
   video?: VideoMasking;
-  /** Present for `premasked` photos: what the operator's report says, bound to the imported files by SHA-256. */
+  /** Legacy report summary, if one is read from older capture metadata. It never skips current worker masking. */
   report?: FaceMaskingSummary;
-  /**
-   * The operator passed `--no-mask-faces`. Without it a `none` on a capture that names no artwork is only the
-   * default for a private capture, and a job that binds such a capture to an artwork is refused (see `JobRuntime`).
-   */
+  /** Legacy field read from old records. It never disables current worker masking. */
   optedOut?: boolean;
 }
 
@@ -94,20 +79,21 @@ export class FaceMaskingReportError extends Error {
 }
 
 export interface MaskingChoice {
-  /** `--mask-faces` (true) or `--no-mask-faces` (false); absent means the default for the capture. */
+  /** Legacy CLI options. They are accepted for compatibility and ignored by current processing. */
   maskFaces?: boolean;
   artworkId?: string;
 }
 
-/** Did the operator choose no masking (`--no-mask-faces`), as opposed to the default for a capture without an artwork? */
+/** Compatibility helper: legacy opt-outs no longer disable masking. */
 export function choseNoMasking(choice: MaskingChoice): boolean {
-  return choice.maskFaces === false;
+  // The legacy whole-capture opt-out is ignored while the consent policy is unresolved.
+  void choice;
+  return false;
 }
 
 /**
- * The parts of a capture a reconstruction in `mode` would use unmasked although the job binds it to a public
- * artwork the capture was not imported for: the capture's own `none` is only the private-capture default (no
- * artwork, no opt-out), and the job must not turn it into an artwork-bound splat. Empty when nothing is wrong.
+ * Compatibility check for old callers. Effective masking is always `worker`, so current captures return no
+ * unmasked parts here.
  */
 export function unmaskedForJobArtwork(
   capture: { artworkId?: string; kind?: string; faceMasking?: CaptureFaceMasking },
@@ -116,24 +102,26 @@ export function unmaskedForJobArtwork(
 ): Array<'photos' | 'video'> {
   if (!jobArtworkId || capture.artworkId) return [];
   const masking = effectiveMasking(capture);
-  if (masking.optedOut) return [];
+  // Old opt-out markers are ignored; effectiveMasking always resolves to worker.
   const out: Array<'photos' | 'video'> = [];
   if (mode !== 'video' && masking.photos === 'none') out.push('photos');
   if ((mode === 'video' || mode === 'mixed') && masking.video === 'none') out.push('video');
   return out;
 }
 
-/** What the default is for a capture, and whether the caller changed it. */
+/** Whether the worker must blur this capture. The unresolved consent gate keeps this true for every input. */
 export function resolveMasking(choice: MaskingChoice): boolean {
-  if (choice.maskFaces !== undefined) return choice.maskFaces;
-  return Boolean(choice.artworkId);
+  // Fail closed for private captures, old clients, and explicit legacy opt-outs alike.
+  void choice;
+  return true;
 }
 
-/** The masking a stored capture needs when its record predates the feature: the default for its artwork. */
+/** The masking a stored capture needs, including records from versions that predate the keep schema. */
 export function effectiveMasking(capture: { artworkId?: string; kind?: string; faceMasking?: CaptureFaceMasking }): CaptureFaceMasking {
-  if (capture.faceMasking) return capture.faceMasking;
-  const wanted = resolveMasking({ artworkId: capture.artworkId });
-  return wanted ? { photos: 'worker', video: 'worker' } : { photos: 'none', video: 'none' };
+  // Legacy records may contain `none`, be missing this field, or name an
+  // unsupported version. Reprocessing any of them still requests worker blur.
+  void capture;
+  return { photos: 'worker', video: 'worker' };
 }
 
 function sha256(buffer: Buffer): string {

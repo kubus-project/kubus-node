@@ -314,11 +314,10 @@ export async function dispatchLocalRequest(
  * cleartext LAN the attacker must already be on the network.
  */
 /**
- * Metadata keys that only the Node's own importers may write into a capture: the face-masking decision (the Node
- * decides it from its own policy), the capture a media capture was derived from (it picks which earlier spatial
- * record a revision links to) and the operator and per-medium capture times (they end up in the manifest).
+ * Metadata keys that only the Node's own importers may write into a capture: masking and per-face keep records,
+ * derivation links, and operator/per-medium capture times. Client-supplied values are discarded.
  */
-const NODE_OWNED_METADATA = ['faceMasking', 'derivedFromCaptureId', 'capturedBy', 'mediaCapturedAt'] as const;
+const NODE_OWNED_METADATA = ['faceMasking', 'faceKeep', 'derivedFromCaptureId', 'capturedBy', 'mediaCapturedAt'] as const;
 
 /** A paired client cannot declare these in uploaded metadata: a claim carried there is discarded. */
 export function dropClientProvenanceClaims(payload: { metadata?: unknown }): void {
