@@ -194,6 +194,34 @@ describe('streaming capture upload', () => {
     expect(store.get(record.id).id).toBe(record.id);
     expect(store.list().map((r) => r.id)).toContain(record.id);
   });
+
+  it('stores the blur default and discards client masking and keep claims on commit and replay', async () => {
+    const store = await newStore();
+    const payload = {
+      ...draftPayload,
+      metadata: {
+        ...draftPayload.metadata,
+        localCaptureId: 'face-keep-replay',
+        faceMasking: { photos: 'none', optedOut: true },
+        faceKeep: { schema: 'kubus.face-keep/1', defaultAction: 'blur', enabled: true, decisions: [{ action: 'keep' }] },
+      },
+    };
+    const draft = await store.beginDraft(payload);
+    await store.writeDraftFile(draft.id, 'rgb/00000.jpg', Buffer.alloc(8));
+    await addFrames(store, draft.id, ['rgb/00000.jpg']);
+    const record = await store.commitDraft(draft.id);
+    expect(record.faceKeep).toEqual({ schema: 'kubus.face-keep/1', defaultAction: 'blur', enabled: false, decisions: [] });
+    const manifest = JSON.parse(await fs.readFile(path.join(record.directory, 'capture.json'), 'utf8'));
+    expect(manifest.metadata).not.toHaveProperty('faceMasking');
+    expect(manifest.metadata).not.toHaveProperty('faceKeep');
+
+    const retry = await store.beginDraft(payload);
+    await store.writeDraftFile(retry.id, 'rgb/00000.jpg', Buffer.alloc(8));
+    await addFrames(store, retry.id, ['rgb/00000.jpg']);
+    const replay = await store.commitDraft(retry.id);
+    expect(replay.id).toBe(record.id);
+    expect(replay.faceKeep).toEqual(record.faceKeep);
+  });
 });
 
 describe('streaming capture validation', () => {

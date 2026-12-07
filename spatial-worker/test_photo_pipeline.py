@@ -344,10 +344,27 @@ class PhotoDatasetTests(unittest.TestCase):
         def runner(command, timeout):
             return video(command, timeout) if command[0] in ("ffprobe", "ffmpeg") else colmap(command, timeout)
 
-        result = pp.prepare_photo_dataset(
-            runner, capture, self.root / "work", self.progress, include_video=True, convert=fake_convert(first_n(10_000)),
-            mask_photos=True, mask_video=True, masker=FakeMasker([(30, 30, 80, 90)]),
-        )
+        real_select = pp.select_video_frames
+        staged = []
+
+        def inspect_stage(*args, **kwargs):
+            after = kwargs["after_selection"]
+            destination = args[4] if len(args) > 4 else kwargs["destination"]
+
+            def mask_in_private_stage(directory, names):
+                self.assertEqual(directory.name, ".face-source-video")
+                self.assertTrue(all(not (destination / name).exists() for name in names))
+                staged.append(directory)
+                return after(directory, names)
+
+            kwargs["after_selection"] = mask_in_private_stage
+            return real_select(*args, **kwargs)
+
+        with unittest.mock.patch.object(pp, "select_video_frames", inspect_stage):
+            result = pp.prepare_photo_dataset(
+                runner, capture, self.root / "work", self.progress, include_video=True, convert=fake_convert(first_n(10_000)),
+                mask_photos=True, mask_video=True, masker=FakeMasker([(30, 30, 80, 90)]),
+            )
         self.assertIn("masking_faces", [stage for stage, _ in self.stages])
         self.assertEqual(result["masking"]["photos"], [1] * 20)
         self.assertEqual(result["masking"]["video"], [1] * result["frames"]["selected"])
@@ -357,6 +374,8 @@ class PhotoDatasetTests(unittest.TestCase):
         self.assertEqual(result["masking"]["photosFiles"][:2], ["dataset/images/photo_00000.jpg", "dataset/images/photo_00001.jpg"])
         self.assertEqual(len(result["masking"]["videoFiles"]), result["frames"]["selected"])
         self.assertTrue(all((work / name).is_file() for name in files))
+        self.assertEqual(len(staged), 1)
+        self.assertFalse(staged[0].exists())
         self.assertEqual(len(result["masking"]["videoSeconds"]), result["frames"]["selected"])
         self.assertEqual(result["masking"]["videoSeconds"], sorted(result["masking"]["videoSeconds"]))
 

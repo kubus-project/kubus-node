@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { AnalyticsStore } from '../analytics/analyticsStore.js';
 import type { CaptureStore } from '../captures/captureStore.js';
-import { NEEDS_LOOK_LIST_LIMIT, PINNED_WEIGHTS_SHA256, effectiveMasking, publicMaskingSummary, unmaskedForJobArtwork, type NeedsLook, type NeedsLookItem } from '../captures/faceMasking.js';
+import { NEEDS_LOOK_LIST_LIMIT, PINNED_WEIGHTS_SHA256, effectiveMasking, publicMaskingSummary, type NeedsLook, type NeedsLookItem } from '../captures/faceMasking.js';
 import type { KuboClient } from '../ipfs/kuboClient.js';
 import { localError } from '../localApi/pairingService.js';
 import type { Logger } from '../logging/logger.js';
@@ -162,14 +162,11 @@ export function maskingNeedsLook(masking: unknown): number {
 }
 
 /**
- * The face-masking record of a new spatial record: what the worker reported for the parts it masked, plus the
- * operator's report for photos that were masked before import. `undefined` for a capture masking does not apply to.
+ * The face-masking record of a new spatial record: what the worker reported for the parts it masked. A legacy
+ * import report is metadata only and never substitutes for the worker pass. `undefined` when masking does not apply.
  */
 export function faceMaskingProvenance(capture: { kind?: string; faceMasking?: unknown; artworkId?: string }, worker: unknown): Record<string, unknown> | undefined {
   const kind = capture.kind ?? 'frames';
-  // A posed-frame package (an app capture) is not masked by this step: its frames never pass through the worker's
-  // intake. Say so in the record instead of leaving the question open.
-  if (kind === 'frames') return { ran: false, reason: 'posed_frames_not_masked' };
   if (kind === 'prepared') {
     // Masked by the managed requester's worker before the dataset left it; the provider only carries its summary.
     const record = (worker && typeof worker === 'object' ? (worker as Record<string, unknown>).preparedBy : undefined) as Record<string, unknown> | undefined;
@@ -184,15 +181,13 @@ export function faceMaskingProvenance(capture: { kind?: string; faceMasking?: un
   const reported = (worker && typeof worker === 'object' ? (worker as Record<string, unknown>).faceMasking : undefined) as Record<string, unknown> | undefined;
   const out: Record<string, unknown> = {};
   if (kind !== 'video') {
-    if (masking.photos === 'premasked' && masking.report) out.photos = cleanMaskingPart({ source: 'premasked', ...masking.report });
-    else if (masking.photos === 'worker') out.photos = cleanMaskingPart({ ...(reported?.photos as object | undefined), source: 'worker', weightsPinned: pinned(reported?.photos) });
+    if (masking.photos === 'worker') out.photos = cleanMaskingPart({ ...(reported?.photos as object | undefined), source: 'worker', weightsPinned: pinned(reported?.photos) });
   }
   if (kind === 'video' || kind === 'mixed') {
     if (masking.video === 'worker') out.video = cleanMaskingPart({ ...(reported?.video as object | undefined), source: 'worker', weightsPinned: pinned(reported?.video) });
   }
   const ran = Boolean(out.photos || out.video);
-  // `--no-mask-faces` is the operator's explicit choice; say so, so "not masked" is not read as "not applicable".
-  return ran ? { ran: true, ...out } : { ran: false, ...(masking.optedOut ? { reason: 'operator_opted_out' } : {}) };
+  return ran ? { ran: true, ...out } : { ran: false };
 }
 
 /**
@@ -459,7 +454,7 @@ export class JobRuntime {
         });
       }
       // A video capture runs the video intake path in the worker; a posed
-      // frame capture runs the Nerfstudio adapter. The package decides, and a
+      // frame capture runs the nerfstudio adapter. The package decides, and a
       // caller that names a mode must agree with it.
       const mode = inspection.kind === 'frames' || !inspection.kind ? 'frames' : inspection.kind;
       if (typeof input.mode === 'string' && input.mode !== mode) {
@@ -468,27 +463,19 @@ export class JobRuntime {
       // `maskFaces` is the Node's decision from the capture (below), never the caller's: a value sent by a paired client
       // for a capture that needs no masking would otherwise reach the worker.
       const { maskFaces: _callerMasking, ...callerInput } = input;
-      const prepared = { ...(mode === 'frames' ? callerInput : { ...callerInput, mode }), ...this.revisionInput(input, captureId), ...this.maskingInput(captureId, mode, typeof input.artworkId === 'string' ? input.artworkId : undefined) };
+      const prepared = { ...(mode === 'frames' ? callerInput : { ...callerInput, mode }), ...this.revisionInput(input, captureId), ...this.maskingInput(captureId, mode) };
       return this.insert(type, prepared, captureId);
     });
   }
 
   /**
-   * Which parts of a capture the worker must mask before reconstruction (see `captures/faceMasking.ts`).
-   * Photos masked before import need nothing here; posed frames are not masked by this step.
+   * Which raw parts the worker must mask before reconstruction. Legacy opt-outs and old record values do not change it.
    */
-  private maskingInput(captureId: string, mode: string, jobArtworkId: string | undefined): Record<string, unknown> {
-    // A prepared dataset was masked on the requester's worker before it was packed; there is nothing left to mask.
-    if (mode === 'frames' || mode === 'prepared') return {};
+  private maskingInput(captureId: string, mode: string): Record<string, unknown> {
+    // Prepared data must pass the worker's prepared-record gate; every raw capture, including posed frames, is blurred.
+    if (mode === 'prepared') return {};
+    if (mode === 'frames') return { maskFaces: { photos: true, video: false } };
     const capture = this.deps.captureStore.get(captureId);
-    // The default (masking for an artwork) is decided at import from the capture's artwork. A job that names an
-    // artwork for a capture imported without one would bind a splat of unmasked images to that artwork.
-    const unmasked = unmaskedForJobArtwork(capture, mode, jobArtworkId);
-    if (unmasked.length) {
-      throw localError(422, 'job_artwork_binds_unmasked_capture', {
-        message: `This capture was imported without an artwork and without face masking (${unmasked.join(' and ')}); a job must not bind it to an artwork. Import it again with --artwork (faces are masked by default), or with --no-mask-faces to choose that explicitly`,
-      });
-    }
     const masking = effectiveMasking(capture);
     const photos = mode !== 'video' && masking.photos === 'worker';
     const video = (mode === 'video' || mode === 'mixed') && masking.video === 'worker';
@@ -660,7 +647,7 @@ export class JobRuntime {
       const outputDirectory = path.join(this.deps.dataRoot, 'private', 'jobs', id);
       await this.cleanup.own(id, job.type);
       const healthResponse = await fetch(`${this.deps.workerUrl}/health`, { signal: controller.signal });
-      const workerHealth = await healthResponse.json() as { cleanupProtocol?: number; workerInstanceId?: string; inputModes?: unknown };
+      const workerHealth = await healthResponse.json() as { cleanupProtocol?: number; workerInstanceId?: string; inputModes?: unknown; faceMaskingPolicy?: unknown };
       if (!healthResponse.ok || workerHealth.cleanupProtocol !== 1 || !workerHealth.workerInstanceId) {
         throw Object.assign(new Error('Worker cleanup protocol is required'), { code: 'worker_cleanup_protocol_required' });
       }
@@ -670,6 +657,9 @@ export class JobRuntime {
       const maskRequest = job.input.maskFaces as { photos?: boolean; video?: boolean } | undefined;
       if (maskRequest && (maskRequest.photos || maskRequest.video) && (workerHealth as { faceMasking?: unknown }).faceMasking !== true) {
         throw Object.assign(new Error('The spatial worker cannot mask faces; rebuild the worker image'), { code: 'worker_face_masking_unsupported' });
+      }
+      if (maskRequest && (maskRequest.photos || maskRequest.video) && workerHealth.faceMaskingPolicy !== 'blur-all/1') {
+        throw Object.assign(new Error('The spatial worker does not enforce the current blur-all policy; rebuild the worker image'), { code: 'worker_face_masking_policy_unsupported' });
       }
       // A worker that masks but cannot name the images it flagged leaves the operator nothing to look at.
       if (maskRequest && (maskRequest.photos || maskRequest.video) && (workerHealth as { faceReviewImages?: unknown }).faceReviewImages !== true) {
@@ -689,7 +679,7 @@ export class JobRuntime {
 
       // Only spatial.reconstruct trains from a raw capture; other job types
       // (optimize, generate_preview) operate on already-processed spatial
-      // data and skip the kubus.capture/1 -> Nerfstudio translation.
+      // data and skip the kubus.capture/1 -> nerfstudio translation.
       let workerCaptureDirectory = capture.directory;
       // A video capture is handed to the worker as is: frame extraction and
       // pose solving happen there, where ffmpeg and COLMAP live.
@@ -1055,13 +1045,13 @@ export class JobRuntime {
     await this.patchJob(id, (current) => {
       const at = new Date().toISOString();
       if (parts.length) current.logs.push({ at, level: 'info', message: parts.join('; ') });
-      // Face masking is tuned for recall but a run cannot decide everything; say so where the operator reads the job.
+      // The reported regions are blurred, but the detector can still miss a face; say why the image needs a human look.
       if (toLook.images) {
         const kinds = [
-          toLook.largeBelowCertain ? `${toLook.largeBelowCertain} large detection(s) it did not mask (a person close to the camera, or a painted head)` : '',
-          toLook.weakExcluded ? `${toLook.weakExcluded} weaker detection(s) inside an exclude box (a real face next to a painted one)` : '',
+          toLook.largeBelowCertain ? `${toLook.largeBelowCertain} lower-confidence large face-like region(s) were blurred and flagged` : '',
+          toLook.weakExcluded ? `${toLook.weakExcluded} weaker region(s) were reported by a legacy mask record` : '',
         ].filter(Boolean).join('; ');
-        current.logs.push({ at, level: 'warn', message: `Face masking left ${toLook.images} image(s) a human has to look at: ${kinds}. The job record lists which images; this record cannot be published until that look is acknowledged` });
+        current.logs.push({ at, level: 'warn', message: `Face masking flagged ${toLook.images} image(s) for a human look: ${kinds}. Reported regions are blurred. The job record lists which images; it cannot be published until that look is acknowledged` });
       }
     }).catch(() => undefined);
   }

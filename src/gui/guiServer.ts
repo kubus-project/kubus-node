@@ -371,7 +371,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Gu
   const faceReviewAcknowledgeMatch = parsed.pathname.match(/^\/gui\/api\/spatial\/([^/]+)\/face-review\/acknowledge$/);
   if (req.method === 'POST' && faceReviewAcknowledgeMatch) {
     const body = await readGuiJson(req);
-    if (body.confirm !== true) throw localError(400, 'face_review_confirmation_required', { message: 'Confirm that you looked at every listed image and that none shows a recognisable face' });
+    if (body.confirm !== true) throw localError(400, 'face_review_confirmation_required', { message: 'Confirm that you reviewed every listed blurred image and found no missed face' });
     writeJson(res, 200, { success: true, data: await acknowledgeFaceReview(deps.config.localDataPath, deps.store, decodePathParam(faceReviewAcknowledgeMatch[1]!), 'gui-operator', { allowTruncated: body.allowTruncated === true }) });
     return;
   }
