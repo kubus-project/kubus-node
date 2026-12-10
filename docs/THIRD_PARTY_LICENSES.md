@@ -18,3 +18,7 @@ Key spatial and storage components in the 0.8 alpha line are:
 The Flutter spatial viewer is shipped by the art.kubus application, not this package. Its pinned browser renderer dependencies and notices are maintained in that repository.
 
 Container SBOMs generated for each release are the authoritative package inventory for that exact image. This summary is not a relicensing of any component.
+
+## Operator-provisioned model weights
+
+Nerfstudio uses TorchMetrics LPIPS with the upstream Torchvision `AlexNet_Weights.IMAGENET1K_V1` checkpoint (`alexnet-owt-7be5be79.pth`). The offline worker guide has the [official download and full checksum](operator-guide.md#prepare-a-worker-for-offline-reconstruction). Operators obtain the checkpoint directly from PyTorch. The repository and release packages do not distribute it. Torchvision documents that [pretrained models may have terms tied to their training datasets](https://docs.pytorch.org/vision/stable/models.html#general-information-on-pre-trained-weights). Review applicable terms for the intended use.
