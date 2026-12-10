@@ -18,6 +18,8 @@ Remote encrypted input CIDs are private-compute ciphertext records. Unpublished 
 
 The worker pins Nerfstudio `1.1.5` and its declared compatible gsplat `1.4.0` on NVIDIA/CUDA. It exports a Gaussian PLY into the job output directory. The agent validates paths, imports bytes through Kubo, creates the manifest, and retains the source capture privately.
 
+For training without internet access, [provision the LPIPS checkpoint before running the spatial worker](operator-guide.md#prepare-a-worker-for-offline-reconstruction).
+
 The Flutter viewer bundles Spark `2.1.0` and Three.js `0.185.1`. It provides orbit/zoom viewing with mobile/public variants and node/public fallback. This is not true tracked AR. Camera-aligned spatial overlays require a future native AR renderer integration; no transparent WebView-over-camera approximation is used.
 
 ## Video intake
