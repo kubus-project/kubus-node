@@ -103,6 +103,64 @@ Expected resources depend on the public pin set size. `MAX_PINNED_CIDS` caps all
 
 `MAX_PINNED_BYTES` must meet the backend policy's `minimumContributionCapacityBytes`; setting it to a token value does not unlock compute. When the current archive is smaller than committed capacity, the node contributes every eligible available byte and remains policy-compliant. `KUBUS_SKIP_PINNING=true` is rejected as participation in production.
 
+## Prepare a worker for offline reconstruction
+
+The pinned Nerfstudio Splatfacto model initializes TorchMetrics LPIPS at training startup. LPIPS needs the Torchvision AlexNet ImageNet-1K V1 checkpoint even when the capture and worker image are already local. If the checkpoint cache is empty and the worker cannot reach PyTorch, training fails during startup.
+
+On a connected machine, download the official checkpoint and verify its full SHA-256. Run these commands in the directory containing the release Compose file, or copy the verified file into that directory on the offline Docker host and verify it again there.
+
+```sh
+curl --fail --location --output alexnet-owt-7be5be79.pth \
+  https://download.pytorch.org/models/alexnet-owt-7be5be79.pth
+printf '%s\n' '7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02  alexnet-owt-7be5be79.pth' | sha256sum --check
+```
+
+In PowerShell, use `curl.exe` with the same arguments on one line and check the file with:
+
+```powershell
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath 'alexnet-owt-7be5be79.pth').Hash -ne
+    '7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02') {
+    throw 'AlexNet checkpoint checksum mismatch'
+}
+```
+
+Proceed only after a successful checksum. Save the following as `compose.spatial-offline.yml` alongside the Compose file. This override gives the worker a read-only checkpoint and reserves an NVIDIA GPU for the release spatial profile.
+
+```yaml
+services:
+  kubus-spatial-worker:
+    environment:
+      TORCH_HOME: /opt/kubus/torch
+    volumes:
+      - type: bind
+        source: ./alexnet-owt-7be5be79.pth
+        target: /opt/kubus/torch/hub/checkpoints/alexnet-owt-7be5be79.pth
+        read_only: true
+        bind:
+          create_host_path: false
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+```
+
+Preload the images on the target Docker host while it still has access to the registries:
+
+```sh
+docker compose -f docker-compose.release.yml --profile spatial pull
+```
+
+After going offline, start the release using both files:
+
+```sh
+docker compose -f docker-compose.release.yml -f compose.spatial-offline.yml --profile spatial up -d --pull never
+```
+
+Keep the same Compose files on subsequent manual starts. The override provisions the training dependency. Network access for the Node's pairing, sync or managed compute remains governed by the normal deployment configuration. See the [third-party notice](THIRD_PARTY_LICENSES.md#operator-provisioned-model-weights) for the checkpoint's provenance.
+
 ## Local GUI
 
 The local GUI is optional and operator-facing. Enable it in `.env`:
