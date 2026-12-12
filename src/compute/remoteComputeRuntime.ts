@@ -15,7 +15,7 @@ import { validateSpatialManifest, type SpatialManifest } from '../spatial/models
 import { inspectCapturePackage } from '../captures/capturePackage.js';
 import { redactSecrets } from '../logging/logBuffer.js';
 import { Backoff } from '../scheduler/backoff.js';
-import type { LocalState, LocalStore } from '../state/localStore.js';
+import type { LocalStore } from '../state/localStore.js';
 import { credentialFingerprint, computeAuthorizationRequired } from './credentialFingerprint.js';
 import type { ComputeIdentityService } from './computeIdentity.js';
 import { PrivatePayloadTransport, type ComputeKeyEnvelope } from './privatePayloadTransport.js';
@@ -23,6 +23,7 @@ import { effectiveComputeProviderSettings, validateComputeProviderSettings, type
 
 import { ProviderCleanup, type RemoteRuntimeRecord } from './providerCleanup.js';
 import { ProviderCleanupAttestor } from './providerCleanupAttestation.js';
+import { PilotProvider } from './pilotProvider.js';
 import { ManagedPins } from '../ipfs/managedPins.js';
 import { jobIdPattern } from '../jobs/ownedWorkDirectory.js';
 import {
@@ -75,7 +76,7 @@ function boundManifest(text: string, commitment: PrivateOutputCommitment): Spati
 /** Backend states in which a provider job is over; the provider record takes the state the backend reports. */
 const PROVIDER_TERMINAL_STATES = ['CANCELLED', 'FAILED', 'EXPIRED', 'DECLINED', 'COMPLETED', 'DISPUTED'];
 /** Record states that hold one of the provider's capacity slots (`maxConcurrency + maxQueueDepth`). */
-const PROVIDER_CAPACITY_STATES = ['ACCEPTING', 'PREPARING', 'ACCEPTED', 'INPUT_READY', 'RUNNING'];
+const PROVIDER_CAPACITY_STATES = ['PREPARING', 'ACCEPTED', 'INPUT_READY', 'RUNNING'];
 /**
  * A capacity-holding record whose job the backend no longer lists is released once its job lease ended this long ago.
  * The backend expires every non-final job at its lease end, so a job that is neither listed nor within its lease is gone.
@@ -124,6 +125,7 @@ export class RemoteComputeRuntime {
   private cleanupTimer?: NodeJS.Timeout;
   private readonly providerCleanup: ProviderCleanup;
   private readonly attestor: ProviderCleanupAttestor;
+  private readonly pilot: PilotProvider;
   private polling = false;
   private stopped = true;
   private readonly backoff = new Backoff(POLL_INTERVAL_MS, POLL_MAX_BACKOFF_MS);
@@ -134,9 +136,9 @@ export class RemoteComputeRuntime {
     api: KubusApiClient; kubo: KuboClient; store: LocalStore; config: AppConfig; captures: CaptureStore; jobs: JobRuntime;
     gate: NetworkParticipationGate; identity: ComputeIdentityService; transport: PrivatePayloadTransport; logger: Logger;
   }) {
+    this.pilot = new PilotProvider(deps, this.prepareWorker.bind(this), this.sendOutput.bind(this));
     this.providerCleanup = new ProviderCleanup(deps.store, deps.jobs, deps.config.localDataPath, async (cid, owner) => {
-      const result = await new ManagedPins(deps.kubo, deps.store, { allowUnpin: deps.config.managedPinReleaseEnabled === true }).release(cid, owner);
-      return result.pinRemoved ? 'removed' : result.reason === 'pin_release_activation_required' ? 'pending' : 'unresolved';
+      await new ManagedPins(deps.kubo, deps.store, { allowUnpin: deps.config.managedPinReleaseEnabled === true }).release(cid, owner);
     });
     this.attestor = new ProviderCleanupAttestor({
       store: deps.store, nodeId: () => deps.store.snapshot().nodeId, logger: deps.logger,
@@ -186,10 +188,10 @@ export class RemoteComputeRuntime {
     this.timer = undefined;
   }
 
-  cleanupDiagnostics(): { plaintextPending: number; plaintextBlocked: number; inputPinReleasesPending: number; managedInputUnpinsPending: number; requesterSubmissionsUnconfirmed: number; legacyReviewRequired: number } {
+  cleanupDiagnostics(): { plaintextPending: number; plaintextBlocked: number; inputPinReleasesPending: number; managedInputUnpinsPending: number; requesterSubmissionsUnconfirmed: number; legacyReviewRequired: number; pilot?: ReturnType<PilotProvider['diagnostics']> } {
     const state = this.deps.store.snapshot();
     const records = (Object.values(state.remoteJobs || {}) as RemoteRuntimeRecord[]).filter(record => record.role === 'provider');
-    return { plaintextPending: records.filter(record => record.cleanup && record.cleanup.plaintext !== 'complete').length,
+    return { ...(state.pilotProviders && { pilot: this.pilot.diagnostics() }), plaintextPending: records.filter(record => record.cleanup && record.cleanup.plaintext !== 'complete').length,
       plaintextBlocked: records.filter(record => record.cleanup?.plaintext === 'blocked').length,
       inputPinReleasesPending: records.filter(record => record.cleanup?.inputPinReleasePending).length,
       managedInputUnpinsPending: Object.values(state.managedPins || {}).filter(record =>
@@ -209,8 +211,6 @@ export class RemoteComputeRuntime {
     await this.providerCleanup.reconcilePending();
     // A statement the backend has not accepted yet survives a restart and is re-sent once its backoff elapses.
     await this.attestor.retryDue().catch(() => undefined);
-    // A local retry can make new evidence available after the network poll went idle.
-    if (this.cleanupTimer && this.stopped && !this.isAuthorizationBlocked() && this.hasProviderWork()) this.start();
     return this.cleanupDiagnostics();
   }
 
@@ -224,8 +224,6 @@ export class RemoteComputeRuntime {
     if (this.stopped) return;
     const nextDelay = await this.pollProvider();
     if (this.stopped) return;
-    const settings = this.settings();
-    if ((!settings.enabled || settings.paused) && !this.hasProviderWork()) return this.stopProviderPolling();
     this.scheduleNextPoll(nextDelay);
   }
 
@@ -315,7 +313,7 @@ export class RemoteComputeRuntime {
       if (state.computeAuthorization) state.computeAuthorization.state = 'OK';
     });
     const settings = this.settings();
-    if ((!settings.enabled || settings.paused) && !this.hasProviderWork()) return { resumed: false };
+    if ((!settings.enabled || settings.paused) && !this.pilot.busy) return { resumed: false };
     this.consecutiveFailures = 0;
     this.backoff.success();
     this.start();
@@ -327,7 +325,6 @@ export class RemoteComputeRuntime {
   async updateSettings(input: Record<string, unknown>): Promise<ComputeProviderSettings> {
     const next = validateComputeProviderSettings(input, this.settings());
     await this.deps.store.update((state) => { state.computeProviderSettings = next; });
-    if (this.cleanupTimer && next.enabled && !next.paused && this.stopped) this.start();
     return next;
   }
 
@@ -575,86 +572,28 @@ export class RemoteComputeRuntime {
     await this.releaseRequesterInput(job); await this.updateRecord(job.id, 'requester', job.state); return job;
   }
 
-  /** One decision for a stored record, the acceptance reply and the later single-job read. */
-  private providerAction(state: LocalState, record?: RemoteRuntimeRecord, job?: RemoteComputeJob, askedAt = 0) {
-    const final = job && PROVIDER_TERMINAL_STATES.includes(job.state);
-    if (!record) {
-      if (!job) return 'idle';
-      if (job.state === 'MATCHED') return 'offer';
-      return final ? 'cleanup' : 'work';
-    }
-    if (record.role !== 'provider' || !record.cleanup) return 'idle';
-    if (record.state === 'ACCEPTING') {
-      if (!job) return record.reconciled ? 'idle' : 'watch';
-      if (job.id !== record.backendJobId || job.providerNodeId !== state.nodeId || job.inputCid !== record.cleanup.inputCid) return 'watch';
-      if (job.state === 'MATCHED') {
-        // Only a lookup begun after the deadline can park a match. Keep the journal for later evidence.
-        return job.acceptedAt === null && askedAt >= Date.parse(job.expiresAt) &&
-          askedAt >= Date.parse(record.cleanup.expiresAt) ? 'park' : 'watch';
-      }
-      if (final && job.acceptedAt === null && ['DECLINED', 'CANCELLED', 'EXPIRED'].includes(job.state)) return 'discard';
-      if (final && Number.isFinite(Date.parse(job.acceptedAt ?? ''))) return 'settle';
-      return ['ACCEPTED', 'INPUT_READY', 'RUNNING', 'OUTPUT_READY'].includes(job.state) ? 'settle' : 'watch';
-    }
-    if (final) return 'cleanup';
-    if (job) return PROVIDER_TERMINAL_STATES.includes(record.state) || job.state === 'MATCHED' ? 'idle' : 'work';
-    if (record.reconciled) return 'idle';
-    if (!PROVIDER_TERMINAL_STATES.includes(record.state)) return 'work';
-    const statement = state.providerCleanupAttestations?.[record.backendJobId];
-    if (!statement) return 'cleanup';
-    // Delivery and plaintext retries have their own local timer.
-    if (statement.status === 'pending') return 'idle';
-    const { payload } = statement;
-    if (payload.items.decryptedInput === 'failed' && record.cleanup.plaintext === 'complete') return 'cleanup';
-    if (payload.inputPins && payload.inputPins !== 'removed' && record.cleanup.inputPins === 'removed') return 'cleanup';
-    if (record.localJobId && payload.items.workDirectory === 'failed' &&
-        state.jobCleanup?.[record.localJobId]?.state === 'complete') return 'cleanup';
-    const owner = 'provider-output:' + record.backendJobId;
-    const actionable = payload.outputPins === 'unresolved' && Object.entries(state.managedPins ?? {}).some(([cid, pin]) => {
-      const output = state.privateComputeCids?.[cid];
-      if (output?.role !== 'private_output' || output.jobId !== record.backendJobId || output.pinOwner !== owner ||
-          output.releasedAt || pin.state === 'release_uncertain' || pin.state === 'releasing') return false;
-      return !!pin.owners[owner] || !!pin.releaseReceipts?.[owner];
-    });
-    return actionable ? 'cleanup' : 'idle';
-  }
-
-  private hasProviderWork(includeIntent = true): boolean {
-    const state = this.deps.store.snapshot();
-    return Object.values(state.remoteJobs ?? {}).some(item => {
-      const action = this.providerAction(state, item as RemoteRuntimeRecord);
-      return action === 'watch' ? includeIntent : action !== 'idle';
-    });
-  }
-
   /** Returns the delay before the next poll: the normal interval on success, a growing backoff on failure. */
   private async pollProvider(): Promise<number> {
     const settings = this.settings();
-    if (this.polling || ((!settings.enabled || settings.paused) && !this.hasProviderWork())) return POLL_INTERVAL_MS;
+    const ownedPending = Object.values(this.deps.store.snapshot().remoteJobs || {}).some(item => {
+      const record = item as RemoteRuntimeRecord;
+      return record.role === 'provider' && record.cleanup && record.cleanup.plaintext !== 'complete';
+    });
+    if (this.polling) return POLL_INTERVAL_MS;
     const nodeId = this.deps.store.snapshot().nodeId;
     if (!nodeId) return POLL_INTERVAL_MS;
     this.polling = true;
     try {
-      const snapshot = this.deps.store.snapshot();
-      const intents = (Object.values(snapshot.remoteJobs ?? {}) as RemoteRuntimeRecord[])
-        .filter(record => this.providerAction(snapshot, record) === 'watch');
-      if ((settings.enabled && !settings.paused) || this.hasProviderWork(false)) {
-        const { jobs } = await this.deps.api.getProviderComputeJobs(nodeId, ['MATCHED', 'ACCEPTED', 'INPUT_READY', 'RUNNING', 'OUTPUT_READY', 'CANCELLED', 'FAILED', 'EXPIRED', 'DECLINED', 'COMPLETED', 'DISPUTED']);
-        // Release capacity held by ended jobs before considering new matches.
-        const ready = jobs.filter(job => !intents.some(record => record.backendJobId === job.id));
-        await this.reconcileProviderRecords(ready);
-        for (const job of ready) await this.handleProviderJob(job).catch(error => this.failProviderJob(job, error));
-      }
-      let unresolved: unknown;
-      for (const intent of intents) {
-        try {
-          const askedAt = Date.now();
-          const { jobs } = await this.deps.api.getProviderComputeJobs(nodeId, [], intent.backendJobId);
-          if (jobs.length !== 1 || !jobs[0]) throw new Error('provider_acceptance_unconfirmed');
-          await this.settleAcceptance(intent, jobs[0], askedAt);
-        } catch (error) { unresolved ??= error; }
-      }
-      if (unresolved) throw unresolved;
+      // Settle the one pilot slot before deciding capacity, even with offers off.
+      await this.pilot.tick();
+      if ((!settings.enabled || settings.paused) && !ownedPending) return POLL_INTERVAL_MS;
+      const { jobs: listed } = await this.deps.api.getProviderComputeJobs(nodeId, ['MATCHED', 'ACCEPTED', 'INPUT_READY', 'RUNNING', 'OUTPUT_READY', 'CANCELLED', 'FAILED', 'EXPIRED', 'DECLINED', 'COMPLETED', 'DISPUTED']);
+      const { jobs, match } = this.pilot.separate(listed);
+      // What the backend reports comes first: a record that still says RUNNING for a job that ended holds a capacity slot
+      // the handling below would count against a job it is about to accept.
+      await this.reconcileProviderRecords(jobs);
+      if (match && this.hasCapacity() && !this.cleanupDiagnostics().plaintextBlocked) await this.pilot.offer(match, this.settings());
+      for (const job of jobs) await this.handleProviderJob(job).catch((error) => this.failProviderJob(job, error));
       this.onPollSucceeded();
       await this.recordAuthorized();
       return POLL_INTERVAL_MS;
@@ -748,14 +687,19 @@ export class RemoteComputeRuntime {
     return delayMs;
   }
 
+  private hasCapacity(): boolean {
+    const settings = this.settings();
+    const active = Object.values(this.deps.store.snapshot().remoteJobs || {}).filter((item) => {
+      const record = item as RemoteRuntimeRecord;
+      return record.role === 'provider' && PROVIDER_CAPACITY_STATES.includes(record.state);
+    }).length;
+    return active + Number(this.pilot.busy) < settings.maxConcurrency + settings.maxQueueDepth;
+  }
+
   private async handleProviderJob(job: RemoteComputeJob): Promise<void> {
-    const snapshot = this.deps.store.snapshot();
-    const nodeId = snapshot.nodeId!;
-    const existing = snapshot.remoteJobs?.[job.id] as RemoteRuntimeRecord | undefined;
-    if (existing?.state === 'ACCEPTING') return this.settleAcceptance(existing, job);
-    const action = this.providerAction(snapshot, existing, job);
-    if (action === 'idle') return;
-    if (action === 'cleanup') {
+    const nodeId = this.deps.store.snapshot().nodeId!;
+    const existing = this.deps.store.snapshot().remoteJobs?.[job.id] as RemoteRuntimeRecord | undefined;
+    if (PROVIDER_TERMINAL_STATES.includes(job.state)) {
       // Terminal only: the sealed result stays pinned until the requester has acknowledged it (COMPLETED) or the job ended
       // (a DISPUTED job, whose output the requester rejected, is ended too).
       let failure: unknown;
@@ -778,7 +722,10 @@ export class RemoteComputeRuntime {
       return;
     }
     const settingsAtDispatch = this.settings();
-    if (job.state === 'MATCHED' && (!settingsAtDispatch.enabled || settingsAtDispatch.paused)) return;
+    if ((!settingsAtDispatch.enabled || settingsAtDispatch.paused) && !existing?.localJobId) {
+      if (existing?.cleanup) await this.providerCleanup.request(job.id);
+      return;
+    }
     if (existing?.cleanup?.requested) {
       await this.providerCleanup.request(job.id);
       if (['ACCEPTED', 'INPUT_READY', 'RUNNING'].includes(job.state)) {
@@ -787,30 +734,23 @@ export class RemoteComputeRuntime {
       }
       return;
     }
-    if (action === 'offer') {
+    if (job.state === 'MATCHED') {
       if (this.cleanupDiagnostics().plaintextBlocked > 0) {
         await this.deps.api.transitionProviderComputeJob(job.id, { nodeId, state: 'DECLINED', metadata: { code: 'provider_cleanup_pending' } });
         return;
       }
       await this.deps.gate.assertUsefulOperation('remote_compute_acceptance');
       const settings = this.settings();
-      if (!settings.enabled || settings.paused) return;
-      const active = Object.values(this.deps.store.snapshot().remoteJobs || {}).filter((item) => {
-        const record = item as RemoteRuntimeRecord;
-        return record.role === 'provider' && !record.reconciled && PROVIDER_CAPACITY_STATES.includes(record.state);
-      }).length;
       if (Number(job.inputBytes || 0) > settings.maxAcceptedInputBytes) {
         await this.deps.api.transitionProviderComputeJob(job.id, { nodeId, state: 'DECLINED', metadata: { code: 'provider_input_too_large' } });
         return;
       }
-      if (active >= settings.maxConcurrency + settings.maxQueueDepth) {
+      if (!this.hasCapacity()) {
         await this.deps.api.transitionProviderComputeJob(job.id, { nodeId, state: 'DECLINED', metadata: { code: 'provider_capacity_full' } });
         return;
       }
-      const intent = await this.providerCleanup.own(job);
-      const answer = await this.deps.api.transitionProviderComputeJob(job.id, { nodeId, state: 'ACCEPTED', metadata: { acceptedAt: new Date().toISOString() } });
-      if (answer) await this.settleAcceptance(intent, answer);
-      return;
+      await this.deps.api.transitionProviderComputeJob(job.id, { nodeId, state: 'ACCEPTED', metadata: { acceptedAt: new Date().toISOString() } });
+      job.state = 'ACCEPTED';
     }
     let record = this.deps.store.snapshot().remoteJobs?.[job.id] as RemoteRuntimeRecord | undefined;
     // A crash after local insertion but before saving its ID must not create
@@ -826,28 +766,11 @@ export class RemoteComputeRuntime {
       }
     }
     if ((job.state === 'ACCEPTED' || job.state === 'INPUT_READY') && !record?.localJobId) {
-      if (!record?.cleanup || record.state !== 'PREPARING' || record.cleanup.inputCid !== job.inputCid)
-        record = await this.providerCleanup.own(job);
+      record = await this.providerCleanup.own(job);
       await this.providerCleanup.runPreparation(job.id, async () => {
-        const captureId = `remote-${job.id}`;
-        const directory = path.join(this.deps.config.localDataPath, 'private', 'remote-jobs', job.id, 'capture');
         const pinOwner = record!.cleanup?.pinOwner;
         if (!pinOwner) throw localError(409, 'legacy_provider_pin_ownership_requires_review');
-        await new ManagedPins(this.deps.kubo, this.deps.store).acquire(job.inputCid, pinOwner);
-        this.providerCleanup.assertPreparing(job.id);
-        const encrypted = await this.deps.kubo.cat(job.inputCid);
-        this.providerCleanup.assertPreparing(job.id);
-        await this.deps.transport.decryptToDirectory(encrypted, job.inputKeyEnvelope as unknown as ComputeKeyEnvelope, directory, job.inputHash, { nodeId, inputCid: job.inputCid });
-        this.providerCleanup.assertPreparing(job.id);
-        const capture = await this.readRemoteCapture(captureId, directory);
-        await this.deps.captures.registerRemote(capture);
-        this.providerCleanup.assertPreparing(job.id);
-        const requesterKey = isPrivateOutput(job) ? job.verification?.requesterEncryptionPublicKey : null;
-        if (isPrivateOutput(job) && typeof requesterKey !== 'string') throw localError(422, 'private_output_requester_key_unavailable');
-        const local = await this.deps.jobs.create(job.type as 'spatial.reconstruct', {
-          captureId, artworkId: capture.artworkId, markerId: capture.markerId, remoteComputeJobId: job.id,
-          ...(requesterKey ? { privateOutputRequesterPublicKey: requesterKey } : {}),
-        });
+        const local = await this.prepareWorker(job, nodeId, pinOwner, () => this.providerCleanup.assertPreparing(job.id));
         await this.deps.store.update(state => {
           const current = state.remoteJobs![job.id] as RemoteRuntimeRecord;
           current.localJobId = local.id; current.state = 'RUNNING'; current.updatedAt = new Date().toISOString();
@@ -867,7 +790,33 @@ export class RemoteComputeRuntime {
     }
   }
 
+  private async prepareWorker(job: RemoteComputeJob, nodeId: string, pinOwner: string, check?: () => void): Promise<LocalJob> {
+    const captureId = `remote-${job.id}`;
+    const directory = path.join(this.deps.config.localDataPath, 'private', 'remote-jobs', job.id, 'capture');
+    await new ManagedPins(this.deps.kubo, this.deps.store).acquire(job.inputCid, pinOwner);
+    check?.();
+    const encrypted = await this.deps.kubo.cat(job.inputCid);
+    check?.();
+    await this.deps.transport.decryptToDirectory(encrypted, job.inputKeyEnvelope as unknown as ComputeKeyEnvelope, directory, job.inputHash, { nodeId, inputCid: job.inputCid });
+    check?.();
+    const capture = await this.readRemoteCapture(captureId, directory);
+    await this.deps.captures.registerRemote(capture);
+    check?.();
+    const requesterKey = isPrivateOutput(job) ? job.verification?.requesterEncryptionPublicKey : null;
+    if (isPrivateOutput(job) && typeof requesterKey !== 'string') throw localError(422, 'private_output_requester_key_unavailable');
+    return this.deps.jobs.create(job.type as 'spatial.reconstruct', {
+      captureId, artworkId: capture.artworkId, markerId: capture.markerId, remoteComputeJobId: job.id,
+      ...(requesterKey ? { privateOutputRequesterPublicKey: requesterKey } : {}),
+    });
+  }
+
   private async submitProviderOutput(job: RemoteComputeJob, local: LocalJob, record: RemoteRuntimeRecord): Promise<void> {
+    await this.sendOutput(job, local);
+    await this.cleanupProvider(job, record);
+    await this.updateRecord(job.id, 'provider', 'OUTPUT_READY');
+  }
+
+  private async sendOutput(job: RemoteComputeJob, local: LocalJob): Promise<void> {
     const nodeId = this.deps.store.snapshot().nodeId!;
     const spatial = local.output as { manifestCid?: string; manifest?: SpatialManifest; privateOutput?: PrivateOutputCommitment } | undefined;
     const privateOutput = isPrivateOutput(job) ? spatial?.privateOutput : null;
@@ -882,14 +831,12 @@ export class RemoteComputeRuntime {
     };
     const signature = await this.deps.identity.signPayload(payload);
     await this.deps.api.submitProviderComputeOutput(job.id, { nodeId, outputManifestCid, outputCids, receipt: { payload, signature } });
-    await this.cleanupProvider(job, record);
-    await this.updateRecord(job.id, 'provider', 'OUTPUT_READY');
   }
 
   /** Gives a provider record the terminal state the backend reports for its job. Idempotent: an unchanged state is not written again. */
   private async recordTerminalState(job: RemoteComputeJob): Promise<void> {
     const record = this.deps.store.snapshot().remoteJobs?.[job.id] as RemoteRuntimeRecord | undefined;
-    if (record?.role !== 'provider' || record.state === 'ACCEPTING' || record.state === job.state) return;
+    if (record?.role !== 'provider' || record.state === job.state) return;
     await this.updateRecord(job.id, 'provider', job.state);
   }
 
@@ -912,7 +859,7 @@ export class RemoteComputeRuntime {
     const now = Date.now();
     for (const item of Object.values(this.deps.store.snapshot().remoteJobs || {})) {
       const record = item as RemoteRuntimeRecord;
-      if (record.role !== 'provider' || record.state === 'ACCEPTING' || !PROVIDER_CAPACITY_STATES.includes(record.state) || listed.has(record.backendJobId)) continue;
+      if (record.role !== 'provider' || !PROVIDER_CAPACITY_STATES.includes(record.state) || listed.has(record.backendJobId)) continue;
       const leaseEnd = record.cleanup ? Date.parse(record.cleanup.expiresAt) : Number.NaN;
       const stale = Number.isFinite(leaseEnd)
         ? now - leaseEnd > ABSENT_RECORD_GRACE_MS
@@ -933,37 +880,13 @@ export class RemoteComputeRuntime {
     }
   }
 
-  private async settleAcceptance(intent: RemoteRuntimeRecord, job: RemoteComputeJob, askedAt = 0): Promise<void> {
-    const action = this.providerAction(this.deps.store.snapshot(), intent, job, askedAt);
-    if (action === 'watch') return;
-    await this.deps.store.update(state => {
-      const current = state.remoteJobs?.[intent.backendJobId] as RemoteRuntimeRecord | undefined;
-      if (current?.state !== 'ACCEPTING' || current.role !== 'provider' || current.cleanup?.inputCid !== job.inputCid)
-        throw new Error('provider_acceptance_unconfirmed');
-      if (action === 'discard') delete state.remoteJobs![job.id];
-      if (action === 'park') current.reconciled = 'expired_match';
-      if (action === 'settle') {
-        delete current.reconciled;
-        current.state = PROVIDER_TERMINAL_STATES.includes(job.state) ? job.state : 'PREPARING';
-        current.updatedAt = new Date().toISOString();
-      }
-    });
-    // Failure handling starts only after the confirming write commits.
-    if (action === 'settle') await this.handleProviderJob(job).catch(error => this.failProviderJob(job, error));
-  }
-
   private async failProviderJob(job: RemoteComputeJob, error: unknown): Promise<void> {
-    const state = this.deps.store.snapshot();
-    const nodeId = state.nodeId;
-    const record = state.remoteJobs?.[job.id] as RemoteRuntimeRecord | undefined;
-    if (!record || this.providerAction(state, record, job) !== 'work') {
-      this.deps.logger.warn({ jobId: job.id }, 'provider step could not complete');
-      return;
-    }
-    if (nodeId) {
+    const nodeId = this.deps.store.snapshot().nodeId;
+    const record = this.deps.store.snapshot().remoteJobs?.[job.id] as RemoteRuntimeRecord | undefined;
+    if (nodeId && !['FAILED', 'CANCELLED', 'EXPIRED', 'DECLINED'].includes(job.state)) {
       await this.deps.api.transitionProviderComputeJob(job.id, { nodeId, state: 'FAILED', metadata: { code: String((error as { code?: string }).code || 'provider_failed') } }).catch(() => undefined);
     }
-    await this.cleanupProvider(job, record);
+    if (record) await this.cleanupProvider(job, record);
     this.deps.logger.warn({ jobId: job.id, code: (error as { code?: string }).code }, 'remote compute provider job failed');
   }
 
@@ -974,18 +897,14 @@ export class RemoteComputeRuntime {
   private async releaseEncryptedOutput(jobId: string): Promise<void> {
     const owner = `provider-output:${jobId}`;
     const managed = new ManagedPins(this.deps.kubo, this.deps.store, { allowUnpin: this.deps.config.managedPinReleaseEnabled === true });
-    let failure: unknown;
     for (const [cid, record] of Object.entries(this.deps.store.snapshot().privateComputeCids || {})) {
       if (record.role !== 'private_output' || record.jobId !== jobId || record.pinOwner !== owner || record.releasedAt) continue;
-      try {
-        if (!(await managed.release(cid, owner)).pinRemoved) continue;
-        await this.deps.store.update(state => {
-          const saved = state.privateComputeCids?.[cid];
-          if (saved?.pinOwner === owner) saved.releasedAt = new Date().toISOString();
-        });
-      } catch (error) { failure ??= error; }
+      await managed.release(cid, owner);
+      await this.deps.store.update(state => {
+        const saved = state.privateComputeCids?.[cid];
+        if (saved?.pinOwner === owner) saved.releasedAt = new Date().toISOString();
+      });
     }
-    if (failure) throw failure;
   }
 
   private async releaseRequesterInput(job: RemoteComputeJob): Promise<InputReleaseOutcome> {

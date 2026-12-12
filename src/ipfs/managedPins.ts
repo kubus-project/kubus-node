@@ -138,7 +138,7 @@ export class ManagedPins {
       }
       if (record?.releaseReceipts?.[owner]) return { ownerReleased: true, pinRemoved: true };
       if (!record?.owners[owner]) {
-        if (record?.releaseReceipts?.[owner] === null) return this.releaseUnreferenced(cid);
+        if (record?.releaseReceipts?.[owner] === null) return this.releaseUnreferenced(cid, { caller: owner });
         return { ownerReleased: false, pinRemoved: false, reason: 'owner_not_registered' };
       }
       await this.store.update((state) => {
@@ -150,7 +150,7 @@ export class ManagedPins {
           current.state = 'release_pending';
         current.updatedAt = new Date().toISOString();
       });
-      return this.releaseUnreferenced(cid);
+      return this.releaseUnreferenced(cid, { caller: owner });
     });
   }
 
@@ -189,7 +189,7 @@ export class ManagedPins {
     return false;
   }
 
-  private async releaseUnreferenced(cid: string, ownerPrefix?: string): Promise<PinReleaseResult> {
+  private async releaseUnreferenced(cid: string, { caller, ownerPrefix }: { caller?: string; ownerPrefix?: string }): Promise<PinReleaseResult> {
     const state = this.store.snapshot();
     const record = state.managedPins?.[cid];
     if (!record)
@@ -207,8 +207,10 @@ export class ManagedPins {
     }
     // The scan outside the CID lock is only a hint. A prior pass may have
     // removed, quarantined or re-acquired this pin before we entered.
-    if (record.state !== 'release_pending' || !record.lastReleasedOwner ||
-        (ownerPrefix && !record.lastReleasedOwner.startsWith(ownerPrefix))) {
+    const owner = record.lastReleasedOwner;
+    const pilot = owner?.match(/^provider-(?:input|output):(.+)$/)?.[1];
+    if (record.state !== 'release_pending' || !owner || (ownerPrefix && !owner.startsWith(ownerPrefix)) ||
+        (pilot && state.pilotProviders?.[pilot] && caller !== owner)) {
       return { ownerReleased: true, pinRemoved: false, reason: record.reason ?? 'unresolved' };
     }
     if (record.ownership !== 'created') {
@@ -278,7 +280,7 @@ export class ManagedPins {
     )) {
       if (record.state !== 'release_pending') continue;
       if (ownerPrefix && !record.lastReleasedOwner?.startsWith(ownerPrefix)) continue;
-      try { await this.exclusive(cid, () => this.releaseUnreferenced(cid, ownerPrefix)); } catch (error) { failure ??= error; }
+      try { await this.exclusive(cid, () => this.releaseUnreferenced(cid, { ownerPrefix })); } catch (error) { failure ??= error; }
     }
     if (failure) throw failure;
   }
