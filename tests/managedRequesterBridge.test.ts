@@ -49,6 +49,7 @@ const flaggedRecord = () => ({ schema: 'kubus.prepared-dataset/1', faceMasking: 
 
 function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
   return {
+    maskReview: { required: true, state: null },
     id: reconstructionId, artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', attempt: 1, state: 'preparing', stage: null,
     ownerRoute: { artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', requesterNodeId: nodeId, providerNodeId: providerA },
     sourceRevision: 3, sourceDigest: 'd'.repeat(64), chunkSizeBytes: 16, cancelRequested: false, computeJobId: null,
@@ -67,7 +68,10 @@ function job(state = jobState, provider = providerA): RemoteComputeJob {
     jobSpecVersion: 'kubus.spatial-job/1', requirements: {}, inputCid: 'bafyinput', inputBytes: 10, inputHash: 'a'.repeat(64),
     inputKeyEnvelope: {}, canonicalJobSpec: { processing: { outputMode: PRIVATE_OUTPUT_PROTOCOL } }, jobSpecHash: 'b'.repeat(64), state,
     createdAt: '', expiresAt: '', outputManifestCid: 'bafymanifest', outputCids: ['bafymanifest', 'bafyarchive'],
-    providerReceipt: { payload: { privateOutput: { blobs: blobRoles.map(role => ({ role })) } } },
+    providerReceipt: { payload: { privateOutput: { blobs: blobRoles.map(role => {
+      const file = resultFiles[role as keyof typeof resultFiles];
+      return { role, ...(file ? { plaintextBytes: file.length, plaintextSha256: sha(file) } : {}) };
+    }) } } },
     verification: { providerSigningPublicKey: providerKey },
   };
   if (state === 'COMPLETED') base.requesterReceipt = { payload: { jobId, accepted: true, privateOutputBinding: BINDING }, signature: 'sig' };
@@ -90,7 +94,11 @@ function view() {
 
 function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDeps> = {}) {
   prepareOutcome = prepare ?? null;
+  const decisions = { images: { photo_00000: { regions: [] } } };
+  const decisionsSha256 = sha(Buffer.from(JSON.stringify(decisions)));
+  const review = { state: 'decided', decisions, decisionsSha256, manifestSha256: 'c'.repeat(64) };
   const api = {
+    getMaskReview: vi.fn(async () => review),
     claimReconstruction: vi.fn(async () => null as ManagedReconstruction | null),
     reconstructionRetention: vi.fn(async () => ({ purge: [] as string[] })),
     ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[], _pending?: string[], _failed?: string[], reports: { id: string; sequence: number }[] = []) => ({ acknowledged: ids.length, sequences: Object.fromEntries(reports.map(item => [item.id, item.sequence])) })),
@@ -122,6 +130,8 @@ function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDep
         calls.push({ action, body: { nodeId: body.nodeId, state: body.state } });
         return { sequence: body.sequence };
       }
+      if (action === 'mask-review') return review;
+      if (action === 'mask-review/applied') return { state: 'applied' };
       calls.push({ action, body });
       if (action === 'progress') return attempt({ state: body.state as ManagedReconstruction['state'] });
       // Like the backend, never offers a provider the request excludes.
@@ -171,7 +181,30 @@ function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDep
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   });
   const cancelPrepare = vi.fn(async (_jobId: string) => undefined);
-  const bridge = new ManagedRequesterBridge({ api: api as never, nodeId: () => nodeId, dataRoot, prepare: prepareFn, cancelPrepare, captures: captures as never, transport: transport as never, remote: remote as never, logger, ...extra });
+  // This suite starts with an already decided set. The review suite exercises
+  // uploading, parking and the artist's decision separately.
+  let collected: PrepareOutcome | undefined;
+  const prepareReviewed: ManagedRequesterDeps['prepare'] = async input => {
+    if (input.review.kind === 'collect') {
+      collected = await prepareFn(input);
+      if (!collected.ok) return collected;
+      const folder = path.join(input.outputDirectory, 'review');
+      await fs.mkdir(path.join(folder, 'thumb'), { recursive: true });
+      await fs.writeFile(path.join(folder, 'thumb', 'photo_00000.jpg'), 'masked');
+      await fs.writeFile(path.join(folder, 'review.json'), JSON.stringify({
+        schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/16', artifactPolicy: 'blurred-only/1',
+        artifacts: [{ kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' }],
+        groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
+        images: [{ name: 'photo_00000', input: 'photos/11111111-1111-4111-8111-111111111111.jpg', kind: 'photo', width: 1600, height: 1200, regions: [] }],
+      }));
+      return collected;
+    }
+    const datasetDirectory = path.join(input.outputDirectory, 'dataset');
+    await fs.cp(path.join(input.captureDirectory, 'dataset'), datasetDirectory, { recursive: true });
+    await fs.writeFile(path.join(datasetDirectory, 'prepared.json'), JSON.stringify({ ...preparedRecord, maskReview: { decisionsSha256 } }));
+    return { ok: true, datasetDirectory, inputs: collected?.inputs ?? [], sfm: { registeredViews: 30, submittedViews: 34 } };
+  };
+  const bridge = new ManagedRequesterBridge({ api: api as never, nodeId: () => nodeId, dataRoot, prepare: prepareReviewed, cancelPrepare, captures: captures as never, transport: transport as never, remote: remote as never, logger, ...extra });
   return { bridge, api, captures, transport, remote, prepareFn, cancelPrepare };
 }
 
@@ -443,7 +476,7 @@ describe('managed requester bridge', () => {
       expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
       expect(actions()).not.toContain('failure');
       expect(actions()).not.toContain('cleanup');
-      expect(warned()).not.toHaveBeenCalled();
+      expect(warned().mock.calls.filter(([entry]) => (entry as { code: string }).code !== 'managed_requester_private_modes_not_kept')).toEqual([]);
       expect(debugLogs()).toHaveLength(2);
       expect(debugLogs()[0]?.[0]).toEqual({ code: 'managed_requester_compute_active', reconstructionId, status: 409, backendCode: 'SPATIAL_RECONSTRUCTION_COMPUTE_ACTIVE' });
     });
@@ -515,6 +548,41 @@ describe('full and lightweight delivery', () => {
     await made.bridge.advance(nodeId, attempt());
     return made;
   }
+
+  test.each(['full', 'lightweight'])('terminal null candidate on last %s chunk cleans up immediately', async variant => {
+    if (variant === 'lightweight') {
+      blobRoles.push('spatial_preview');
+      resultFiles.spatial_preview = Buffer.from('tiny');
+    }
+    const { bridge, api, remote } = await prepared();
+    const append = api.appendReconstructionCandidate.getMockImplementation()!;
+    api.appendReconstructionCandidate.mockImplementation(async (...args) => {
+      const answer = await append(...args);
+      if (answer.reconstruction.state !== 'ready') return answer;
+      expect(args[4] ?? 'full').toBe(variant);
+      return { reconstruction: attempt({ state: 'failed', problemCode: 'candidate_in_review' }), candidate: null } as never;
+    });
+    await bridge.advance(nodeId, processing());
+    expect(remote.releaseInput).toHaveBeenCalledTimes(1);
+    expect(actions().at(-1)).toBe('cleanup');
+    expect(actions()).not.toContain('failure');
+  });
+
+  test.each(['missing', 'truncated'])('ends an accepted import with %s bytes', async damage => {
+    const { bridge, remote } = await prepared();
+    jobState = 'COMPLETED';
+    const stage = remote.stagePrivateOutput.getMockImplementation()!;
+    remote.stagePrivateOutput.mockImplementationOnce(async () => {
+      const saved = await stage();
+      const file = path.join(saved.directory, 'spatial_mobile');
+      if (damage === 'missing') await fs.unlink(file);
+      else await fs.truncate(file, 1);
+      return saved;
+    });
+    await bridge.advance(nodeId, processing());
+    expect(calls.find(call => call.action === 'failure')?.body.code).toBe('provider_output_missing');
+    expect(actions().at(-1)).toBe('cleanup');
+  });
 
   test('both artifacts are declared in one candidate request and uploaded in turn, each to its own variant, cleanup only after ready', async () => {
     blobRoles = ['manifest', 'spatial_mobile', 'spatial_preview'];
@@ -795,6 +863,29 @@ describe('provider cleanup attestation replacement and earlier jobs', () => {
     state.providerCleanups[id].nextCheckAt = new Date(Date.now() - 1000).toISOString();
     await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify(state));
   }
+
+  test.each(['verified', 'invalid', 'unconfirmed'])('refreshes %s evidence after 49 hours and restart', async status => {
+    attestation = status === 'invalid' ? signedAttestation({ jobId: providerA }) : signedAttestation();
+    const { bridge } = makeBridge();
+    await bridge.advance(nodeId, attempt());
+    await bridge.advance(nodeId, processing());
+    const snapshot = await stateFile();
+    const record = snapshot.providerCleanups[jobId];
+    if (status === 'unconfirmed') { record.status = status; delete record.attestation; }
+    expect(record.status).toBe(status);
+    record.since = new Date(Date.now() - 49 * 3600000).toISOString();
+    record.nextCheckAt = record.since;
+    await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify(snapshot));
+    jobState = 'COMPLETED';
+    attestation = signedAttestation({ ...failedStatement, completedAt: '2026-11-27T13:00:00.000Z' });
+    const restarted = makeBridge();
+    await restarted.bridge.collectAttestations(nodeId);
+    const refreshed = (await stateFile()).providerCleanups[jobId];
+    expect(refreshed).toMatchObject({ status: 'verified', attestation: { state: 'failed' } });
+    expect(Date.parse(refreshed.lastAnsweredAt)).toBeGreaterThan(Date.parse(record.since));
+    await restarted.bridge.collectAttestations(nodeId);
+    expect(restarted.api.getReconstructionComputeJob).toHaveBeenCalledTimes(1);
+  });
 
   test('a failed statement later replaced by a complete one is recorded as complete', async () => {
     attestation = signedAttestation(failedStatement);
@@ -1196,9 +1287,9 @@ describe('encrypted input reuse', () => {
       // The prepared capture is gone, so matching prepares again, and that preparation reports too few views.
       const state = await stateFile(); delete state.captureId;
       await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify(state));
-      prepareOutcome = { ok: false, code: 'too_few_views', inputs: [], details: { registeredViews: 3, requiredViews: 20 } };
+      prepareOutcome = { ok: false, code: 'sfm_failed', inputs: [], details: { registeredViews: 3, requiredViews: 20 } };
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-      expect(calls.some(call => call.action === 'failure' && call.body.code === 'too_few_views')).toBe(true);
+      expect(calls.some(call => call.action === 'failure' && call.body.code === 'sfm_failed')).toBe(true);
       expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafystale');
       expect(await pending()).toBeUndefined();
     });
@@ -1430,6 +1521,8 @@ describe('lease renewal while preparing', () => {
     await new Promise(resolve => setTimeout(resolve, ms));
     const dataset = path.join(outputDirectory, 'dataset');
     await fs.mkdir(path.join(dataset, 'images'), { recursive: true });
+    await fs.writeFile(path.join(dataset, 'images', 'photo_00000.jpg'), 'masked');
+    await fs.writeFile(path.join(dataset, 'transforms.json'), '{}');
     await fs.writeFile(path.join(dataset, 'prepared.json'), JSON.stringify(cleanRecord()));
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   };
@@ -1472,6 +1565,7 @@ describe('lease renewal while preparing', () => {
     });
     await bridge.advance(nodeId, attempt());
     expect(actions()).not.toContain('providers');
+    await bridge.advance(nodeId, attempt({ cancelRequested: true }));
     expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
   });
 
@@ -1730,6 +1824,24 @@ describe('retention purge', () => {
     await fs.writeFile(path.join(stagedDir(), 'spatial_mobile'), 'plaintext reconstruction');
     return made;
   }
+
+  test('first tick after closure deletes originals even if a lost ordinary report still lacks its receipt', async () => {
+    await finished();
+    const pending = { id: reconstructionId, sequence: 4, state: 'failed', pins: 'unresolved', purge: false };
+    await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify({ ...await stateFile(), cleanupSequence: 4, cleanupReport: pending }));
+    const restart = makeBridge();
+    restart.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    restart.api.reconstructionCall.mockRejectedValue(new Error('offline'));
+    await restart.bridge.tick();
+    expect((await stateFile()).cleanupReport).toEqual(pending);
+    await expect(fs.stat(path.join(root(), 'set'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(restart.api.ackReconstructionRetention).not.toHaveBeenCalled();
+    const next = makeBridge();
+    next.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    await next.bridge.tick();
+    expect(next.api.reconstructionCall).toHaveBeenCalledWith(reconstructionId, 'cleanup', { nodeId, sequence: 4, state: 'failed', pins: 'unresolved' });
+    expect(next.api.ackReconstructionRetention.mock.calls[0]![4]).toMatchObject([{ sequence: 5, purge: true }]);
+  });
 
   test('removes the attempt root, the staged results and the capture record, then acknowledges the purge to the backend', async () => {
     const { bridge, api, captures } = await finished();
@@ -2056,15 +2168,15 @@ describe('attempts that can no longer be claimed', () => {
 describe('worker prepare stage', () => {
   test('maps typed feedback back to backend file ids and always asks for masking', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
-      if (String(url).endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', inputModes: ['source_set'], faceMasking: true, workerInstanceId: 'w1' }));
+      if (String(url).endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', inputModes: ['source_set', 'reviewed_set'], maskReview: 1, faceMasking: true, workerInstanceId: 'w1' }));
       const body = JSON.parse(String((init as RequestInit).body));
-      expect(body.input).toEqual({ mode: 'source_set', maskFaces: { photos: true, video: true } });
+      expect(body.input).toEqual({ mode: 'source_set', maskReview: 'collect', maskFaces: { photos: true, video: true } });
       return new Response(JSON.stringify({ detail: { code: 'sfm_failed', message: 'no', details: { submittedViews: 9,
         inputs: [{ input: 'videos/b.mp4', usable: false, usableViews: 0, reason: 'frames_too_blurry' }, { input: 'photos/unknown.jpg', usable: true }] } } }), { status: 422 });
     });
     try {
       const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
-      const outcome = await prepare({ jobId: reconstructionId, captureDirectory: '/data/set', outputDirectory: '/data/out', fileIds: new Map([['videos/b.mp4', 'file-b']]) });
+      const outcome = await prepare({ review: { kind: 'collect' }, jobId: reconstructionId, captureDirectory: '/data/set', outputDirectory: '/data/out', fileIds: new Map([['videos/b.mp4', 'file-b']]) });
       expect(outcome).toEqual({ ok: false, code: 'sfm_failed', details: expect.objectContaining({ submittedViews: 9 }),
         inputs: [{ fileId: 'file-b', usable: false, usableViews: 0, reason: 'frames_too_blurry' }] });
     } finally { fetchMock.mockRestore(); }
@@ -2073,18 +2185,18 @@ describe('worker prepare stage', () => {
   test('carries the per-input count of images flagged for a face review, and binds its token to this exact request', async () => {
     const issue = vi.fn(async () => 'token');
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
-      if (String(url).endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', inputModes: ['source_set'], faceMasking: true, workerInstanceId: 'w1' }));
+      if (String(url).endsWith('/health')) return new Response(JSON.stringify({ status: 'ready', inputModes: ['source_set', 'reviewed_set'], maskReview: 1, faceMasking: true, workerInstanceId: 'w1' }));
       return new Response(JSON.stringify({ prepared: { path: 'dataset', sfm: { registeredViews: 30 }, inputs: [
         { input: 'photos/a.jpg', usable: true, usableViews: 1, faceReview: 3 }, { input: 'photos/b.jpg', usable: true, usableViews: 1, faceReview: 0 }, { input: 'videos/c.mp4', usable: true, usableViews: 4 }] } }));
     });
     try {
       const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue } as never });
-      const outcome = await prepare({ jobId: jobId, captureDirectory: '/data/set', outputDirectory: '/data/out', fileIds: new Map([['photos/a.jpg', 'file-a'], ['photos/b.jpg', 'file-b'], ['videos/c.mp4', 'file-c']]) });
+      const outcome = await prepare({ review: { kind: 'collect' }, jobId: jobId, captureDirectory: '/data/set', outputDirectory: '/data/out', fileIds: new Map([['photos/a.jpg', 'file-a'], ['photos/b.jpg', 'file-b'], ['videos/c.mp4', 'file-c']]) });
       expect(outcome).toMatchObject({ ok: true, inputs: [
         { fileId: 'file-a', usable: true, usableViews: 1, faceReview: 3 }, { fileId: 'file-b', usable: true, usableViews: 1 }, { fileId: 'file-c', usable: true, usableViews: 4 }] });
       expect((outcome as { inputs: Array<Record<string, unknown>> }).inputs[1]).not.toHaveProperty('faceReview');
       expect(issue).toHaveBeenCalledWith(jobId, 'spatial.reconstruct', {
-        purpose: 'process', captureDirectory: '/data/set', outputDirectory: '/data/out', input: { mode: 'source_set', maskFaces: { photos: true, video: true } },
+        purpose: 'process', captureDirectory: '/data/set', outputDirectory: '/data/out', input: { mode: 'source_set', maskReview: 'collect', maskFaces: { photos: true, video: true } },
       });
     } finally { fetchMock.mockRestore(); }
   });
@@ -2133,7 +2245,7 @@ describe('worker prepare stage', () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ status: 'ready', inputModes: ['photos'], faceMasking: true, workerInstanceId: 'w1' })));
     try {
       const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
-      await expect(prepare({ jobId: reconstructionId, captureDirectory: '/a', outputDirectory: '/b', fileIds: new Map() }))
+      await expect(prepare({ review: { kind: 'collect' }, jobId: reconstructionId, captureDirectory: '/a', outputDirectory: '/b', fileIds: new Map() }))
         .rejects.toMatchObject({ code: 'worker_source_set_unsupported' });
     } finally { fetchMock.mockRestore(); }
   });

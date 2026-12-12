@@ -31,7 +31,7 @@ export interface ProviderCleanupPayload {
   workerFinishedAt: string | null;
   cancelledAt: string | null;
   items: { decryptedInput: CleanupItemStatus; workDirectory: CleanupItemStatus; plaintextOutputs: CleanupItemStatus; sealedOutputs: CleanupItemStatus };
-  inputPins: 'removed' | 'pending' | 'unresolved';
+  inputPins?: 'removed' | 'pending' | 'unresolved';
   outputPins: OutputPinStatus;
   state: 'complete' | 'failed';
   reason: string | null;
@@ -50,9 +50,9 @@ export function cleanupAttestationMessage(payload: ProviderCleanupPayload): Buff
   return Buffer.from(`${PROVIDER_CLEANUP_SCHEMA}\n${stableStringify(payload) ?? ''}`, 'utf8');
 }
 
-/** Only verified input release and successful output and work cleanup can be complete. */
+/** Ordinary results have no pilot pin field. Private verification requires it before comparing states. */
 export function cleanupState(items: ProviderCleanupPayload['items'], outputPins: OutputPinStatus, inputPins: ProviderCleanupPayload['inputPins']): 'complete' | 'failed' {
-  return inputPins !== 'removed' || [outputPins, ...Object.values(items)].some(x => x === 'failed' || x === 'unresolved') ? 'failed' : 'complete';
+  return (inputPins !== undefined && inputPins !== 'removed') || [outputPins, ...Object.values(items)].some(x => x === 'failed' || x === 'unresolved') ? 'failed' : 'complete';
 }
 
 function invalid(code: string): Error {
@@ -67,7 +67,7 @@ const isoOrNull = (value: unknown) => value === null || (typeof value === 'strin
  * The backend runs the same checks; the requester repeats them before it records the statement.
  */
 export function verifyProviderCleanupAttestation(
-  job: Pick<RemoteComputeJob, 'id' | 'providerNodeId' | 'inputHash' | 'state' | 'verification'> & { outputCids?: string[] },
+  job: Pick<RemoteComputeJob, 'id' | 'providerNodeId' | 'inputHash' | 'state' | 'verification' | 'canonicalJobSpec'> & { outputCids?: string[] },
   attestation: unknown,
 ): ProviderCleanupPayload {
   const value = attestation as Partial<ProviderCleanupAttestation> | null;
@@ -80,9 +80,10 @@ export function verifyProviderCleanupAttestation(
   if (!(TERMINAL_JOB_STATES as readonly string[]).includes(job.state) || payload.finalState !== job.state) throw invalid('provider_cleanup_state_mismatch');
   const items = payload.items as ProviderCleanupPayload['items'] | undefined;
   if (!items || ITEM_KEYS.some(key => !ITEM_STATUSES.has(items[key])) || !PIN_STATUSES.has(payload.outputPins)) throw invalid('provider_cleanup_items_invalid');
-  if ((job.outputCids?.length && [payload.outputPins, items.sealedOutputs, items.workDirectory, items.plaintextOutputs].includes('not_present')) ||
-      ((payload.outputPins === 'released') !== (items.sealedOutputs === 'deleted')) ||
-      !['removed', 'pending', 'unresolved'].includes(payload.inputPins) ||
+  const privateOutput = isManagedJob(job);
+  if ((privateOutput && job.outputCids?.length && [payload.outputPins, items.sealedOutputs, items.workDirectory, items.plaintextOutputs].includes('not_present')) ||
+      (privateOutput && ((payload.outputPins === 'released') !== (items.sealedOutputs === 'deleted'))) ||
+      ((privateOutput || payload.inputPins !== undefined) && !['removed', 'pending', 'unresolved'].includes(payload.inputPins ?? '')) ||
       payload.state !== cleanupState(items, payload.outputPins, payload.inputPins)) throw invalid('provider_cleanup_state_inconsistent');
   if (payload.reason !== null && (typeof payload.reason !== 'string' || !REASON.test(payload.reason))) throw invalid('provider_cleanup_reason_invalid');
   if (typeof payload.receivedAt !== 'string' || !isoOrNull(payload.receivedAt) || typeof payload.completedAt !== 'string' || !isoOrNull(payload.completedAt) ||
@@ -110,7 +111,7 @@ export interface StoredCleanupAttestation extends ProviderCleanupAttestation {
   previousRejected?: ProviderCleanupAttestation;
 }
 
-type LocalJobView = { id?: string; input?: { remoteComputeJobId?: string }; startedAt?: string; completedAt?: string };
+type LocalJobView = { id?: string; output?: { privateOutput?: { blobs?: { cid: string }[] } }; input?: { remoteComputeJobId?: string }; startedAt?: string; completedAt?: string };
 type ProviderRecordView = { role?: string; localJobId?: string; cleanup?: { inputPins?: ProviderCleanupPayload['inputPins']; plaintext?: string; receivedAt?: string; decryptedInputRemoved?: boolean; requestedAt?: string } };
 
 const RETRY_BASE_MS = 5_000;
@@ -162,7 +163,7 @@ export class ProviderCleanupAttestor {
       schema: PROVIDER_CLEANUP_SCHEMA, jobId: job.id, providerNodeId: nodeId, inputHash: job.inputHash, finalState: job.state,
       receivedAt: evaluated.receivedAt, workerStartedAt: evaluated.workerStartedAt, workerFinishedAt: evaluated.workerFinishedAt,
       cancelledAt: job.state === 'CANCELLED' ? (stored?.payload.cancelledAt ?? new Date(this.now()).toISOString()) : null,
-      items: evaluated.items, inputPins: evaluated.inputPins, outputPins: evaluated.outputPins, state: evaluated.state, reason: evaluated.reason,
+      items: evaluated.items, ...(evaluated.inputPins ? { inputPins: evaluated.inputPins } : {}), outputPins: evaluated.outputPins, state: evaluated.state, reason: evaluated.reason,
       completedAt: new Date(completedAt).toISOString(),
     };
     const signature = await this.deps.sign(payload);
@@ -200,7 +201,9 @@ export class ProviderCleanupAttestor {
     const item = this.deps.store.snapshot().providerCleanupAttestations?.[jobId];
     if (!nodeId || !item || item.status !== 'pending') return;
     try {
-      await this.deps.submit(jobId, { nodeId, attestation: { payload: item.payload, signature: item.signature } });
+      const receipt = await this.deps.submit(jobId, { nodeId, attestation: { payload: item.payload, signature: item.signature } }) as
+        { jobId?: unknown; state?: unknown } | null;
+      if (receipt?.jobId !== jobId || receipt.state !== item.payload.state) throw invalid('provider_cleanup_unconfirmed');
       await this.deps.store.update(next => {
         const saved = next.providerCleanupAttestations?.[jobId];
         if (saved) { saved.status = 'accepted'; saved.acceptedAt = new Date(this.now()).toISOString(); saved.lastError = undefined; }
@@ -224,20 +227,25 @@ export class ProviderCleanupAttestor {
   private evaluate(job: RemoteComputeJob, record: ProviderRecordView | undefined, state: LocalState) {
     const jobs = Object.values(state.jobs ?? {}) as LocalJobView[];
     const children = jobs.filter(local => local.input?.remoteComputeJobId === job.id || (record?.localJobId && local.id === record.localJobId));
+    const privateOutput = isManagedJob(job);
     const decryptedInput: CleanupItemStatus = !record?.cleanup ? 'unresolved'
       : record.cleanup.plaintext !== 'complete' ? 'failed'
+      : !privateOutput ? (record.cleanup.decryptedInputRemoved === false ? 'not_present' : 'deleted')
       : record.cleanup.decryptedInputRemoved === true ? 'deleted'
       : record.cleanup.decryptedInputRemoved === false ? 'not_present' : 'unresolved';
     const expectedChild = Boolean(record?.localJobId || job.startedAt || job.outputCids?.length || job.state === 'COMPLETED');
     const missingChild = !record || (expectedChild && (!children.length ||
       (record.localJobId && !children.some(child => child.id === record.localJobId))));
-    let workDirectory: CleanupItemStatus = missingChild ? 'unresolved' : 'not_present';
+    let workDirectory: CleanupItemStatus = privateOutput && missingChild ? 'unresolved' : 'not_present';
     // Quiescence is normally proven by the worker that ran the job. A cleaned job whose worker was replaced is
     // inferred instead (the old process is gone), so say so rather than reporting it as an ordinary delete.
     let restartedWorker = false;
     for (const child of children) {
       const journal = child.id ? state.jobCleanup?.[child.id] : undefined;
-      const status: CleanupItemStatus = !journal ? 'unresolved'
+      const status: CleanupItemStatus = !privateOutput
+        ? !journal ? (child.startedAt ? 'failed' : 'not_present')
+          : journal.state !== 'complete' ? 'failed' : journal.removed === false ? 'not_present' : 'deleted'
+        : !journal ? 'unresolved'
         : journal.state !== 'complete' ? 'failed' : journal.removed === true ? 'deleted'
         : journal.removed === false && !job.outputCids?.length ? 'not_present' : 'unresolved';
       if (journal?.state === 'complete' && journal.reason === 'worker_restarted') restartedWorker = true;
@@ -247,24 +255,42 @@ export class ProviderCleanupAttestor {
     }
     // The worker's plaintext outputs are written under the job's own work directory and go with it.
     const plaintextOutputs = workDirectory;
-    const sealed = Object.entries(state.privateComputeCids ?? {}).filter(([, saved]) => saved.role === 'private_output' && saved.jobId === job.id);
     const owner = 'provider-output:' + job.id;
-    const expected = new Set(job.outputCids ?? []);
-    const known = new Set(sealed.map(([cid]) => cid));
-    let uncertain = !record || [...expected].some(cid => !known.has(cid)) || (job.state === 'COMPLETED' && !sealed.length);
-    let released = true;
-    for (const [cid, saved] of sealed) {
-      let pin;
-      try { pin = state.managedPins?.[canonicalPinCid(cid)]; } catch { uncertain = true; }
-      if (!pin || saved.pinOwner !== owner || (!pin.releaseReceipts?.[owner] && !pin.owners[owner] &&
-          pin.state !== 'release_pending')) uncertain = true;
-      if (!pin?.releaseReceipts?.[owner]) released = false;
+    const inputOwner = 'provider-input:' + job.id;
+    const expected = new Set(privateOutput ? job.outputCids : []);
+    let uncertain = privateOutput && !record;
+    if (privateOutput) {
+      for (const child of children) {
+        const commitment = child.output?.privateOutput;
+        if (!commitment) continue;
+        if (!Array.isArray(commitment.blobs) || !commitment.blobs.length) uncertain = true;
+        else for (const blob of commitment.blobs) expected.add(blob?.cid);
+      }
+      for (const [cid, saved] of Object.entries(state.privateComputeCids ?? {})) {
+        if (saved.role !== 'private_output' || saved.jobId !== job.id) continue;
+        expected.add(cid);
+        if (saved.pinOwner !== owner) uncertain = true;
+      }
     }
-    const outputPins: OutputPinStatus = uncertain ? 'unresolved' : !sealed.length ? 'not_present' : released ? 'released' : 'failed';
-    const sealedOutputs: CleanupItemStatus = uncertain ? 'unresolved' : !sealed.length ? 'not_present' : released ? 'deleted' : 'failed';
+    const inputs = new Set([job.inputCid]);
+    for (const [cid, pin] of Object.entries(state.managedPins ?? {})) {
+      if (privateOutput && (pin.owners[owner] || pin.lastReleasedOwner === owner || owner in (pin.releaseReceipts ?? {}))) expected.add(cid);
+      if (pin.owners[inputOwner] || pin.lastReleasedOwner === inputOwner || inputOwner in (pin.releaseReceipts ?? {})) inputs.add(cid);
+    }
+    const missingReceipt = (cid: string, key: string) => {
+      try {
+        const pin = state.managedPins?.[canonicalPinCid(cid)];
+        return !pin?.releaseReceipts?.[key] || Boolean(pin.owners[key]);
+      } catch { return true; }
+    };
+    if ((privateOutput && job.state === 'COMPLETED' && !expected.size) ||
+        [...expected].some(cid => missingReceipt(cid, owner))) uncertain = true;
+    const outputPins: OutputPinStatus = uncertain ? 'unresolved' : expected.size ? 'released' : 'not_present';
+    const sealedOutputs: CleanupItemStatus = uncertain ? 'unresolved' : expected.size ? 'deleted' : 'not_present';
     const items = { decryptedInput, workDirectory, plaintextOutputs, sealedOutputs };
     const failedKey = ITEM_KEYS.find(key => items[key] === 'failed' || items[key] === 'unresolved');
-    const inputPins = record?.cleanup?.inputPins ?? 'unresolved';
+    const savedInput = record?.cleanup?.inputPins ?? 'unresolved';
+    const inputPins = !privateOutput ? undefined : savedInput === 'removed' && [...inputs].some(cid => missingReceipt(cid, inputOwner)) ? 'unresolved' : savedInput;
     const resultState = cleanupState(items, outputPins, inputPins);
     const timed = (value?: string) => (value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null);
     return {
@@ -277,6 +303,6 @@ export class ProviderCleanupAttestor {
   }
 }
 
-function isManagedJob(job: RemoteComputeJob): boolean {
+function isManagedJob(job: Pick<RemoteComputeJob, 'canonicalJobSpec'>): boolean {
   return (job.canonicalJobSpec?.processing as { outputMode?: unknown } | undefined)?.outputMode === 'kubus.private-output/1';
 }

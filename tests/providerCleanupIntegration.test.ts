@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { ComputeIdentityService } from '../src/compute/computeIdentity.js';
+import { verifyProviderCleanupAttestation, type ProviderCleanupAttestation } from '../src/compute/providerCleanupAttestation.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -62,7 +64,11 @@ async function fixture(
       );
     },
   );
+  const identity = new ComputeIdentityService(store);
   const api = {
+    submitProviderComputeOutput: vi.fn(),
+    submitProviderCleanupAttestation: vi.fn(async (_id: string, body: { attestation: ProviderCleanupAttestation }) =>
+      ({ jobId: id, state: body.attestation.payload.state })),
     getProviderComputeJobs: vi.fn(async () => ({ jobs: [job] })),
     transitionProviderComputeJob: vi.fn(
       async (_id: string, payload: { state: string }) => {
@@ -105,7 +111,7 @@ async function fixture(
     kubo: { pinAdd, pinRm, pinLs: async () => ({ Keys: {} }), cat: async () => new Uint8Array(5) } as never,
     api: api as never,
     transport: { decryptToDirectory: decrypt } as never,
-    identity: {} as never,
+    identity,
     gate: {} as never,
     logger: { warn, info: () => undefined } as never,
   });
@@ -115,7 +121,7 @@ async function fixture(
       runtime as unknown as { pollProvider: () => Promise<number> }
     ).pollProvider();
   return {
-    root,
+    root, job, identity,
     store,
     captures,
     jobs,
@@ -128,6 +134,32 @@ async function fixture(
     target: path.join(root, 'private', 'remote-jobs', id),
   };
 }
+it('polls an ordinary job from acceptance to public output and replays its signed cleanup after a lost response', async () => {
+  const { poll, job, store, identity, api } = await fixture();
+  Object.assign(job, { providerNodeId: 'synthetic-node', canonicalJobSpec: { processing: {} },
+    verification: { providerSigningPublicKey: (await identity.publicIdentity()).signingPublicKey } });
+  await poll();
+  const child = (store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).localJobId!;
+  const outputCids = [syntheticCid('manifest'), syntheticCid('model')];
+  await store.update(state => {
+    Object.assign(state.jobs![child]!, { state: 'completed', output: { manifestCid: outputCids[0], manifest: { variants: [{ cid: outputCids[1] }] } } });
+    state.jobCleanup = { [child]: { version: 1, jobId: child, type: 'spatial.optimize', state: 'complete', workerAttempted: true, removed: true, updatedAt: '' } };
+  });
+  await poll();
+  expect(api.submitProviderComputeOutput).toHaveBeenCalledWith(id, expect.objectContaining({ outputCids }));
+  Object.assign(job, { state: 'COMPLETED', outputCids });
+  api.submitProviderCleanupAttestation.mockRejectedValueOnce(new Error('lost'));
+  await poll();
+  const statement = api.submitProviderCleanupAttestation.mock.calls[0]![1].attestation;
+  expect(statement.payload).not.toHaveProperty('inputPins');
+  expect(verifyProviderCleanupAttestation(job, statement)).toMatchObject({ state: 'complete', outputPins: 'not_present' });
+  expect(() => verifyProviderCleanupAttestation({ ...job, canonicalJobSpec: { processing: { outputMode: 'kubus.private-output/1' } } }, statement)).toThrow();
+  await store.update(state => { state.providerCleanupAttestations![id]!.nextAttemptAt = new Date(0).toISOString(); });
+  const { ProviderCleanupAttestor } = await import('../src/compute/providerCleanupAttestation.js');
+  await new ProviderCleanupAttestor({ store, nodeId: () => job.providerNodeId, logger: { warn: vi.fn(), info: vi.fn() },
+    sign: p => identity.signProviderCleanup(p), submit: api.submitProviderCleanupAttestation }).retryDue();
+  expect(api.submitProviderCleanupAttestation.mock.calls[1]![1].attestation).toEqual(statement);
+});
 it.each(['download', 'decrypt', 'create'] as const)(
   'cleans owned source and capture metadata after %s failure',
   async (failure) => {

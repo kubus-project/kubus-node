@@ -96,7 +96,7 @@ let cancelOnStage: string | null;
  * a test can cancel between two reports (after the last lease renewal) and see the bridge ask for it.
  */
 let cancelNow: boolean;
-let runs: Array<{ review?: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
+let runs: Array<{ review: ReviewPrepare; captureDirectory: string; outputDirectory: string; seen: string[]; apply?: Record<string, unknown> }>;
 let failures: string[];
 /** How many `ready` calls the backend refuses as incomplete, naming a blurred thumbnail it lacks, before it accepts them. */
 let readyRefusals: number;
@@ -240,7 +240,7 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
     releaseUnusedInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
     releaseInputsOwnedBy: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
   };
-  const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> => runWorker(input));
+  const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review: ReviewPrepare }): Promise<PrepareOutcome> => runWorker(input));
   const cancelPrepare = vi.fn(async () => undefined);
   const bridge = new ManagedRequesterBridge({ api: api as never, nodeId: () => nodeId, dataRoot, prepare, cancelPrepare, captures: captures as never, transport: transport as never, remote: remote as never, logger, ...extra });
   return { bridge, api, captures, transport, remote, prepare, cancelPrepare };
@@ -278,12 +278,12 @@ function prepared(flagged: boolean, maskReview?: Record<string, unknown>, pointC
 }
 
 /** The worker: stage A (`collect`) and stage B (`reviewed_set`), with the failures the tests ask for. */
-async function runWorker(input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> {
+async function runWorker(input: { captureDirectory: string; outputDirectory: string; review: ReviewPrepare }): Promise<PrepareOutcome> {
   const run: (typeof runs)[number] = { review: input.review, captureDirectory: input.captureDirectory, outputDirectory: input.outputDirectory, seen: [] };
   runs.push(run);
   const dataset = path.join(input.outputDirectory, 'dataset');
   if (worker.unsupported) return { ok: false, code: 'mask_review_unsupported', inputs: [], details: {} };
-  if (!input.review || input.review.kind === 'collect') {
+  if (input.review.kind === 'collect') {
     // An unverifiable record is one the face gate cannot read the masking result from (no `faceMasking`).
     await writeTree(dataset, {
       'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}',
@@ -648,9 +648,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a capture kept without a review is never sent: a waiting attempt fails before any provider is asked', async () => {
-    // A capture kept while the review was not required (before the backend required it).
-    await expect(makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
-    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    await leaveRecord({ captureId: 'legacy' });
+    await fs.mkdir(path.join(root(), 'capture'), { recursive: true });
     calls.length = 0;
     const { bridge, transport } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node' }));
@@ -663,13 +662,66 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a capture kept without a review fails a preparing attempt too, before anything is matched', async () => {
-    await expect(makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
+    await leaveRecord({ captureId: 'legacy' });
     calls.length = 0;
     const { bridge } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     expect(failures).toEqual(['mask_review_failed']);
     expect(actions()).not.toContain('providers');
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
+  });
+
+  test('a late successful manifest response cannot change a successor journal', async () => {
+    const { bridge, api } = makeHarness();
+    const answer = api.reconstructionCall.getMockImplementation()!;
+    const digest = 'b'.repeat(64);
+    api.reconstructionCall.mockImplementation(async (id, action, body) => {
+      const result = await answer(id, action, body);
+      if (action === 'mask-review') {
+        const old = await readRecord();
+        await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify({ ...old, claimGeneration: 2,
+          maskReview: { ...old.maskReview as object, backendManifestSha256: digest } }));
+      }
+      return result;
+    });
+    await bridge.advance(nodeId, reviewAttempt({ claimGeneration: 1 }));
+    expect(await readRecord()).toMatchObject({ claimGeneration: 2, maskReview: { backendManifestSha256: digest } });
+    expect(api.putMaskReviewImage).not.toHaveBeenCalled();
+  });
+
+  test('a refused renewal aborts an in-flight download before a late chunk can be written', async () => {
+    const { bridge, api, prepare } = makeHarness({ leaseRenewMs: 2 });
+    const answer = api.reconstructionCall.getMockImplementation()!;
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    api.readReconstructionChunk.mockImplementationOnce(async () => { await delayed; return photo.subarray(0, 16); });
+    api.reconstructionCall.mockImplementation(async (id, action, body) => {
+      if (action === 'progress' && api.readReconstructionChunk.mock.calls.length) throw new KubusApiError('closed', 403, {});
+      return answer(id, action, body);
+    });
+    try { await bridge.advance(nodeId, reviewAttempt({ claimGeneration: 1 })); }
+    finally { release(); }
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(await fs.readdir(path.join(root(), 'set', 'photos'))).toEqual([]);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  test('refused renewal stops the active worker and drops its late answer', async () => {
+    const { bridge, api, prepare, cancelPrepare } = makeHarness({ leaseRenewMs: 2 });
+    const answer = api.reconstructionCall.getMockImplementation()!;
+    let running = false;
+    api.reconstructionCall.mockImplementation(async (id, action, body) => {
+      if (action === 'progress' && running) throw new KubusApiError('stale', 409, { code: 'SPATIAL_CLAIM_SUPERSEDED' });
+      return answer(id, action, body);
+    });
+    prepare.mockImplementationOnce(async () => {
+      running = true;
+      return new Promise<never>(() => {});
+    });
+    await bridge.advance(nodeId, reviewAttempt({ claimGeneration: 1 }));
+    expect(cancelPrepare).toHaveBeenCalledWith((await readRecord()).prepareJobId);
+    expect((await readRecord()).maskReview).toBeUndefined();
+    expect(review.state).not.toBe('awaiting');
   });
 
   test.each(['mask-review', 'put', 'mask-review/ready'])('a superseded %s pass leaves the review for its successor', async action => {
@@ -1768,10 +1820,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   test('an explicit review bypass stops before encryption', async () => {
     const { bridge, prepare } = makeHarness();
     await expect(bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
-    expect(prepare).toHaveBeenCalledTimes(1);
-    expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
-    expect(actions()).not.toContain('mask-review');
-    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(await exists(root())).toBe(false);
     expect(actions()).not.toContain('compute-job');
   });
 
@@ -1813,22 +1863,16 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'stage-a'))).toBe(true);
     const { bridge, prepare } = makeHarness();
     await expect(bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
-    expect(prepare).toHaveBeenCalledTimes(1);
-    expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
-    expect(await exists(path.join(root(), 'review'))).toBe(false);
-    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
-    expect(await exists(path.join(root(), 'stage-b'))).toBe(false);
-    expect((await readRecord()).maskReview).toBeUndefined();
-    expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
-    expect((await listTree(path.join(root(), 'capture'))).some(file => file.includes('original') || file.startsWith('review'))).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(true);
     expect(actions()).not.toContain('compute-job');
   });
 
-  test('a backend that predates the review field is the same as required false', async () => {
+  test('a claim missing the review field cannot start preparation', async () => {
     const { bridge, prepare } = makeHarness();
-    await bridge.advance(nodeId, attempt());
-    expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
-    expect(actions()).not.toContain('mask-review');
+    await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('managed_owner_route_invalid');
+    expect(prepare).not.toHaveBeenCalled();
   });
 
   test('a cancel stops a stage A run an earlier process started before it removes the review set, and reports the cancel after that', async () => {
@@ -2328,7 +2372,7 @@ describe('mask review: the requester side of the worker', () => {
     expect(sent.filter(([, code]) => !sendable.has(code))).toEqual([]);
   });
 
-  test('a generic worker failure on the reviewed route is mask_review_failed, and on the route without review it keeps worker_failed', async () => {
+  test('a generic worker failure maps to mask_review_failed', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
       ? new Response(JSON.stringify(health()))
       : new Response(JSON.stringify({ detail: 'the worker stopped' }), { status: 500 })));
@@ -2336,19 +2380,6 @@ describe('mask review: the requester side of the worker', () => {
       const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
       await expect(prepare({ jobId, captureDirectory: '/apply', outputDirectory: '/out', fileIds: new Map(), review: { kind: 'apply' } }))
         .resolves.toMatchObject({ ok: false, code: 'mask_review_failed' });
-      await expect(prepare({ jobId, captureDirectory: '/set', outputDirectory: '/out', fileIds: new Map() }))
-        .resolves.toMatchObject({ ok: false, code: 'worker_failed' });
-    } finally { fetchMock.mockRestore(); }
-  });
-
-  test('the same worker codes on the route without review keep their names', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => (String(url).endsWith('/health')
-      ? new Response(JSON.stringify(health()))
-      : new Response(JSON.stringify({ detail: { code: 'prepared_dataset_invalid', message: 'm', details: {} } }), { status: 422 })));
-    try {
-      const prepare = workerPrepare({ workerUrl: 'http://worker', workerAuth: { issue: async () => 'token' } as never });
-      await expect(prepare({ jobId, captureDirectory: '/set', outputDirectory: '/out', fileIds: new Map() }))
-        .resolves.toMatchObject({ ok: false, code: 'prepared_dataset_invalid' });
     } finally { fetchMock.mockRestore(); }
   });
 
@@ -2512,8 +2543,6 @@ describe('mask review: the pure helpers', () => {
 });
 
 describe('mask review: provider codes on a reviewed attempt are reported as they are', () => {
-  // The codes from after the review (provider and delivery codes) pass through unchanged on a reviewed attempt, exactly as on an
-  // unreviewed one. The reviewed route maps only the worker's codes (reviewedRouteCode), and only the review's own reasons go to mask_review_failed.
   test('a provider loss that ends a reviewed attempt is reported as no_provider_completed, not as a review failure', async () => {
     const { bridge, api } = makeHarness();
     // Two earlier losses, one provider each: the third loss ends the attempt.

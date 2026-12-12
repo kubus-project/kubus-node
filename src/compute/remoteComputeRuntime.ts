@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { createReadStream, promises as fs } from 'node:fs';
 import stableStringify from 'json-stable-stringify';
 import path from 'node:path';
 import { KubusApiError, type KubusApiClient } from '../backend/kubusApiClient.js';
@@ -298,7 +298,7 @@ export class RemoteComputeRuntime {
       if (state.computeAuthorization) state.computeAuthorization.state = 'OK';
     });
     const settings = this.settings();
-    if (!settings.enabled || settings.paused) return { resumed: false };
+    if ((!settings.enabled || settings.paused) && !this.hasProviderWork()) return { resumed: false };
     this.consecutiveFailures = 0;
     this.backoff.success();
     this.start();
@@ -404,8 +404,11 @@ export class RemoteComputeRuntime {
     const parent = path.join(this.deps.config.localDataPath, 'private', 'remote-results');
     const target = path.join(parent, job.id);
     await fs.mkdir(parent, { recursive: true, mode: 0o700 });
-    const existing = await this.sealedResultRecord(target, binding);
+    const existing = await this.sealedResultRecord(target, commitment);
     if (existing) return existing;
+    if (job.state === 'COMPLETED') throw localError(409, 'provider_output_missing');
+    // Only the requester's job-specific staging tree is replaceable.
+    await fs.rm(target, { recursive: true, force: true });
     const staging = await fs.mkdtemp(path.join(parent, `${job.id}-`));
     try {
       const key = await this.deps.identity.encryptionPrivateKey();
@@ -431,16 +434,24 @@ export class RemoteComputeRuntime {
       try {
         await fs.rename(staging, target);
       } catch (error) {
-        if (!(await this.sealedResultRecord(target, binding))) throw error;
+        if (!(await this.sealedResultRecord(target, commitment))) throw error;
       }
       return result;
     } finally { await fs.rm(staging, { recursive: true, force: true }); }
   }
 
-  private async sealedResultRecord(directory: string, binding: string): Promise<Record<string, unknown> | null> {
+  private async sealedResultRecord(directory: string, commitment: PrivateOutputCommitment): Promise<Record<string, unknown> | null> {
     try {
       const record = JSON.parse(await fs.readFile(path.join(directory, 'verified.json'), 'utf8')) as Record<string, unknown>;
-      if (record.binding !== binding) throw localError(409, 'private_output_stage_conflict');
+      if (record.binding !== outputCommitmentDigest(commitment)) throw localError(409, 'private_output_stage_conflict');
+      for (const blob of commitment.blobs) {
+        const file = path.join(directory, blob.role === 'manifest' ? 'manifest.json' : blob.role);
+        const info = await fs.lstat(file);
+        if (!info.isFile() || info.size !== blob.plaintextBytes) return null;
+        const hash = crypto.createHash('sha256');
+        for await (const chunk of createReadStream(file)) hash.update(chunk);
+        if (hash.digest('hex') !== blob.plaintextSha256) return null;
+      }
       return record;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
@@ -463,9 +474,10 @@ export class RemoteComputeRuntime {
    * after its decrypted result is staged here, and the receipt commits to that exact output.
    */
   async signedAcknowledgement(job: RemoteComputeJob, accepted: boolean, reason?: string): Promise<{ payload: Record<string, unknown>; signature: string }> {
-    const privateOutputBinding = isPrivateOutput(job) && accepted ? outputCommitmentDigest(signedPrivateOutput(job)) : null;
-    if (privateOutputBinding && !(await this.sealedResultRecord(
-      path.join(this.deps.config.localDataPath, 'private', 'remote-results', job.id), privateOutputBinding,
+    const commitment = isPrivateOutput(job) && accepted ? signedPrivateOutput(job) : null;
+    const privateOutputBinding = commitment && outputCommitmentDigest(commitment);
+    if (commitment && !(await this.sealedResultRecord(
+      path.join(this.deps.config.localDataPath, 'private', 'remote-results', job.id), commitment,
     ))) throw localError(409, 'private_output_not_staged');
     const payload = { jobId: job.id, inputHash: job.inputHash, jobSpecHash: job.jobSpecHash, outputCids: job.outputCids, accepted, reason: reason || null, acknowledgedAt: new Date().toISOString(), protocolVersion: job.protocolVersion,
       ...(privateOutputBinding ? { privateOutputBinding } : {}),
@@ -532,14 +544,20 @@ export class RemoteComputeRuntime {
     await this.releaseRequesterInput(job); await this.updateRecord(job.id, 'requester', job.state); return job;
   }
 
+  private hasProviderWork(): boolean {
+    const state = this.deps.store.snapshot();
+    return Object.values(state.remoteJobs ?? {}).some(item => {
+      const record = item as RemoteRuntimeRecord;
+      const statement = state.providerCleanupAttestations?.[record.backendJobId];
+      return record.role === 'provider' && (!PROVIDER_TERMINAL_STATES.includes(record.state) ||
+        record.cleanup?.plaintext !== 'complete' || statement?.status !== 'accepted' || statement.payload.state !== 'complete');
+    });
+  }
+
   /** Returns the delay before the next poll: the normal interval on success, a growing backoff on failure. */
   private async pollProvider(): Promise<number> {
     const settings = this.settings();
-    const ownedPending = Object.values(this.deps.store.snapshot().remoteJobs || {}).some(item => {
-      const record = item as RemoteRuntimeRecord;
-      return record.role === 'provider' && record.cleanup && record.cleanup.plaintext !== 'complete';
-    });
-    if (this.polling || ((!settings.enabled || settings.paused) && !ownedPending)) return POLL_INTERVAL_MS;
+    if (this.polling || ((!settings.enabled || settings.paused) && !this.hasProviderWork())) return POLL_INTERVAL_MS;
     const nodeId = this.deps.store.snapshot().nodeId;
     if (!nodeId) return POLL_INTERVAL_MS;
     this.polling = true;
@@ -668,10 +686,7 @@ export class RemoteComputeRuntime {
       return;
     }
     const settingsAtDispatch = this.settings();
-    if ((!settingsAtDispatch.enabled || settingsAtDispatch.paused) && !existing?.localJobId) {
-      if (existing?.cleanup) await this.providerCleanup.request(job.id);
-      return;
-    }
+    if (job.state === 'MATCHED' && (!settingsAtDispatch.enabled || settingsAtDispatch.paused)) return;
     if (existing?.cleanup?.requested) {
       await this.providerCleanup.request(job.id);
       if (['ACCEPTED', 'INPUT_READY', 'RUNNING'].includes(job.state)) {
@@ -687,6 +702,7 @@ export class RemoteComputeRuntime {
       }
       await this.deps.gate.assertUsefulOperation('remote_compute_acceptance');
       const settings = this.settings();
+      if (!settings.enabled || settings.paused) return;
       const active = Object.values(this.deps.store.snapshot().remoteJobs || {}).filter((item) => {
         const record = item as RemoteRuntimeRecord;
         return record.role === 'provider' && PROVIDER_CAPACITY_STATES.includes(record.state);

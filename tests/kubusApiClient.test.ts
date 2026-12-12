@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
+import { requesterPass, KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
 import { BearerAuthProvider } from '../src/backend/operatorAuth.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -23,8 +23,10 @@ describe('KubusApiClient', () => {
     await client.readReconstructionChunk('attempt', 'file', 0, 'requester');
     await client.reconstructionCall('attempt', 'progress', {});
     await client.reconstructionCall('other', 'cleanup', {});
+    await requesterPass.run({ id: 'attempt', generation: 6, controller: new AbortController() },
+      () => client.reconstructionCall('attempt', 'progress', {}));
     expect(fetch.mock.calls.map(([, options]) => new Headers(options?.headers).get('X-Kubus-Claim-Generation')))
-      .toEqual([null, '7', '7', null]);
+      .toEqual([null, '7', '7', null, '6']);
   });
   it('constructs bearer requests and unwraps data', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ success: true, data: { ok: true } })));

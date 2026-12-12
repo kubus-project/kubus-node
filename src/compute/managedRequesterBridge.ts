@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import path from 'node:path';
-import { KubusApiError, type KubusApiClient } from '../backend/kubusApiClient.js';
+import { requesterPass, KubusApiError, type KubusApiClient } from '../backend/kubusApiClient.js';
 import type { ComputeCandidate, ManagedReconstruction, RemoteComputeJob } from '../backend/models.js';
 import type { CaptureRecord, CaptureStore } from '../captures/captureStore.js';
 import type { Logger } from '../logging/logger.js';
@@ -48,7 +48,7 @@ export interface ManagedRequesterDeps {
   api: Pick<KubusApiClient, 'claimReconstruction' | 'reconstructionRetention' | 'ackReconstructionRetention' | 'readReconstructionChunk' | 'reconstructionCall' | 'getReconstructionComputeJob' | 'appendReconstructionCandidate' | 'getMaskReview' | 'putMaskReviewImage'>;
   nodeId: () => string | undefined;
   dataRoot: string;
-  prepare: (input: { jobId: string; captureDirectory: string; outputDirectory: string; fileIds: Map<string, string>; review?: ReviewPrepare }) => Promise<PrepareOutcome>;
+  prepare: (input: { jobId: string; captureDirectory: string; outputDirectory: string; fileIds: Map<string, string>; review: ReviewPrepare }) => Promise<PrepareOutcome>;
   /** Stops a prepare run on the worker and waits until it has quiesced; used for a run an earlier process started and never saw end. */
   cancelPrepare: (jobId: string) => Promise<void>;
   captures: Pick<CaptureStore, 'registerRemote' | 'removeRemote'>;
@@ -77,6 +77,7 @@ export interface ProviderCleanupRecord {
   attempts: number;
   nextCheckAt?: string;
   since: string;
+  lastAnsweredAt?: string;
   /** What verifies the provider's statement later, taken from the job view while the job was this attempt's current one. */
   inputHash?: string;
   providerSigningPublicKey?: string;
@@ -172,7 +173,7 @@ interface LocalState {
 export const LIGHTWEIGHT_MAX_BYTES = 20 * 1024 * 1024;
 const ATTESTATION_RETRY_BASE_MS = 60_000;
 const ATTESTATION_RETRY_MAX_MS = 30 * 60_000;
-const ATTESTATION_GIVE_UP_MS = 48 * 60 * 60_000;
+const ATTESTATION_DAY_MS = 24 * 60 * 60_000;
 export const DEFAULT_LEASE_RENEW_MS = 4 * 60_000;
 const DEFAULT_ABANDONED_AFTER_MS = 6 * 60 * 60_000;
 /**
@@ -222,6 +223,9 @@ const MAX_SUPERSESSIONS_PER_PASS = 3;
 const ENDED_ATTEMPT_REFUSALS = new Set(['SPATIAL_RECONSTRUCTION_STATE_INVALID', 'SPATIAL_RECONSTRUCTION_NOT_FOUND']);
 const FENCED = new Set(['SPATIAL_CLAIM_SUPERSEDED', 'SPATIAL_OWNER_ROUTE_INVALID', 'SPATIAL_OWNER_ROUTE_MISMATCH',
   'SPATIAL_PROCESSING_PERMISSION_REQUIRED', 'COMPUTE_LEASE_EXPIRED', 'SPATIAL_RECONSTRUCTION_CANCEL_REQUESTED']);
+
+// All bridge instances sharing an attempt directory serialize publication here.
+const mutations = new Map<string, Promise<void>>();
 
 /** Windows scanners can briefly hold a handle on a just-written directory. */
 export async function renamePrepared(from: string, to: string, platform = process.platform): Promise<void> {
@@ -624,7 +628,7 @@ export class ManagedRequesterBridge {
     for (const id of purge) {
       if (!UUID.test(id)) continue;
       try {
-        const report = await this.purgeAttempt(id);
+        const report = await this.purgeAttempt(id, nodeId);
         if (report?.purge) reports.push(report);
         else if (report) await this.deliver(nodeId, [report]);
         else if (cleanupSequences?.[id] !== undefined) {
@@ -647,6 +651,7 @@ export class ManagedRequesterBridge {
 
   private async queueCleanup(id: string, state: CleanupOutcome, purge: boolean, pins = pinStatus(state)): Promise<CleanupReport> {
     const current = await this.readState(id);
+    if (current.cleanupReport) throw new Error('cleanup_sequence_unconfirmed');
     const sequence = (current.cleanupSequence ?? 0) + 1;
     const report = { id, sequence, state, pins, purge };
     await this.writeState(id, { ...current, cleanupSequence: sequence, cleanupReport: report, cleanupPins: pins,
@@ -673,14 +678,14 @@ export class ManagedRequesterBridge {
       const current = await this.readState(report.id, true);
       if (current.cleanupReport?.sequence !== report.sequence) continue;
       if (current.sourcesPurged && report.state === 'complete' && report.pins === 'removed') {
-        await fs.rm(this.root(report.id), { recursive: true, force: true });
+        await this.mutate(report.id, () => fs.rm(this.root(report.id), { recursive: true, force: true }));
       } else {
         await this.writeState(report.id, { ...current, cleanupReport: undefined });
       }
     }
   }
 
-  private async purgeAttempt(id: string): Promise<CleanupReport | undefined> {
+  private async purgeAttempt(id: string, nodeId: string): Promise<CleanupReport | undefined> {
     let state: LocalState;
     try { state = await this.readState(id, true); } catch (error) {
       if ((error as { code?: string })?.code !== 'reconstruction_state_unreadable') throw error;
@@ -692,6 +697,13 @@ export class ManagedRequesterBridge {
       return undefined;
     }
     if (state.cleanupReport?.purge) return state.cleanupReport;
+    if (state.cleanupReport) {
+      // Retention is independent of report delivery. Replaying a lost reply must
+      // never keep originals past expiry or advance the journal out of order.
+      await this.removeSources(id);
+      await this.deliver(nodeId, [state.cleanupReport]);
+      state = await this.readState(id);
+    }
     const outcome = await this.cleanupAttempt(id, state).catch(error => {
       this.deps.logger.warn({ code: 'managed_requester_purge_cleanup_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'attempt cleanup failed during purge');
       return 'failed' as CleanupOutcome;
@@ -708,7 +720,7 @@ export class ManagedRequesterBridge {
 
   /** Deletes the verified raw source copies of an attempt (the `set` directory); the record and everything else stay. */
   private async removeSources(id: string): Promise<void> {
-    await fs.rm(path.join(this.root(id), 'set'), { recursive: true, force: true });
+    await this.mutate(id, () => fs.rm(path.join(this.root(id), 'set'), { recursive: true, force: true }));
   }
 
   /**
@@ -720,7 +732,7 @@ export class ManagedRequesterBridge {
   private async stopInheritedRun(id: string): Promise<void> {
     const state = await this.readState(id);
     if (!state.prepareJobId) return;
-    await this.deps.cancelPrepare(state.prepareJobId);
+    await this.mutate(id, () => this.deps.cancelPrepare(state.prepareJobId!));
     const { prepareJobId: _stopped, ...rest } = await this.readState(id);
     await this.writeState(id, rest);
   }
@@ -755,7 +767,7 @@ export class ManagedRequesterBridge {
       ...(state.pendingInput ? [state.pendingInput.inputCid] : []), ...(state.encryptingOwner ? [state.encryptingOwner] : []),
     ]));
     for (const entry of entries) {
-      const released = await this.releaseEntry(entry);
+      const released = await this.mutate(id, () => this.releaseEntry(entry));
       if (released === 'released') await this.unlist(id, entry);
       else outcome = worse(outcome, released);
     }
@@ -952,13 +964,19 @@ export class ManagedRequesterBridge {
   }
 
   async advance(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
+    if (attempt.maskReview?.required !== true) throw new Error('managed_owner_route_invalid');
+    const pass = { id: attempt.id, generation: attempt.claimGeneration ?? 1, controller: new AbortController() };
+    return requesterPass.run(pass, () => this.advanceClaim(nodeId, attempt));
+  }
+
+  private async advanceClaim(nodeId: string, attempt: ManagedReconstruction): Promise<void> {
     let stampOnExit = false;
     try {
       // Only a first claim can initialize the inventory. Losing the first
       // response is indistinguishable from losing a later journal.
       await this.stamp(attempt.id, attempt.claimGeneration ?? 1);
       stampOnExit = true;
-      await this.reopen(attempt.id);
+      await this.reopen(attempt.id, nodeId);
       // A cancel the artist asked for is carried out first, even when the review reads `closed`: the backend shows `closed` from the
       // moment a cancel is requested, and an attempt released without its `cancelled` report would
       // stay cancel-requested on the backend.
@@ -985,7 +1003,7 @@ export class ManagedRequesterBridge {
       const localCode = (error as { code?: unknown })?.code;
       const code = bridgeCode(error) ?? (typeof localCode === 'string' ? localCode : '');
       // The artist cancelled between two calls: the next claim carries the request and this pass ends.
-      if (FENCED.has(code)) { stampOnExit = false; return; }
+      if (requesterPass.getStore()?.controller.signal.aborted || FENCED.has(code)) { stampOnExit = false; return; }
       // Old worker review sets may contain unblurred files. Keep them private for an owner-authorized cleanup, and do not
       // run stage A again, post their manifest, or fail through a cleanup path that would silently remove the files.
       if (REVIEW_QUARANTINE_CODES.has(code)) {
@@ -1006,7 +1024,7 @@ export class ManagedRequesterBridge {
       // it holds. Rethrowing would fail every pass until the lease lapsed, with the review data still on
       // this Node. The attempt is reported as failed and no provider is asked for it; a report the backend refuses is sent again
       // by the next pass (see failReviewed).
-      if (attempt.maskReview?.required === true && isReviewTerminal(error)) {
+      if (isReviewTerminal(error)) {
         const captureId = (await this.readState(attempt.id)).captureId;
         // The reason is logged, and the report carries only a code the review names (reportedReviewCode).
         const reason = (error as { code?: string }).code ?? 'mask_review_failed';
@@ -1020,21 +1038,41 @@ export class ManagedRequesterBridge {
       // A reviewed pass can run for hours (stage A solves poses). The sweep runs before the next claim, so it must read when this
       // pass ended, not when it began, or a review set made just now would look abandoned. stamp() is throttled, so a short
       // pass that is still in the window writes nothing.
-      if (stampOnExit && attempt.maskReview?.required === true) await this.stamp(attempt.id).catch(() => undefined);
+      if (stampOnExit) await this.stamp(attempt.id).catch(() => undefined);
     }
   }
 
   /** Remembers that this Node is working on the attempt, so one it stops advancing can be told from a live one. */
-  private async stamp(id: string, generation?: number): Promise<void> {
-    const state = await this.readState(id, generation !== 1);
-    if (generation !== undefined && generation !== state.claimGeneration) {
-      if ((state.claimGeneration ?? 0) > generation) {
-        throw Object.assign(new Error('stale requester generation'), { code: 'SPATIAL_CLAIM_SUPERSEDED' });
+  private async mutate<T>(id: string, change: () => Promise<T>, claim = false): Promise<T> {
+    const key = this.root(id);
+    const previous = mutations.get(key) ?? Promise.resolve();
+    const task = previous.then(async () => {
+      const pass = requesterPass.getStore();
+      if (pass) {
+        pass.controller.signal.throwIfAborted();
+        const state = await this.readState(id, !claim || pass.generation !== 1);
+        const generation = state.claimGeneration ?? 0;
+        if (pass.id !== id || (claim ? generation > pass.generation : generation !== pass.generation)) {
+          const stale = Object.assign(new Error('stale requester generation'), { code: 'SPATIAL_CLAIM_SUPERSEDED' });
+          pass.controller.abort(stale);
+          throw stale;
+        }
+        pass.controller.signal.throwIfAborted();
       }
-      return this.writeState(id, { ...state, claimGeneration: generation, lastAdvancedAt: new Date().toISOString() });
-    }
-    if (state.lastAdvancedAt && Date.now() - Date.parse(state.lastAdvancedAt) < STAMP_EVERY_MS) return;
-    await this.writeState(id, { ...state, lastAdvancedAt: new Date().toISOString() });
+      return change();
+    });
+    const tail = task.then(() => undefined, () => undefined);
+    mutations.set(key, tail);
+    try { return await task; } finally { if (mutations.get(key) === tail) mutations.delete(key); }
+  }
+
+  private async stamp(id: string, generation?: number): Promise<void> {
+    await this.mutate(id, async () => {
+      const state = await this.readState(id, generation !== 1);
+      if ((!generation || generation === state.claimGeneration) && state.lastAdvancedAt &&
+          Date.now() - Date.parse(state.lastAdvancedAt) < STAMP_EVERY_MS) return;
+      await this.publishState(id, { ...state, ...(generation ? { claimGeneration: generation } : {}), lastAdvancedAt: new Date().toISOString() });
+    }, generation !== undefined);
   }
 
   /**
@@ -1042,10 +1080,14 @@ export class ManagedRequesterBridge {
    * not describe it any more. The record is reopened: the sweep then treats the attempt as unfinished, and a review set it holds is
    * not kept for ever behind a `complete` that no longer applies.
    */
-  private async reopen(id: string): Promise<void> {
-    const state = await this.readState(id);
+  private async reopen(id: string, nodeId: string): Promise<void> {
+    let state = await this.readState(id);
+    if (state.cleanupReport) {
+      await this.deliver(nodeId, [state.cleanupReport]);
+      state = await this.readState(id);
+    }
     if (state.requesterCleanup === undefined) return;
-    const { requesterCleanup: _earlier, cleanupReport: _superseded, ...rest } = state;
+    const { requesterCleanup: _earlier, ...rest } = state;
     await this.writeState(id, rest);
   }
 
@@ -1072,6 +1114,10 @@ export class ManagedRequesterBridge {
   }
 
   private async writeState(id: string, state: LocalState): Promise<void> {
+    return this.mutate(id, () => this.publishState(id, state));
+  }
+
+  private async publishState(id: string, state: LocalState): Promise<void> {
     await fs.mkdir(this.root(id), { recursive: true, mode: 0o700 });
     // Written next to the record and renamed over it, so a crash never leaves half a record behind.
     const target = path.join(this.root(id), 'state.json');
@@ -1094,23 +1140,23 @@ export class ManagedRequesterBridge {
       const relative = `${folder}/${file.id}.${EXTENSIONS[file.format]}`;
       const target = path.join(set, relative);
       fileIds.set(relative, file.id);
-      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await this.mutate(attempt.id, () => fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 }));
       const existing = await sha256File(target).catch(() => null);
       if (existing?.sha256 === file.sha256 && existing.size === file.sizeBytes) continue;
       const partial = `${target}.partial`;
-      await fs.rm(partial, { force: true });
+      await this.mutate(attempt.id, () => fs.rm(partial, { force: true }));
       const hash = crypto.createHash('sha256');
       for (let offset = 0; offset < file.sizeBytes; offset += attempt.chunkSizeBytes) {
         const bytes = await this.deps.api.readReconstructionChunk(attempt.id, file.id, offset, nodeId);
         if (bytes.length !== Math.min(attempt.chunkSizeBytes, file.sizeBytes - offset)) throw Object.assign(new Error('source_chunk_size_mismatch'), { code: 'source_chunk_size_mismatch' });
         hash.update(bytes);
-        await fs.appendFile(partial, bytes, { mode: 0o600 });
+        await this.mutate(attempt.id, () => fs.appendFile(partial, bytes, { mode: 0o600 }));
       }
       if (hash.digest('hex') !== file.sha256) {
-        await fs.rm(partial, { force: true });
+        await this.mutate(attempt.id, () => fs.rm(partial, { force: true }));
         throw Object.assign(new Error('source_digest_mismatch'), { code: 'source_digest_mismatch' });
       }
-      await renamePrepared(partial, target);
+      await this.mutate(attempt.id, () => renamePrepared(partial, target));
     }
     return { set, fileIds };
   }
@@ -1118,31 +1164,45 @@ export class ManagedRequesterBridge {
   /**
    * Keeps the attempt's lease while a long step runs. The worker can take over an hour to pose a set, and the backend
    * fails an attempt whose lease lapses, so the step reports progress on an interval for as long as it runs. A report
-   * that fails is logged, never fatal; one that carries a cancel sets it on the attempt for the caller to act on.
+   * that loses authority stops the worker. Transient errors are logged and retried.
    *
    * Every renewal also writes the heartbeat (see beat). The record cannot carry it: the step writes the record while it
    * runs, and the sweep would otherwise read the pass's start as the last sign of life of a pass that runs for hours.
    */
-  private async withLease<T>(nodeId: string, attempt: ManagedReconstruction, stage: string, work: () => Promise<T>): Promise<T> {
-    let fenced: unknown;
+  private async withLease<T>(nodeId: string, attempt: ManagedReconstruction, stage: string, work: () => Promise<T>, workerId?: string): Promise<T> {
+    const controller = requesterPass.getStore()!.controller;
+    const { signal } = controller;
     let busy = false;
     let beating: Promise<void> = Promise.resolve();
     let renewing: Promise<unknown> = Promise.resolve();
     const timer = setInterval(() => {
       // Beats queue up in order, and a report that is still waiting for the backend does not hold them back.
-      if (fenced) return;
+      if (signal.aborted) return;
       beating = beating.then(() => this.beat(attempt.id));
       if (busy) return;
       busy = true;
       renewing = this.progress(nodeId, attempt, 'preparing', stage)
         .catch(error => {
-          if (FENCED.has(bridgeCode(error) ?? '')) fenced = error;
+          if (FENCED.has(bridgeCode(error) ?? '') || (error instanceof KubusApiError &&
+              error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status))) {
+            controller.abort(error);
+          }
           this.deps.logger.warn({ code: 'managed_requester_lease_renewal_failed', error: String((error as Error)?.message || error) }, 'lease renewal failed');
         })
         .finally(() => { busy = false; });
     }, this.deps.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS);
     timer.unref();
-    const result = await Promise.resolve().then(work).then(value => ({ value }), error => ({ error })).finally(async () => {
+    // Even a transport that ignores AbortSignal cannot keep the pass alive.
+    // Its continuation keeps the aborted context and cannot publish anything.
+    let stop!: () => void;
+    const stopped = new Promise<never>((_, reject) => {
+      stop = () => reject(signal.reason);
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop, { once: true });
+    });
+    const running = Promise.resolve().then(() => { signal.throwIfAborted(); return work(); });
+    const result = await Promise.race([running, stopped]).then(value => ({ value }), error => ({ error })).finally(async () => {
+      signal.removeEventListener('abort', stop);
       clearInterval(timer);
       // A renewal still in flight is finished before the step returns, as a beat is. It reports this step's stage, and a report that
       // reached the backend after the step had moved on would put that stage back (after `ready`, the stage the backend holds is
@@ -1152,7 +1212,8 @@ export class ManagedRequesterBridge {
       // the caller has started to remove it.
       await beating;
     });
-    if (fenced) throw fenced;
+    if (signal.aborted && workerId) await this.deps.cancelPrepare(workerId).catch(() => undefined);
+    signal.throwIfAborted();
     if ('error' in result) throw result.error;
     return result.value;
   }
@@ -1163,7 +1224,7 @@ export class ManagedRequesterBridge {
    */
   private async beat(id: string): Promise<void> {
     try {
-      await fs.writeFile(path.join(this.root(id), HEARTBEAT), new Date().toISOString(), { mode: 0o600 });
+      await this.mutate(id, () => fs.writeFile(path.join(this.root(id), HEARTBEAT), new Date().toISOString(), { mode: 0o600 }));
     } catch {
       // The older heartbeat (or none) stands; the next renewal tries again.
     }
@@ -1256,11 +1317,11 @@ export class ManagedRequesterBridge {
 
   /** Returns true when a prepared capture is registered and ready to send. */
   private async prepare(nodeId: string, attempt: ManagedReconstruction): Promise<boolean> {
-    let state = await this.readState(attempt.id);
+    const state = await this.readState(attempt.id);
     if (state.captureId) {
       // A capture of a reviewed attempt is reported as applied before anything may match it: a restart that finds the
       // capture but not the acknowledgement comes here first.
-      if (attempt.maskReview?.required === true) await this.recordApplied(nodeId, attempt, state);
+      await this.recordApplied(nodeId, attempt, state);
       return true;
     }
     if (state.reviewFailure) {
@@ -1273,52 +1334,8 @@ export class ManagedRequesterBridge {
       // A run an earlier process started and never saw end may still be writing into the work directory: it is stopped
       // (and waited for) before the directory is touched. When the worker cannot be asked, the pass fails and is retried.
       await this.stopInheritedRun(attempt.id);
-      state = await this.readState(attempt.id);
     }
-    // An attempt the backend reviews takes the reviewed route: its set goes to the backend, and nothing is kept until the
-    // artist's decisions are applied (see prepareReviewed). The route without review is unchanged.
-    if (attempt.maskReview?.required === true) return this.prepareReviewed(nodeId, attempt);
-    // The plain route starts a worker run, so it waits while another attempt's run is recorded: nothing is reported for it on this
-    // pass, and the claim returns it again (see otherRunRecorded).
-    if (await this.otherRunRecorded(attempt.id)) return false;
-    // A review this Node still holds for the attempt was collected while the review was required, and the review has been switched
-    // off since. The plain route does not use it: its reviewed dataset and local record go first, as a
-    // purge would remove them, so nothing unmasked outlives the route that made it.
-    if (state.maskReview !== undefined || await this.holdsUnappliedReview(attempt.id, state)) {
-      await this.dropReviewHold(attempt.id);
-      state = await this.readState(attempt.id);
-    }
-    await this.progress(nodeId, attempt, 'preparing', 'downloading_sources');
-    const { set, fileIds } = await this.withLease(nodeId, attempt, 'downloading_sources', () => this.download(nodeId, attempt));
-    await this.progress(nodeId, attempt, 'preparing', 'solving_poses');
-    const work = path.join(this.root(attempt.id), `prepare-${attempt.attempt}`);
-    await fs.rm(work, { recursive: true, force: true });
-    await fs.mkdir(work, { recursive: true, mode: 0o700 });
-    // Each run has its own worker job id: the worker refuses a second run of an id that is still active, and a run that
-    // outlived its Node is found again through this record.
-    const prepareJobId = crypto.randomUUID();
-    await this.writeState(attempt.id, { ...state, prepareJobId });
-    const outcome = await this.withLease(nodeId, attempt, 'solving_poses', () => this.deps.prepare({ jobId: prepareJobId, captureDirectory: set, outputDirectory: work, fileIds }));
-    // An answer, whichever it is: nothing is left running under this id.
-    const { prepareJobId: _answered, ...answered } = await this.readState(attempt.id);
-    await this.writeState(attempt.id, answered);
-    state = answered;
-    if (!outcome.ok) {
-      await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code: outcome.code, feedback: this.feedback(outcome.inputs, outcome.details) });
-      await this.finish(nodeId, attempt, state.captureId);
-      return false;
-    }
-    // Nothing leaves this Node with an image the face masker flagged for a human look, or that nobody checked.
-    const gate = await this.faceGate(outcome.datasetDirectory);
-    if (gate.kind !== 'clean') {
-      this.deps.logger.warn({ code: gate.kind === 'flagged' ? 'managed_requester_face_review_required' : 'managed_requester_face_masking_unverified', reconstructionId: attempt.id }, 'prepared dataset is not sent');
-      const details = { submittedViews: outcome.sfm.submittedViews, usableViews: outcome.sfm.registeredViews };
-      await this.failPrepared(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(outcome.inputs) : outcome.inputs, details, state.captureId);
-      return false;
-    }
-    await this.storeCapture(attempt, outcome.datasetDirectory, work, state);
-    await this.progress(nodeId, attempt, 'preparing', 'prepared', this.feedback(outcome.inputs, { usableViews: outcome.sfm.registeredViews, submittedViews: outcome.sfm.submittedViews }));
-    return true;
+    return this.prepareReviewed(nodeId, attempt);
   }
 
   /**
@@ -1328,14 +1345,18 @@ export class ManagedRequesterBridge {
   private async storeCapture(attempt: ManagedReconstruction, datasetDirectory: string, work: string, state: LocalState): Promise<void> {
     // The capture that leaves this Node: capture.json and the masked dataset, nothing else.
     const captureDirectory = path.join(this.root(attempt.id), 'capture');
-    await fs.rm(captureDirectory, { recursive: true, force: true });
-    await fs.mkdir(captureDirectory, { recursive: true, mode: 0o700 });
-    await renamePrepared(datasetDirectory, path.join(captureDirectory, 'dataset'));
-    await fs.rm(work, { recursive: true, force: true });
+    await this.mutate(attempt.id, async () => {
+      await fs.rm(captureDirectory, { recursive: true, force: true });
+      await fs.mkdir(captureDirectory, { recursive: true, mode: 0o700 });
+      await renamePrepared(datasetDirectory, path.join(captureDirectory, 'dataset'));
+      await fs.rm(work, { recursive: true, force: true });
+    });
     const files = await this.listFiles(captureDirectory);
-    await fs.writeFile(path.join(captureDirectory, 'capture.json'), JSON.stringify({
-      schema: 'kubus.capture/1', artworkId: attempt.artworkId, capturedAt: new Date().toISOString(), files: files.map(file => ({ path: file })),
-    }), { mode: 0o600 });
+    await this.mutate(attempt.id, async () => {
+      await fs.writeFile(path.join(captureDirectory, 'capture.json'), JSON.stringify({
+        schema: 'kubus.capture/1', artworkId: attempt.artworkId, capturedAt: new Date().toISOString(), files: files.map(file => ({ path: file })),
+      }), { mode: 0o600 });
+    });
     const captureId = `managed-${attempt.id}`;
     let sizeBytes = 0;
     for (const file of files) sizeBytes += (await fs.stat(path.join(captureDirectory, file))).size;
@@ -1343,7 +1364,7 @@ export class ManagedRequesterBridge {
       id: captureId, schema: 'kubus.capture/1', state: 'stored', private: true, artworkId: attempt.artworkId, kind: 'prepared',
       capturedAt: new Date().toISOString(), createdAt: new Date().toISOString(), sizeBytes, fileCount: files.length + 1, directory: captureDirectory,
     } as CaptureRecord;
-    await this.deps.captures.registerRemote(record);
+    await this.mutate(attempt.id, () => this.deps.captures.registerRemote(record));
     await this.writeState(attempt.id, { ...state, captureId, inputBytes: sizeBytes });
   }
 
@@ -1564,8 +1585,10 @@ export class ManagedRequesterBridge {
     const { set, fileIds } = await this.withLease(nodeId, attempt, 'downloading_sources', () => this.download(nodeId, attempt));
     await this.progress(nodeId, attempt, 'preparing', 'solving_poses');
     const work = path.join(this.root(id), `prepare-${attempt.attempt}`);
-    await fs.rm(work, { recursive: true, force: true });
-    await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    await this.mutate(id, async () => {
+      await fs.rm(work, { recursive: true, force: true });
+      await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    });
     const outcome = await this.runPrepare(nodeId, attempt, 'solving_poses', jobId => this.deps.prepare({ jobId, captureDirectory: set, outputDirectory: work, fileIds, review: { kind: 'collect' } }));
     if (!outcome.ok) {
       await this.failReviewed(nodeId, attempt, outcome.code, outcome.inputs, outcome.details);
@@ -1609,14 +1632,16 @@ export class ManagedRequesterBridge {
       return null;
     }
     const base = this.root(id);
-    await fs.rm(path.join(base, 'review'), { recursive: true, force: true });
-    await fs.rm(path.join(base, 'stage-a'), { recursive: true, force: true });
-    await fs.mkdir(path.join(base, 'stage-a'), { recursive: true, mode: 0o700 });
-    await renamePrepared(reviewDirectory, path.join(base, 'review'));
-    await renamePrepared(outcome.datasetDirectory, path.join(base, 'stage-a', 'dataset'));
-    await fs.rm(work, { recursive: true, force: true });
+    await this.mutate(id, async () => {
+      await fs.rm(path.join(base, 'review'), { recursive: true, force: true });
+      await fs.rm(path.join(base, 'stage-a'), { recursive: true, force: true });
+      await fs.mkdir(path.join(base, 'stage-a'), { recursive: true, mode: 0o700 });
+      await renamePrepared(reviewDirectory, path.join(base, 'review'));
+      await renamePrepared(outcome.datasetDirectory, path.join(base, 'stage-a', 'dataset'));
+      await fs.rm(work, { recursive: true, force: true });
+    });
     for (const tree of ['review', 'stage-a']) {
-      if (!(await restrictTree(path.join(base, tree)))) this.warnPrivateModes(path.join(base, tree));
+      if (!(await this.mutate(id, () => restrictTree(path.join(base, tree))))) this.warnPrivateModes(path.join(base, tree));
     }
     const missing = await this.missingReviewFiles(base, manifest);
     if (missing.length) {
@@ -1749,14 +1774,18 @@ export class ManagedRequesterBridge {
     const base = this.root(id);
     // Stage B's input is assembled fresh every time from links to stage A's dataset and the review set.
     const input = path.join(base, 'stage-b');
-    await fs.rm(input, { recursive: true, force: true });
-    await fs.mkdir(input, { recursive: true, mode: 0o700 });
-    await linkTree(path.join(base, 'stage-a', 'dataset'), path.join(input, 'dataset'));
-    await linkTree(path.join(base, 'review'), path.join(input, 'review'));
-    await fs.writeFile(path.join(input, 'apply.json'), JSON.stringify(applyDocument(decisionsSha256, images as Record<string, unknown>)), { mode: 0o600 });
+    await this.mutate(id, async () => {
+      await fs.rm(input, { recursive: true, force: true });
+      await fs.mkdir(input, { recursive: true, mode: 0o700 });
+      await linkTree(path.join(base, 'stage-a', 'dataset'), path.join(input, 'dataset'));
+      await linkTree(path.join(base, 'review'), path.join(input, 'review'));
+      await fs.writeFile(path.join(input, 'apply.json'), JSON.stringify(applyDocument(decisionsSha256, images as Record<string, unknown>)), { mode: 0o600 });
+    });
     const work = path.join(base, `apply-${attempt.attempt}`);
-    await fs.rm(work, { recursive: true, force: true });
-    await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    await this.mutate(id, async () => {
+      await fs.rm(work, { recursive: true, force: true });
+      await fs.mkdir(work, { recursive: true, mode: 0o700 });
+    });
     const outcome = await this.runPrepare(nodeId, attempt, 'applying_mask_review', jobId => this.deps.prepare({ jobId, captureDirectory: input, outputDirectory: work, fileIds: this.fileIdsOf(attempt), review: { kind: 'apply' } }));
     // A cancel that arrived while stage B ran is left to the next pass, which cancels the attempt and removes this run's output
     // with the rest: nothing is kept, reported as applied or failed for an attempt the artist has cancelled. Stage A checks alike.
@@ -1825,20 +1854,12 @@ export class ManagedRequesterBridge {
    */
   private async removeReview(id: string): Promise<void> {
     const base = this.root(id);
-    for (const entry of ['review', 'stage-a', 'stage-b']) await fs.rm(path.join(base, entry), { recursive: true, force: true });
-    for (const entry of await fs.readdir(base).catch(() => [] as string[])) {
-      if (/^(apply|prepare)-[0-9]+$/.test(entry)) await fs.rm(path.join(base, entry), { recursive: true, force: true });
-    }
-  }
-
-  /**
-   * Gives up what this Node holds for an attempt's review, and the local record of it: the files (removeReview) and the `maskReview`
-   * entry, as purgeWork leaves them. Used when the attempt goes on without its review.
-   */
-  private async dropReviewHold(id: string): Promise<void> {
-    await this.removeReview(id);
-    const { maskReview: _maskReview, ...rest } = await this.readState(id);
-    await this.writeState(id, rest);
+    await this.mutate(id, async () => {
+      for (const entry of ['review', 'stage-a', 'stage-b']) await fs.rm(path.join(base, entry), { recursive: true, force: true });
+      for (const entry of await fs.readdir(base).catch(() => [] as string[])) {
+        if (/^(apply|prepare)-[0-9]+$/.test(entry)) await fs.rm(path.join(base, entry), { recursive: true, force: true });
+      }
+    });
   }
 
   /**
@@ -1866,7 +1887,7 @@ export class ManagedRequesterBridge {
   private async runPrepare(nodeId: string, attempt: ManagedReconstruction, stage: string, run: (jobId: string) => Promise<PrepareOutcome>): Promise<PrepareOutcome> {
     const jobId = crypto.randomUUID();
     await this.writeState(attempt.id, { ...(await this.readState(attempt.id)), prepareJobId: jobId });
-    const outcome = await this.withLease(nodeId, attempt, stage, () => run(jobId));
+    const outcome = await this.withLease(nodeId, attempt, stage, () => run(jobId), jobId);
     const { prepareJobId: _answered, ...answered } = await this.readState(attempt.id);
     await this.writeState(attempt.id, answered);
     return outcome;
@@ -1926,7 +1947,7 @@ export class ManagedRequesterBridge {
     // A reviewed attempt is matched only once its decisions are applied here, which records the capture as applied. A
     // capture without that record was kept before the review was required: it may not be sent, and it is not re-prepared
     // (the backend is already past preparing), so the attempt fails.
-    if (attempt.maskReview?.required === true && state.maskReview?.state !== 'applied') {
+    if (state.maskReview?.state !== 'applied') {
       throw Object.assign(new Error('mask_review_capture_unreviewed'), { code: 'mask_review_capture_unreviewed' });
     }
     // A prepared capture kept from before the gate existed (or one that changed on disk) is checked again before any
@@ -1940,7 +1961,7 @@ export class ManagedRequesterBridge {
     }
     const route = attempt.ownerRoute;
     if (!route || route.artworkId !== attempt.artworkId || route.requesterNodeId !== nodeId ||
-        !UUID.test(route.providerNodeId) || route.providerNodeId === nodeId || attempt.maskReview?.required === false) {
+        !UUID.test(route.providerNodeId) || route.providerNodeId === nodeId) {
       throw new Error('managed_owner_route_invalid');
     }
     if (state.outdatedProviders?.includes(route.providerNodeId) ||
@@ -2056,7 +2077,7 @@ export class ManagedRequesterBridge {
     // cannot leave a pin nothing names: the next pass releases it by owner.
     const pinOwner = `requester-input:${crypto.randomUUID()}`;
     await this.writeState(id, { ...(await this.readState(id)), encryptingOwner: pinOwner });
-    const made = await this.deps.transport.encryptCapture(state.captureId!, provider.nodeId, provider.encryptionPublicKey, { pinOwner });
+    const made = await this.mutate(id, () => this.deps.transport.encryptCapture(state.captureId!, provider.nodeId, provider.encryptionPublicKey, { pinOwner }));
     const input: PendingJobInput = {
       captureId: state.captureId!, providerNodeId: provider.nodeId, providerEncryptionPublicKey: provider.encryptionPublicKey,
       inputCid: made.inputCid, inputBytes: made.inputBytes, inputHash: made.inputHash, inputKeyEnvelope: made.inputKeyEnvelope, jobSpec: made.jobSpec,
@@ -2116,7 +2137,7 @@ export class ManagedRequesterBridge {
 
   /** Releases one listed entry; one that is not released stays listed for the next try. */
   private async releaseListed(id: string, entry: string): Promise<'released' | 'pending' | 'failed'> {
-    const released = await this.releaseEntry(entry);
+    const released = await this.mutate(id, () => this.releaseEntry(entry));
     if (released === 'released') await this.unlist(id, entry);
     return released;
   }
@@ -2159,7 +2180,7 @@ export class ManagedRequesterBridge {
         const target = path.join(parent, name);
         const info = await fs.lstat(target);
         if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('invalid_result_directory');
-        await fs.rm(target, { recursive: true, force: true });
+        await this.mutate(id, () => fs.rm(target, { recursive: true, force: true }));
       }
 
     }
@@ -2206,7 +2227,7 @@ export class ManagedRequesterBridge {
       let reason: string | undefined;
       try {
         await this.noteStaged(attempt.id, job.id);
-        await this.deps.remote.stagePrivateOutput(job);
+        await this.mutate(attempt.id, () => this.deps.remote.stagePrivateOutput(job));
         // The commitment is signed and verified by the staging above; only now is its shape read.
         const shape = this.outputShape(job);
         if (shape.kind === 'legacy') { accepted = false; reason = 'provider_output_outdated'; }
@@ -2266,7 +2287,7 @@ export class ManagedRequesterBridge {
   }
 
   private async providerLost(nodeId: string, attempt: ManagedReconstruction, job: RemoteComputeJob): Promise<void> {
-    const released = await this.deps.remote.releaseInput(job).catch(() => ({ released: false }));
+    const released = await this.mutate(attempt.id, () => this.deps.remote.releaseInput(job).catch(() => ({ released: false })));
     // Pin release switched off: the pin stays, so it is listed and retried instead of being forgotten.
     if (!released?.released) await this.list(attempt.id, job.inputCid);
     const state = await this.readState(attempt.id);
@@ -2299,11 +2320,22 @@ export class ManagedRequesterBridge {
   /**
    * Uploads the provider-signed full variant, and the lightweight one when there is one, as the artist's new private
    * candidate. Each file resumes at the server's own `receivedBytes`. Local files and the provider's input are released,
-   * and requester cleanup is reported, only once the server says the attempt is `ready`.
+   * and requester cleanup is reported, after a terminal import answer.
    */
   private async importCandidate(nodeId: string, attempt: ManagedReconstruction, job: RemoteComputeJob): Promise<void> {
+    try {
+      await this.importStaged(nodeId, attempt, job);
+    } catch (error) {
+      const { code, path: file } = error as NodeJS.ErrnoException;
+      if (code !== 'provider_output_missing' && !(code === 'ENOENT' && file &&
+          path.dirname(file) === path.join(this.deps.dataRoot, 'private', 'remote-results', job.id))) throw error;
+      await this.failImport(nodeId, attempt, job, 'provider_output_missing');
+    }
+  }
+
+  private async importStaged(nodeId: string, attempt: ManagedReconstruction, job: RemoteComputeJob): Promise<void> {
     await this.noteStaged(attempt.id, job.id);
-    const staged = await this.deps.remote.stagePrivateOutput(job);
+    const staged = await this.mutate(attempt.id, () => this.deps.remote.stagePrivateOutput(job));
     const shape = this.outputShape(job);
     // Never import what this requester did not acknowledge as accepted, nor a raw archive from a legacy provider.
     if (shape.kind === 'legacy') return this.failImport(nodeId, attempt, job, 'provider_output_outdated');
@@ -2316,12 +2348,21 @@ export class ManagedRequesterBridge {
       return this.failImport(nodeId, attempt, job, 'provider_output_unverified');
     }
     const fullFile = path.join(staged.directory, 'spatial_mobile');
-    const full = await sha256File(fullFile);
+    const measure = async (file: string, role: string) => {
+      const measured = await sha256File(file);
+      const commitment = (job.providerReceipt!.payload as { privateOutput: PrivateOutputCommitment }).privateOutput;
+      const blob = commitment.blobs.find(item => item.role === role);
+      if (blob?.plaintextSha256 !== measured.sha256 || blob.plaintextBytes !== measured.size) {
+        throw Object.assign(new Error('provider_output_missing'), { code: 'provider_output_missing' });
+      }
+      return measured;
+    };
+    const full = await measure(fullFile, 'spatial_mobile');
     let lightFile: string | undefined;
     let light: { sha256: string; size: number } | undefined;
     if (shape.lightweight) {
       lightFile = path.join(staged.directory, 'spatial_preview');
-      light = await sha256File(lightFile);
+      light = await measure(lightFile, 'spatial_preview');
       if (light.size > LIGHTWEIGHT_MAX_BYTES) return this.failImport(nodeId, attempt, job, 'provider_output_invalid');
       if (light.size >= full.size) { lightFile = undefined; light = undefined; }
     }
@@ -2331,10 +2372,12 @@ export class ManagedRequesterBridge {
     });
     let reconstruction = created.reconstruction;
     reconstruction = await this.upload(nodeId, attempt, fullFile, full.size, created.candidate, undefined) ?? reconstruction;
-    if (lightFile && light) {
+    if (lightFile && light && reconstruction?.state === 'importing') {
       reconstruction = await this.upload(nodeId, attempt, lightFile, light.size, created.candidate.lightweight ?? { state: 'uploading', receivedBytes: 0 }, 'lightweight') ?? reconstruction;
     }
-    if (reconstruction?.state !== 'ready') {
+    if (reconstruction?.state === 'failed') {
+      this.deps.logger.warn({ code: reconstruction.problemCode, jobId: job.id }, 'candidate import ended');
+    } else if (reconstruction?.state !== 'ready') {
       // Not ready yet (a file is incomplete or the server has not finished): nothing is released; the next pass resumes.
       throw Object.assign(new Error('candidate_not_ready'), { code: 'candidate_not_ready' });
     }
@@ -2353,11 +2396,14 @@ export class ManagedRequesterBridge {
       while (!finished && received < size) {
         const length = Math.min(attempt.chunkSizeBytes, size - received);
         const buffer = Buffer.alloc(length);
-        await handle.read(buffer, 0, length, received);
+        if ((await handle.read(buffer, 0, length, received)).bytesRead !== length) {
+          throw Object.assign(new Error('provider_output_missing'), { code: 'provider_output_missing' });
+        }
         const result = await this.deps.api.appendReconstructionCandidate(attempt.id, received, buffer, nodeId, variant);
         last = result.reconstruction;
+        if (last.state === 'failed' || last.state === 'ready') return last;
         // The backend answers every chunk with the full draft at the top level and the companion under `lightweight`.
-        const progress = variant === 'lightweight' ? result.candidate.lightweight : result.candidate;
+        const progress = variant === 'lightweight' ? result.candidate?.lightweight : result.candidate;
         if (!progress) throw Object.assign(new Error('candidate_progress_unreadable'), { code: 'candidate_progress_unreadable' });
         const next = progress.receivedBytes;
         // The server's count decides where the next chunk starts; a count that did not advance would loop forever.
@@ -2439,7 +2485,7 @@ export class ManagedRequesterBridge {
     }
     if (job) {
       try {
-        const released = await this.deps.remote.releaseInput(job);
+        const released = await this.mutate(id, () => this.deps.remote.releaseInput(job));
         if (!released?.released) {
           outcome = worse(outcome, released?.reason === 'pin_release_activation_required' ? 'pending' : 'failed');
           await this.list(id, job.inputCid);
@@ -2484,13 +2530,15 @@ export class ManagedRequesterBridge {
   }
 
   /** Verifies the statement on a terminal job view against the provider's pinned key and records it; never trusts an unverified one. */
-  private async recordAttestation(id: string, job: RemoteComputeJob): Promise<void> {
+  private async recordAttestation(id: string, job: RemoteComputeJob, answered = true): Promise<void> {
     const state = await this.readState(id);
     const current = state.providerCleanups?.[job.id];
-    if (!current || current.status === 'invalid' || current.status === 'unconfirmed') return;
+    if (!current) return;
     const replaceable = current.status === 'verified';
     const attestation = job.providerCleanup?.attestation;
-    let next: ProviderCleanupRecord = { ...current, finalState: job.state };
+    const daily = new Date(Date.now() + ATTESTATION_DAY_MS).toISOString();
+    let next: ProviderCleanupRecord = { ...current, finalState: job.state, nextCheckAt: daily,
+      ...(answered ? { lastAnsweredAt: new Date().toISOString() } : {}) };
     let changed = false;
     if (attestation) {
       try {
@@ -2499,7 +2547,7 @@ export class ManagedRequesterBridge {
         const stale = replaceable && Date.parse(payload.completedAt) <= Date.parse(current.attestation!.completedAt);
         if (!stale) {
           changed = true;
-          next = { ...next, status: 'verified', code: undefined, nextCheckAt: payload.state === 'failed' ? new Date(Date.now() + ATTESTATION_RETRY_BASE_MS).toISOString() : undefined, attestation: { state: payload.state, items: payload.items, inputPins: payload.inputPins, outputPins: payload.outputPins, reason: payload.reason, completedAt: payload.completedAt, finalState: payload.finalState, verifiedAt: new Date().toISOString() } };
+          next = { ...next, status: 'verified', code: undefined, nextCheckAt: payload.state === 'failed' ? new Date(Date.now() + ATTESTATION_RETRY_BASE_MS).toISOString() : daily, attestation: { state: payload.state, items: payload.items, inputPins: payload.inputPins, outputPins: payload.outputPins, reason: payload.reason, completedAt: payload.completedAt, finalState: payload.finalState, verifiedAt: new Date().toISOString() } };
         }
       } catch (error) {
         const code = String((error as { code?: string }).code || 'provider_cleanup_attestation_invalid');
@@ -2508,12 +2556,13 @@ export class ManagedRequesterBridge {
         if (!replaceable) { changed = true; next = { ...next, status: 'invalid', code }; }
       }
     }
-    if (!changed) {
-      // Nothing new verified: keep looking with backoff, and stop at the end of the window.
+    if (!changed && current.status === 'awaiting') {
       const attempts = current.attempts + 1;
-      const age = Date.now() - Date.parse(current.since);
-      if (age > ATTESTATION_GIVE_UP_MS) next = { ...next, attempts, nextCheckAt: undefined, ...(replaceable ? {} : { status: 'unconfirmed' as const }) };
+      if (Date.now() - Date.parse(current.since) > 2 * ATTESTATION_DAY_MS) next = { ...next, attempts, status: 'unconfirmed' };
       else next = { ...next, attempts, nextCheckAt: new Date(Date.now() + Math.min(ATTESTATION_RETRY_MAX_MS, ATTESTATION_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 6))).toISOString() };
+    }
+    if (answered && (changed || current.status !== 'awaiting')) {
+      this.deps.logger.info({ jobId: job.id, status: next.status, lastAnsweredAt: next.lastAnsweredAt }, 'provider cleanup answer');
     }
     await this.writeState(id, { ...state, providerCleanups: { ...state.providerCleanups, [job.id]: next } });
   }
@@ -2527,9 +2576,7 @@ export class ManagedRequesterBridge {
       const state = await this.readState(id).catch(() => ({ excludedProviders: [] }) as LocalState);
       try {
         for (const record of Object.values(state.providerCleanups ?? {})) {
-          const age = Date.now() - Date.parse(record.since);
-          const watching = record.status === 'awaiting' || (record.status === 'verified' && age <= ATTESTATION_GIVE_UP_MS);
-          if (!watching || (record.nextCheckAt && Date.parse(record.nextCheckAt) > Date.now())) continue;
+          if (record.nextCheckAt && Date.parse(record.nextCheckAt) > Date.now()) continue;
           // Asked for by job id: an earlier, excluded provider job is no longer the attempt's current one.
           const fetched = await this.deps.api.getReconstructionComputeJob(id, nodeId, record.jobId).catch(() => null);
           const view = fetched && fetched.id === record.jobId ? fetched : null;
@@ -2541,7 +2588,7 @@ export class ManagedRequesterBridge {
           await this.recordAttestation(id, {
             ...(view ?? {}), id: record.jobId, providerNodeId: record.providerNodeId, state: record.finalState,
             ...(record.inputHash ? { inputHash: record.inputHash } : {}), verification,
-          } as RemoteComputeJob);
+          } as RemoteComputeJob, Boolean(view));
         }
       } catch (error) {
         // One attempt's statements that cannot be recorded are logged and left for the next scan: they must not stop the other attempts' scan.
@@ -2563,11 +2610,13 @@ export class ManagedRequesterBridge {
    * the stage A and B directories, whatever state the review was in.
    */
   private async purgeWork(id: string, captureId?: string): Promise<void> {
-    if (captureId) await this.deps.captures.removeRemote(captureId).catch(missingOnly);
-    const root = this.root(id);
-    for (const entry of await fs.readdir(root).catch(missingOnly)) {
-      if (entry !== 'set' && entry !== 'state.json') await fs.rm(path.join(root, entry), { recursive: true, force: true });
-    }
+    await this.mutate(id, async () => {
+      if (captureId) await this.deps.captures.removeRemote(captureId).catch(missingOnly);
+      const root = this.root(id);
+      for (const entry of await fs.readdir(root).catch(missingOnly)) {
+        if (entry !== 'set' && entry !== 'state.json') await fs.rm(path.join(root, entry), { recursive: true, force: true });
+      }
+    });
     // The attempt's record stays (provider statements, cleanup outcome) but no longer names a prepared capture or a review.
     const kept = await this.readState(id);
     if (kept.captureId || kept.inputBytes !== undefined || kept.maskReview || kept.reviewFailure) {
@@ -2583,20 +2632,21 @@ export class ManagedRequesterBridge {
  */
 export function workerPrepare(deps: { workerUrl: string; workerAuth: WorkerAuthService }): ManagedRequesterDeps['prepare'] {
   return async ({ jobId, captureDirectory, outputDirectory, fileIds, review }) => {
-    const health = await (await fetch(`${deps.workerUrl}/health`)).json() as { status?: string; inputModes?: unknown; workerInstanceId?: string; faceMasking?: unknown; maskReview?: unknown };
+    const signal = requesterPass.getStore()?.controller.signal;
+    const health = await (await fetch(`${deps.workerUrl}/health`, { signal })).json() as { status?: string; inputModes?: unknown; workerInstanceId?: string; faceMasking?: unknown; maskReview?: unknown };
     if (health.status !== 'ready' || !Array.isArray(health.inputModes) || !health.inputModes.includes('source_set') || health.faceMasking !== true || !health.workerInstanceId) {
       throw Object.assign(new Error('The requester worker cannot prepare source sets; rebuild the worker image'), { code: 'worker_source_set_unsupported' });
     }
     // A reviewed attempt needs both stages of the review on the worker; without them nothing is sent and the attempt fails.
-    if (review && (typeof health.maskReview !== 'number' || health.maskReview < 1 || !health.inputModes.includes('reviewed_set'))) {
+    if (typeof health.maskReview !== 'number' || health.maskReview < 1 || !health.inputModes.includes('reviewed_set')) {
       return { ok: false, code: 'mask_review_unsupported', inputs: [], details: {} };
     }
     const type = 'spatial.reconstruct';
     const maskFaces = { photos: true, video: true };
-    const input = review?.kind === 'collect' ? { mode: 'source_set', maskFaces, maskReview: 'collect' }
-      : review?.kind === 'apply' ? { mode: 'reviewed_set', maskFaces }
-        : { mode: 'source_set', maskFaces };
+    const input = review.kind === 'collect' ? { mode: 'source_set', maskFaces, maskReview: 'collect' }
+      : { mode: 'reviewed_set', maskFaces };
     const response = await longWorkerFetch(`${deps.workerUrl}/v1/process`, {
+      signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Kubus-Worker-Authorization': await deps.workerAuth.issue(jobId, type, { purpose: 'process', captureDirectory, outputDirectory, input }) },
       body: JSON.stringify({ jobId, type, workerInstanceId: health.workerInstanceId, captureDirectory, outputDirectory, input }),
@@ -2606,7 +2656,7 @@ export function workerPrepare(deps: { workerUrl: string; workerAuth: WorkerAuthS
     if (!response.ok) {
       const typed = body.detail && typeof body.detail === 'object' ? body.detail : undefined;
       const code = typeof typed?.code === 'string' && /^[a-z_]{1,60}$/.test(typed.code) ? typed.code : workerFailure(body, response.status).code;
-      const reported = review ? reviewedRouteCode(code) : code;
+      const reported = reviewedRouteCode(code);
       return { ok: false, code: reported, inputs: mapInputs(typed?.details?.inputs), details: typed?.details ?? {} };
     }
     const relative = String(body.prepared?.path || '');
