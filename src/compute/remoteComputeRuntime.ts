@@ -23,7 +23,7 @@ import { effectiveComputeProviderSettings, validateComputeProviderSettings, type
 
 import { ProviderCleanup, type RemoteRuntimeRecord } from './providerCleanup.js';
 import { ProviderCleanupAttestor } from './providerCleanupAttestation.js';
-import { ManagedPins, canonicalPinCid } from '../ipfs/managedPins.js';
+import { ManagedPins } from '../ipfs/managedPins.js';
 import { jobIdPattern } from '../jobs/ownedWorkDirectory.js';
 import {
   PRIVATE_OUTPUT_PROTOCOL, openOutputBlob, outputCommitmentDigest, validatePrivateOutput, verifyingOutput, type PrivateOutputCommitment,
@@ -494,7 +494,7 @@ export class RemoteComputeRuntime {
   async releaseUnusedInput(inputCid: string): Promise<InputReleaseOutcome> {
     const record = this.deps.store.snapshot().privateComputeCids?.[inputCid];
     if (!record || record.role !== 'encrypted_input' || !record.pinOwner) return { released: false, reason: 'unresolved' };
-    if (record.releasedAt) return { released: this.deps.store.snapshot().managedPins?.[canonicalPinCid(inputCid)]?.state === 'released' };
+    // Even after a restart the CID lock and its per-owner receipt decide.
     return this.releaseInputPin(inputCid, record.pinOwner);
   }
 

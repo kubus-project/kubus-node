@@ -59,7 +59,8 @@ async function tidyProvider(overrides: { sealedReleased?: boolean; plaintext?: '
     state.jobs = { [localId]: { id: localId, input: { remoteComputeJobId: jobId }, state: 'completed', startedAt: '2026-11-27T09:02:00.000Z', completedAt: '2026-11-27T09:30:00.000Z' } };
     state.jobCleanup = { [localId]: { version: 1, jobId: localId, type: 'spatial.reconstruct', state: overrides.workJournal ?? 'complete', workerAttempted: true, removed: overrides.workRemoved ?? true, updatedAt: '', ...(overrides.journalReason ? { reason: overrides.journalReason } : {}) } };
     state.privateComputeCids = { [cid]: { jobId, role: 'private_output', createdAt: '', pinOwner: `provider-output:${jobId}`, ...(overrides.sealedReleased === false ? {} : { releasedAt: '2026-11-27T09:40:00.000Z' }) } };
-    state.managedPins = { [cid]: { cid, ownership: 'created', owners: {}, state: overrides.sealedReleased === false ? 'release_pending' : 'released', updatedAt: '' } };
+    state.managedPins = { [cid]: { cid, ownership: 'created', owners: {}, state: overrides.sealedReleased === false ? 'release_pending' : 'released',
+      releaseReceipts: { [`provider-output:${jobId}`]: overrides.sealedReleased === false ? null : '2026-11-27T09:40:00.000Z' }, updatedAt: '' } };
   });
 }
 
@@ -113,7 +114,7 @@ describe('provider cleanup attestation signature', () => {
     for (const [label, view, code] of cases) {
       expect(() => verifyProviderCleanupAttestation(view as RemoteComputeJob, good), label).toThrow(code);
     }
-    const tampered = { payload: { ...good.payload, items: { ...good.payload.items, sealedOutputs: 'not_present' } }, signature: good.signature };
+    const tampered = { payload: { ...good.payload, items: { ...good.payload.items, decryptedInput: 'not_present' } }, signature: good.signature };
     expect(() => verifyProviderCleanupAttestation(job(), tampered)).toThrow('provider_cleanup_signature_invalid');
     const lying = await signedFor(payloadFor({ items: { ...payloadFor().items, workDirectory: 'failed' }, state: 'complete' }));
     expect(() => verifyProviderCleanupAttestation(job(), lying)).toThrow('provider_cleanup_state_inconsistent');
@@ -153,6 +154,56 @@ describe('provider cleanup attestor', () => {
     expect(submit).not.toHaveBeenCalled();
     expect(store.snapshot().providerCleanupAttestations).toBeUndefined();
   });
+  it('a partial input journal cannot attest deletion without the recorded outcome', async () => {
+    await tidyProvider();
+    await store.update(state => {
+      Reflect.deleteProperty((state.remoteJobs![jobId] as { cleanup: object }).cleanup, 'decryptedInputRemoved');
+    });
+    const submit = vi.fn();
+    await attestor(submit).attest(job('COMPLETED'));
+    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({
+      state: 'failed', items: { decryptedInput: 'unresolved' },
+    });
+  });
+  it('does not claim work deletion when outputs exist and the journal recorded no deletion', async () => {
+    await tidyProvider({ workRemoved: false });
+    const submit = vi.fn();
+    await attestor(submit).attest(job('COMPLETED', { outputCids: [syntheticCid('sealed-1')] }));
+    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({
+      state: 'failed', items: { workDirectory: 'unresolved', plaintextOutputs: 'unresolved' },
+    });
+  });
+  it('missing expected child or output receipts are unresolved after a partial restore', async () => {
+    await tidyProvider();
+    const submit = vi.fn();
+    const view = job('COMPLETED', { outputCids: [syntheticCid('sealed-1'), syntheticCid('sealed-2')] });
+    await store.update(state => { state.jobs = {}; });
+    await attestor(submit).attest(view);
+    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({ state: 'failed', outputPins: 'unresolved',
+      items: { workDirectory: 'unresolved', sealedOutputs: 'unresolved' } });
+    await tidyProvider();
+    await attestor(submit).attest(view);
+    expect(submit.mock.calls[1]![1].attestation.payload).toMatchObject({ state: 'failed', outputPins: 'unresolved',
+      items: { workDirectory: 'deleted' } });
+  });
+
+  it('replaces rejected legacy evidence with a fresh signature and a strictly later time', async () => {
+    await tidyProvider();
+    const old = await signedFor(payloadFor());
+    Reflect.deleteProperty(old.payload, 'inputPins');
+    await store.update(state => {
+      state.providerCleanupAttestations = { [jobId]: { ...old, status: 'pending', attempts: 0,
+        createdAt: old.payload.completedAt, nextAttemptAt: old.payload.completedAt } };
+    });
+    const submit = vi.fn().mockRejectedValueOnce(Object.assign(new Error('old'), { status: 422 })).mockResolvedValue({});
+    await attestor(submit).retryDue();
+    await attestor(submit).attest(job());
+    const next = submit.mock.calls[1]![1].attestation;
+    expect(verifyProviderCleanupAttestation(job(), next).inputPins).toBe('removed');
+    expect(Date.parse(next.payload.completedAt)).toBeGreaterThan(clock);
+    expect(store.snapshot().providerCleanupAttestations![jobId]!.previousRejected?.signature).toBe(old.signature);
+  });
+
 
   it('states a failure as failed with a reason, and replaces it only with a better statement', async () => {
     await tidyProvider({ sealedReleased: false });
@@ -217,8 +268,8 @@ describe('provider cleanup attestor', () => {
   it('absence of a journal does not prove pin removal', async () => {
     const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
     await attestor(submit).attest(job('DECLINED'));
-    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', inputPins: 'unresolved', outputPins: 'not_present',
-      items: { decryptedInput: 'not_present', workDirectory: 'not_present', plaintextOutputs: 'not_present', sealedOutputs: 'not_present' } } } });
+    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', inputPins: 'unresolved', outputPins: 'unresolved',
+      items: { decryptedInput: 'unresolved', workDirectory: 'unresolved', plaintextOutputs: 'unresolved', sealedOutputs: 'unresolved' } } } });
   });
 
   it('records a cancelled job with the time it was cancelled, kept stable across retries', async () => {

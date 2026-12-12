@@ -5,11 +5,21 @@ import { BearerAuthProvider } from '../src/backend/operatorAuth.js';
 afterEach(() => vi.restoreAllMocks());
 
 describe('KubusApiClient', () => {
+  it.each([null, {}, { requesterNodeId: 'requester', artworkId: 'work' }])('refuses an unbound claim %j', async ownerRoute => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ success: true, data: {
+      id: 'attempt', artworkId: 'work', claimGeneration: 1, maskReview: { required: true }, ownerRoute,
+    } })));
+    const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('synthetic'), retries: 0 });
+    await expect(client.claimReconstruction('requester')).rejects.toThrow('managed_owner_route_invalid');
+  });
+
   it('sends the latest generation on JSON and binary calls for the claimed attempt only', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      new Response(JSON.stringify({ success: true, data: { id: 'attempt', claimGeneration: 7 } })));
+      new Response(JSON.stringify({ success: true, data: { id: 'attempt', artworkId: 'work', claimGeneration: 7,
+        maskReview: { required: true }, ownerRoute: { artworkId: 'work', requesterNodeId: 'requester', providerNodeId: 'provider' } } })));
     const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('synthetic'), retries: 0 });
     await client.claimReconstruction('requester');
+    expect(new Headers(fetch.mock.calls[0]![1]?.headers).get('X-Kubus-Requester-Protocol')).toBe('3');
     await client.readReconstructionChunk('attempt', 'file', 0, 'requester');
     await client.reconstructionCall('attempt', 'progress', {});
     await client.reconstructionCall('other', 'cleanup', {});

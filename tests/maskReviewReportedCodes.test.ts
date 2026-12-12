@@ -19,11 +19,8 @@ const NAMED_INTERNAL = [
   'mask_review_capture_unreviewed', 'mask_review_file_missing',
 ];
 
-/**
- * The one code outside the review's list that a failure call site may name. A requester whose record cannot be read reports it on a
- * reviewed attempt as on a plain one: the reason is not about the review, so the review does not rename it.
- */
-const PASSED_THROUGH = ['requester_unavailable'];
+/** Requester failures concern the local inventory, independently of review. */
+const PASSED_THROUGH = ['requester_unavailable', 'requester_journal_lost'];
 
 /** Every review reason the bridge source names as a code or an error, so a reason added later is enumerated too. */
 const bridgeSource = readFileSync(new URL('../src/compute/managedRequesterBridge.ts', import.meta.url), 'utf8');

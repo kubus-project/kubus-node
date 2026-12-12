@@ -261,6 +261,7 @@ export interface RemoteComputeJob {
   state: string;
   createdAt: string;
   acceptedAt?: string | null;
+  startedAt?: string | null;
   expiresAt: string;
   outputManifestCid?: string | null;
   outputCids: string[];

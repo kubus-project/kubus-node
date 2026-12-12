@@ -193,23 +193,28 @@ export class KubusApiClient {
   private claim?: { id: string; generation: number };
 
   private claimHeaders(path: string): Record<string, string> {
+    if (path === '/api/spatial/reconstruction-bridge/claim') return { 'X-Kubus-Requester-Protocol': '3' };
     return this.claim && path.startsWith(`/api/spatial/reconstruction-bridge/${this.claim.id}/`)
       ? { 'X-Kubus-Claim-Generation': String(this.claim.generation) } : {};
   }
 
   async claimReconstruction(nodeId: string): Promise<ManagedReconstruction | null> {
     const row = await this.request<ManagedReconstruction | null>('/api/spatial/reconstruction-bridge/claim', { method: 'POST', body: { nodeId } });
-    this.claim = row?.claimGeneration ? { id: row.id, generation: row.claimGeneration } : undefined;
+    if (row && (!row.ownerRoute || !Number.isSafeInteger(row.claimGeneration) || (row.claimGeneration ?? 0) < 1 ||
+        row.maskReview?.required !== true || !row.artworkId || !row.ownerRoute.providerNodeId ||
+        row.ownerRoute.providerNodeId === nodeId || row.ownerRoute.requesterNodeId !== nodeId ||
+        row.ownerRoute.artworkId !== row.artworkId)) throw new Error('managed_owner_route_invalid');
+    this.claim = row ? { id: row.id, generation: row.claimGeneration! } : undefined;
     return row;
   }
 
-  reconstructionRetention(nodeId: string): Promise<{ purge: string[]; cleanupSequences?: Record<string, number> }> {
-    return this.request(`/api/spatial/reconstruction-bridge/retention${queryString({ nodeId })}`);
+  reconstructionRetention(nodeId: string, cursor?: string): Promise<{ purge: string[]; cleanupSequences?: Record<string, number>; nextCursor?: string | null }> {
+    return this.request(`/api/spatial/reconstruction-bridge/retention${queryString({ nodeId, cursor })}`);
   }
 
   /** Acknowledge deleted sources. Pins and work may still require a retained journal. */
   ackReconstructionRetention(nodeId: string, ids: string[], pendingPinIds: string[], failedPinIds: string[] = [],
-    reports?: Array<{ id: string; sequence: number; pins: string; state: string }>): Promise<{ acknowledged: number }> {
+    reports?: Array<{ id: string; sequence: number; pins: string; state: string }>): Promise<{ acknowledged: number; sequences?: Record<string, number> }> {
     return this.request('/api/spatial/reconstruction-bridge/retention/ack', { method: 'POST', body: { nodeId, ids, pendingPinIds, failedPinIds, reports } });
   }
 
@@ -223,9 +228,9 @@ export class KubusApiClient {
     return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/${action}`, { method: 'POST', body });
   }
 
-  /** The attempt's current provider job, or the named earlier one with `jobId` (a backend that ignores it answers with the current job). */
-  getReconstructionComputeJob(id: string, nodeId: string, jobId?: string): Promise<RemoteComputeJob> {
-    return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/compute-job${queryString({ nodeId, jobId })}`);
+  /** Current job, historical job, or the job holding this attempt's encrypted input hash. */
+  getReconstructionComputeJob(id: string, nodeId: string, jobId?: string, inputHash?: string): Promise<RemoteComputeJob> {
+    return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/compute-job${queryString({ nodeId, jobId, inputHash })}`);
   }
 
   /** One chunk of the full candidate, or of its lightweight companion with `variant: 'lightweight'`; the answer names the server's `receivedBytes`. */
