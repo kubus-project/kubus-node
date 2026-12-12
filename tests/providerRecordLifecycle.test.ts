@@ -49,6 +49,8 @@ async function fixture(records: RemoteRuntimeRecord[], restart?: string) {
   const captures = new CaptureStore(root, store);
   const warn = vi.fn();
   const api = {
+    submitProviderCleanupAttestation: vi.fn(async (_id: string, body: { attestation: { payload: { state: string } } }) =>
+      ({ jobId: _id, state: body.attestation.payload.state })),
     getProviderComputeJobs: vi.fn(async () => ({ jobs: [] as RemoteComputeJob[] })),
     transitionProviderComputeJob: vi.fn(async (id: string, payload: { state: string }) => backendJob(id, payload.state)),
   };
@@ -65,16 +67,144 @@ async function fixture(records: RemoteRuntimeRecord[], restart?: string) {
     config: { localDataPath: root, offerRemoteCompute: true, remoteComputePaused: false, remoteComputeMaxConcurrency: 1, remoteComputeMaxQueueDepth: 2,
       remoteComputeMaxInputBytes: 1024, operatorToken: 'synthetic-token', managedPinReleaseEnabled: true } as never,
     kubo: { pinAdd: async () => undefined, pinRm: async () => undefined, pinLs: async () => ({ Keys: {} }), cat: async () => new Uint8Array(5) } as never,
-    api: api as never, transport: { decryptToDirectory: decrypt } as never, identity: {} as never,
+    api: api as never, transport: { decryptToDirectory: decrypt } as never, identity: { signProviderCleanup: async () => 'synthetic-signature' } as never,
     gate: { assertUsefulOperation: async () => undefined } as never, logger: { warn, info: () => undefined } as never,
   });
   const poll = () => (runtime as unknown as { pollProvider: () => Promise<number> }).pollProvider();
   const record = (id: string) => store.snapshot().remoteJobs?.[id] as RemoteRuntimeRecord;
-  return { root, store, api, poll, record, warn, runtime };
+  const awake = () => (runtime as unknown as { hasProviderWork(): boolean }).hasProviderWork();
+  return { root, store, api, poll, record, warn, runtime, awake };
 }
 
 const declined = (api: Awaited<ReturnType<typeof fixture>>['api']) =>
   api.transitionProviderComputeJob.mock.calls.filter(([, payload]) => (payload as { state: string }).state === 'DECLINED');
+
+function intention(id: string, expiresAt = new Date(Date.now() + HOUR).toISOString()): RemoteRuntimeRecord {
+  return staleRecord(id, { state: 'ACCEPTING', cleanup: { ...staleRecord(id).cleanup!, expiresAt, requested: false, plaintext: 'pending' } });
+}
+
+describe('provider ownership table', () => {
+  const id = ids[0]!;
+  it.each(['ACCEPTED', 'FAILED'])('E/F: losing the second save on ordinary work recovers from %s', async state => {
+    const { api, store, runtime, poll, record, awake } = await fixture([]);
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(id, 'MATCHED')] });
+    api.transitionProviderComputeJob.mockImplementationOnce(async () => {
+      vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('confirmation write interrupted'));
+      return backendJob(id, 'ACCEPTED');
+    });
+    await poll();
+    expect(api.transitionProviderComputeJob.mock.calls.map(([, p]) => p.state)).toEqual(['ACCEPTED']);
+    expect(record(id)).toMatchObject({ state: 'ACCEPTING', cleanup: { requested: false } });
+    expect(awake()).toBe(true);
+    await runtime.updateSettings({ enabled: false });
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...backendJob(id, state), acceptedAt: new Date().toISOString() }] });
+    await poll();
+    expect(record(id).state).toBe(state === 'FAILED' ? 'FAILED' : 'RUNNING');
+    expect(api.submitProviderCleanupAttestation).toHaveBeenCalledTimes(state === 'FAILED' ? 1 : 0);
+    expect(awake()).toBe(state !== 'FAILED');
+  });
+
+  it('B/C/E/F: a lookup overtakes acceptance, then the job expires after acceptance', async () => {
+    const { api, poll, record, awake, runtime } = await fixture([]);
+    const match = { ...backendJob(id, 'MATCHED'), acceptedAt: null };
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [match] });
+    api.transitionProviderComputeJob.mockResolvedValueOnce(match);
+    await poll();
+    await runtime.updateSettings({ paused: true });
+    for (const jobs of [[match], [], [match, match], [{ ...match, inputCid: 'unrelated' }], [match]]) {
+      api.getProviderComputeJobs.mockResolvedValueOnce({ jobs });
+      await poll();
+      expect(record(id)?.state).toBe('ACCEPTING');
+      expect(awake()).toBe(true);
+    }
+    expect(api.getProviderComputeJobs.mock.calls.slice(1)).toEqual(Array(5).fill(['synthetic-node', [], id]));
+    expect(api.transitionProviderComputeJob).toHaveBeenCalledTimes(1);
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...match, state: 'EXPIRED', acceptedAt: new Date().toISOString() }] });
+    await poll();
+    expect(api.submitProviderCleanupAttestation).toHaveBeenCalledTimes(1);
+    expect(awake()).toBe(false);
+  });
+
+  it('C: only a fresh lookup after expiry parks an unchanged match, freeing the slot', async () => {
+    const expiresAt = new Date(Date.now() - HOUR).toISOString();
+    const { api, runtime, poll, record, awake } = await fixture([intention(id, expiresAt)]);
+    await runtime.updateSettings({ paused: true });
+    expect(awake()).toBe(true);
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...backendJob(id, 'MATCHED'), expiresAt, acceptedAt: null }] });
+    await poll();
+    expect(record(id)).toMatchObject({ state: 'ACCEPTING', cleanup: { requested: false } });
+    expect(awake()).toBe(false);
+    await poll();
+    expect(api.getProviderComputeJobs).toHaveBeenCalledTimes(1);
+    await runtime.updateSettings({ paused: false, maxQueueDepth: 0 });
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(ids[1]!, 'MATCHED')] });
+    await poll();
+    expect(record(ids[1]!).state).toBe('RUNNING');
+  });
+
+  it.each(['DECLINED', 'CANCELLED', 'EXPIRED'])('D: %s without acceptance removes only the intention', async state => {
+    const { api, runtime, poll, record, awake } = await fixture([intention(id)]);
+    await runtime.updateSettings({ enabled: false });
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...backendJob(id, state), acceptedAt: null }] });
+    await poll();
+    expect(record(id)).toBeUndefined();
+    expect(awake()).toBe(false);
+    expect(api.transitionProviderComputeJob).not.toHaveBeenCalled();
+    expect(api.submitProviderCleanupAttestation).not.toHaveBeenCalled();
+  });
+
+  it('D: a replacement job does not settle the old intention until its own expiry is confirmed', async () => {
+    const { api, runtime, poll, record, awake } = await fixture([intention(id)]);
+    await runtime.updateSettings({ paused: true });
+    const old = { ...backendJob(id, 'EXPIRED'), acceptedAt: null };
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...old, id: ids[1]!, providerNodeId: 'replacement' }] })
+      .mockResolvedValueOnce({ jobs: [old] });
+    await poll();
+    expect(record(id).state).toBe('ACCEPTING');
+    expect(awake()).toBe(true);
+    await poll();
+    expect(record(id)).toBeUndefined();
+    expect(awake()).toBe(false);
+  });
+
+  it('J: a reconciled absence keeps its journal without waking the network', async () => {
+    const { api, runtime, poll, record, awake } = await fixture([staleRecord(id, {}, Date.now() - HOUR)]);
+    await poll();
+    expect(record(id)).toMatchObject({ reconciled: 'absent_past_lease', cleanup: { requested: true } });
+    expect(awake()).toBe(false);
+    await runtime.updateSettings({ enabled: false });
+    await poll();
+    expect(api.getProviderComputeJobs).toHaveBeenCalledTimes(1);
+  });
+
+  it('B: watching an intention does not suppress new discovery when offers resume', async () => {
+    const { api, runtime, poll, record } = await fixture([intention(id)]);
+    await runtime.updateSettings({ paused: true });
+    await runtime.updateSettings({ paused: false });
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(ids[1]!, 'MATCHED')] })
+      .mockResolvedValueOnce({ jobs: [backendJob(id, 'MATCHED')] });
+    await poll();
+    expect(record(ids[1]!)?.state).toBe('RUNNING');
+    expect(record(id).state).toBe('ACCEPTING');
+  });
+
+  it('F: an older intention with cleanup requested settles before cleanup, even after a failed save', async () => {
+    const previous = intention(id);
+    previous.cleanup!.requested = true;
+    const { api, runtime, store, poll, record, awake } = await fixture([previous]);
+    await runtime.updateSettings({ paused: true });
+    api.getProviderComputeJobs.mockResolvedValue({ jobs: [{ ...backendJob(id, 'FAILED'), acceptedAt: new Date().toISOString() }] });
+    vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('confirmation failed'));
+    await poll();
+    expect(record(id)).toEqual(previous);
+    expect(awake()).toBe(true);
+    expect(api.submitProviderCleanupAttestation).not.toHaveBeenCalled();
+    await poll();
+    expect(record(id)).toMatchObject({ state: 'FAILED', cleanup: { plaintext: 'complete' } });
+    expect(api.submitProviderCleanupAttestation).toHaveBeenCalledTimes(1);
+    expect(awake()).toBe(false);
+  });
+});
 
 describe('a provider record takes the state the backend reports for its job', () => {
   it.each(['ACCEPTED', 'MATCHED', 'EXPIRED'])('a paused restart settles a lost acceptance against only its own job in %s', async state => {
@@ -99,7 +229,7 @@ describe('a provider record takes the state the backend reports for its job', ()
     next.api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [job] });
     await next.poll();
     expect(next.api.getProviderComputeJobs.mock.calls).toEqual(Array(2).fill(['synthetic-node', [], id]));
-    if (state === 'MATCHED') expect(next.record(id)).toBeUndefined();
+    if (state === 'MATCHED') expect(next.record(id)).toEqual(atSend);
     else if (state === 'EXPIRED') expect(next.record(id)).toMatchObject({ state, cleanup: { requested: true } });
     else expect(next.record(id)).toMatchObject({ state: 'RUNNING', localJobId: expect.any(String) });
     expect(next.api.transitionProviderComputeJob).not.toHaveBeenCalledWith(id, expect.objectContaining({ state: 'ACCEPTED' }));
@@ -125,17 +255,20 @@ describe('a provider record takes the state the backend reports for its job', ()
     api.transitionProviderComputeJob.mockResolvedValueOnce({ ...match, providerNodeId: 'other', acceptedAt: null });
     await poll();
     expect(record(id).state).toBe('ACCEPTING');
-    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...match, state: 'CANCELLED', acceptedAt: null }] });
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [] }) // independent discovery stays enabled
+      .mockResolvedValueOnce({ jobs: [{ ...match, state: 'CANCELLED', acceptedAt: null }] });
     await poll();
+    expect(api.getProviderComputeJobs).toHaveBeenLastCalledWith('synthetic-node', [], id);
     expect(record(id)).toBeUndefined();
   });
 
   it('does not send acceptance when its intention could not be persisted', async () => {
-    const { api, poll, store } = await fixture([]);
+    const { api, poll, store, awake } = await fixture([]);
     api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(ids[0]!, 'MATCHED')] });
     vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('disk full'));
     await poll();
     expect(api.transitionProviderComputeJob).not.toHaveBeenCalled();
+    expect(awake()).toBe(false);
   });
 
   it('records every terminal state, and a fourth job is accepted after three have ended (it was declined as provider_capacity_full)', async () => {

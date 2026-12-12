@@ -372,14 +372,19 @@ describe('provider cleanup attestor', () => {
 describe('provider runtime: sealed outputs and the attestation follow the job, not the output', () => {
   function runtime(pinRm: ReturnType<typeof vi.fn>, submit: ReturnType<typeof vi.fn>, jobs: RemoteComputeJob[] = []) {
     const ensureJobQuiescent = vi.fn(async () => undefined);
+    const transition = vi.fn();
+    const list = vi.fn(async () => ({ jobs }));
     const instance = new RemoteComputeRuntime({
-      api: { getProviderComputeJobs: async () => ({ jobs }), submitProviderCleanupAttestation: submit, transitionProviderComputeJob: vi.fn(async () => ({})) } as never,
+      api: { getProviderComputeJobs: list, submitProviderCleanupAttestation: submit, transitionProviderComputeJob: transition } as never,
       kubo: { pinRm, pinLs: vi.fn(async () => ({ Keys: {} })), pinAdd: vi.fn() } as never,
       store, config: { localDataPath: roots[0], managedPinReleaseEnabled: true, offerRemoteCompute: true } as never, captures: {} as never,
       jobs: { ensureJobQuiescent } as never, gate: {} as never, identity, transport: {} as never,
       logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } as never,
     });
-    return instance as unknown as { pollProvider(): Promise<number>; updateSettings(value: { paused: boolean }): Promise<unknown>; handleProviderJob(job: RemoteComputeJob): Promise<void> };
+    return Object.assign(instance, { list, transition }) as unknown as {
+      list: typeof list; transition: typeof transition; hasProviderWork(): boolean; pollProvider(): Promise<number>;
+      updateSettings(value: { paused: boolean }): Promise<unknown>; handleProviderJob(job: RemoteComputeJob): Promise<void>;
+    };
   }
 
   async function sealedJournal() {
@@ -392,6 +397,64 @@ describe('provider runtime: sealed outputs and the attestation follow the job, n
     });
     return cid;
   }
+
+  it.each(['COMPLETED', 'DISPUTED', 'FAILED', 'DECLINED', 'CANCELLED', 'EXPIRED'])(
+    'H/I: %s releases the second pin after losing the first response, never transitions and sleeps', async state => {
+      const first = await sealedJournal();
+      const second = canonicalPinCid(syntheticCid('sealed-2'));
+      await store.update(data => {
+        data.privateComputeCids![second] = { ...data.privateComputeCids![first]! };
+        data.managedPins![second] = { ...data.managedPins![first]!, cid: second };
+      });
+      const remove = vi.fn().mockRejectedValueOnce(Object.assign(new Error('lost'), { outcomeUncertain: true }))
+        .mockResolvedValueOnce(undefined);
+      const submit = vi.fn(async (_id: string, _body: unknown) => ({ jobId, state: 'failed' }));
+      const provider = runtime(remove, submit, [job(state, { outputCids: [first, second] })]);
+      await provider.updateSettings({ paused: true });
+      expect(provider.hasProviderWork()).toBe(true);
+      await provider.pollProvider();
+      expect(remove.mock.calls).toEqual([[first], [second]]);
+      expect(provider.transition).not.toHaveBeenCalled();
+      expect(store.snapshot().managedPins![first]!.state).toBe('release_uncertain');
+      expect(store.snapshot().privateComputeCids![first]!.releasedAt).toBeUndefined();
+      expect(store.snapshot().privateComputeCids![second]!.releasedAt).toBeTruthy();
+      expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', outputPins: 'unresolved' } } });
+      expect(provider.hasProviderWork()).toBe(false);
+      await provider.pollProvider();
+      expect(provider.list).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledTimes(2);
+    });
+
+  it('H/I: a later second receipt does not wake the same unresolved first pin forever', async () => {
+    const first = await sealedJournal();
+    const remove = vi.fn().mockRejectedValueOnce(new Error('unanswered')).mockResolvedValueOnce(undefined);
+    const submit = vi.fn(async () => ({ jobId, state: 'failed' }));
+    const provider = runtime(remove, submit, [job('COMPLETED')]);
+    await provider.updateSettings({ paused: true });
+    await provider.pollProvider();
+    expect(provider.hasProviderWork()).toBe(false);
+    const second = canonicalPinCid(syntheticCid('sealed-later'));
+    const owner = 'provider-output:' + jobId;
+    await store.update(data => {
+      data.privateComputeCids![second] = { jobId, role: 'private_output', createdAt: '', pinOwner: owner };
+      data.managedPins![second] = { cid: second, ownership: 'created', owners: { [owner]: { createdAt: '' } }, state: 'pinned', updatedAt: '' };
+    });
+    expect(provider.hasProviderWork()).toBe(true);
+    await provider.pollProvider();
+    expect(remove.mock.calls).toEqual([[first], [second]]);
+    expect(provider.hasProviderWork()).toBe(false);
+    expect(provider.transition).not.toHaveBeenCalled();
+  });
+
+  it('G/H: the paused provider waits for a decision, then wakes for missing evidence', async () => {
+    await sealedJournal();
+    const provider = runtime(vi.fn(), vi.fn(), [job('OUTPUT_READY')]);
+    await provider.updateSettings({ paused: true });
+    await provider.pollProvider();
+    expect(provider.hasProviderWork()).toBe(true);
+    await store.update(data => { Object.assign(data.remoteJobs![jobId]!, { state: 'COMPLETED' }); });
+    expect(provider.hasProviderWork()).toBe(true);
+  });
 
   it('polls an owned OUTPUT_READY job through terminal cleanup after a paused restart', async () => {
     await sealedJournal();
