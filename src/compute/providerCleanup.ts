@@ -29,8 +29,8 @@ export interface RemoteRuntimeRecord {
   role: 'requester' | 'provider';
   state: string;
   updatedAt: string;
-  /** Set when this Node, not the backend, moved the state: the job was no longer listed once its lease had ended. */
-  reconciled?: 'absent_past_lease';
+  /** A local observation, never evidence of server cancellation or cleanup. */
+  reconciled?: 'absent_past_lease' | 'expired_match';
   cleanup?: ProviderCleanupState;
 }
 
@@ -77,12 +77,12 @@ export class ProviderCleanup {
         },
       };
       if (
+        previous?.state === 'ACCEPTING' ||
         result.cleanup!.inputCid !== job.inputCid ||
         result.cleanup!.requested ||
         result.cleanup!.plaintext === 'complete'
       )
         throw new Error('provider_job_not_reusable');
-      if (result.state === 'ACCEPTING' && job.state !== 'MATCHED') result.state = 'PREPARING';
       (state.remoteJobs ??= {})[job.id] = result;
     });
     return result;
@@ -106,7 +106,7 @@ export class ProviderCleanup {
       | RemoteRuntimeRecord
       | undefined;
     if (
-      !record?.cleanup ||
+      !record?.cleanup || record.state === 'ACCEPTING' ||
       record.cleanup.requested ||
       record.cleanup.plaintext === 'complete' ||
       Date.parse(record.cleanup.expiresAt) <= Date.now()
@@ -122,7 +122,7 @@ export class ProviderCleanup {
     const alreadyRequested = current?.role === 'provider' && current.cleanup?.requested === true;
     if (!alreadyRequested) await this.store.update((state) => {
       const record = state.remoteJobs?.[id] as RemoteRuntimeRecord | undefined;
-      if (!record?.cleanup || record.role !== 'provider')
+      if (!record?.cleanup || record.role !== 'provider' || record.state === 'ACCEPTING')
         throw new Error('provider_cleanup_ownership_unverified');
       record.cleanup.requested = true;
       record.updatedAt = new Date().toISOString();
@@ -162,7 +162,7 @@ export class ProviderCleanup {
       | undefined;
     if (
       !record?.cleanup ||
-      record.role !== 'provider' ||
+      record.role !== 'provider' || record.state === 'ACCEPTING' ||
       !record.cleanup.requested ||
       !jobIdPattern.test(id)
     )

@@ -55,6 +55,14 @@ async function readable(target: string) {
 function record(store: LocalStore) {
   return store.snapshot().remoteJobs?.[id] as RemoteRuntimeRecord;
 }
+it('B: an intention cannot be prepared or cleaned before confirmation', async () => {
+  const { cleanup, store } = await fixture();
+  await cleanup.own(job({ state: 'MATCHED' }));
+  expect(() => cleanup.assertPreparing(id)).toThrow();
+  await expect(cleanup.request(id)).rejects.toThrow();
+  expect(record(store)).toMatchObject({ state: 'ACCEPTING', cleanup: { requested: false } });
+});
+
 it('journals ownership before decryption and removes a partially created source directory', async () => {
   const { cleanup, target, store } = await fixture();
   await cleanup.own(job());
