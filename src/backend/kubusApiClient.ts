@@ -175,8 +175,9 @@ export class KubusApiClient {
     return this.request(`/api/compute/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {}, authorization: userAuthorization });
   }
 
-  getProviderComputeJobs(nodeId: string, states: string[] = []): Promise<{ jobs: RemoteComputeJob[] }> {
-    return this.request(`/api/compute/provider/jobs?nodeId=${encodeURIComponent(nodeId)}&states=${encodeURIComponent(states.join(','))}`);
+  getProviderComputeJobs(nodeId: string, states: string[] = [], jobId?: string): Promise<{ jobs: RemoteComputeJob[] }> {
+    const filter = jobId ? '&jobId=' + encodeURIComponent(jobId) : '';
+    return this.request(`/api/compute/provider/jobs?nodeId=${encodeURIComponent(nodeId)}&states=${encodeURIComponent(states.join(','))}${filter}`);
   }
 
   getProviderComputeRewards(nodeId: string): Promise<{ role: string; formulaVersion: string; pendingKub8: number; settledKub8: number; verifiedComputeUnits: number; recordCount: number; settlement: string }> {

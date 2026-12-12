@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
+import { KubusApiClient, KubusApiError, requesterPass } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
 import { ManagedRequesterBridge, workerPrepare, renamePrepared, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
 import { backendReviewManifest, canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewFileRefusal, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
@@ -740,6 +740,20 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     await bridge.advance(nodeId, reviewAttempt({ claimGeneration: 1, cancelRequested: true }));
     expect(await readRecord()).toEqual(successor);
     expect(api.reconstructionCall).not.toHaveBeenCalledWith(expect.anything(), 'cancelled', expect.anything());
+  });
+
+  test('a refused renewal during Windows backoff stops publication of the original', async () => {
+    const controller = new AbortController();
+    const refusal = new KubusApiError('stale', 409, { code: 'SPATIAL_CLAIM_SUPERSEDED' });
+    const rename = vi.spyOn(fs, 'rename').mockImplementationOnce(async () => {
+      setTimeout(() => controller.abort(refusal), 1);
+      throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    }).mockResolvedValueOnce(undefined);
+    try {
+      const publish = () => renamePrepared('original.part', 'original', 'win32');
+      await expect(requesterPass.run({ id: 'attempt', generation: 1, controller }, publish)).rejects.toBe(refusal);
+      expect(rename).toHaveBeenCalledTimes(1);
+    } finally { rename.mockRestore(); }
   });
 
   test('a transient Windows rename refusal retries the same prepared directory', async () => {

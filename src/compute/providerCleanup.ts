@@ -63,7 +63,7 @@ export class ProviderCleanup {
         backendJobId: job.id,
         captureId: `remote-${job.id}`,
         role: 'provider',
-        state: 'PREPARING',
+        state: job.state === 'MATCHED' ? 'ACCEPTING' : 'PREPARING',
         updatedAt: new Date().toISOString(),
         cleanup: {
           version: 1,
@@ -82,6 +82,7 @@ export class ProviderCleanup {
         result.cleanup!.plaintext === 'complete'
       )
         throw new Error('provider_job_not_reusable');
+      if (result.state === 'ACCEPTING' && job.state !== 'MATCHED') result.state = 'PREPARING';
       (state.remoteJobs ??= {})[job.id] = result;
     });
     return result;
@@ -133,7 +134,7 @@ export class ProviderCleanup {
     for (const item of Object.values(this.store.snapshot().remoteJobs || {})) {
       const record = item as RemoteRuntimeRecord;
       if (
-        record.role !== 'provider' ||
+        record.role !== 'provider' || record.state === 'ACCEPTING' ||
         !record.cleanup ||
         (record.cleanup.plaintext === 'complete' && (!record.cleanup.inputPinReleasePending || !record.cleanup.pinOwner || !this.releaseInputPin))
       )

@@ -37,6 +37,13 @@ describe('KubusApiClient', () => {
     }));
   });
 
+  it('scopes an interrupted acceptance lookup to the provider and one job', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ success: true, data: { jobs: [] } })));
+    const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('synthetic'), retries: 0 });
+    await client.getProviderComputeJobs('provider', [], 'job-id');
+    expect(new URL(String(fetch.mock.calls[0]![0])).searchParams.get('jobId')).toBe('job-id');
+  });
+
   it('posts a provider cleanup attestation to the cleanup route of its job with the node id', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ success: true, data: { accepted: true } })));
     const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('secret'), retries: 0 });

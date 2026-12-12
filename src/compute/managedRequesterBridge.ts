@@ -230,6 +230,7 @@ const mutations = new Map<string, Promise<void>>();
 /** Windows scanners can briefly hold a handle on a just-written directory. */
 export async function renamePrepared(from: string, to: string, platform = process.platform): Promise<void> {
   for (let retry = 0; ; retry++) {
+    requesterPass.getStore()?.controller.signal.throwIfAborted();
     try { return await fs.rename(from, to); } catch (error) {
       if (platform !== 'win32' || retry >= 4 || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
       await new Promise(resolve => setTimeout(resolve, 25 * (retry + 1)));
