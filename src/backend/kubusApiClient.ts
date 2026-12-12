@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AvailabilityCommitment,
   AvailabilityEpoch,
@@ -35,6 +36,13 @@ interface ClientOptions {
   auth: AuthProvider;
   timeoutMs?: number;
   retries?: number;
+}
+
+export const requesterPass = new AsyncLocalStorage<{ id: string; generation: number; controller: AbortController }>();
+
+function requestSignal(controller: AbortController): AbortSignal {
+  const pass = requesterPass.getStore();
+  return pass ? AbortSignal.any([controller.signal, pass.controller.signal]) : controller.signal;
 }
 
 export class KubusApiClient {
@@ -167,8 +175,9 @@ export class KubusApiClient {
     return this.request(`/api/compute/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {}, authorization: userAuthorization });
   }
 
-  getProviderComputeJobs(nodeId: string, states: string[] = []): Promise<{ jobs: RemoteComputeJob[] }> {
-    return this.request(`/api/compute/provider/jobs?nodeId=${encodeURIComponent(nodeId)}&states=${encodeURIComponent(states.join(','))}`);
+  getProviderComputeJobs(nodeId: string, states: string[] = [], jobId?: string): Promise<{ jobs: RemoteComputeJob[] }> {
+    const filter = jobId ? '&jobId=' + encodeURIComponent(jobId) : '';
+    return this.request(`/api/compute/provider/jobs?nodeId=${encodeURIComponent(nodeId)}&states=${encodeURIComponent(states.join(','))}${filter}`);
   }
 
   getProviderComputeRewards(nodeId: string): Promise<{ role: string; formulaVersion: string; pendingKub8: number; settledKub8: number; verifiedComputeUnits: number; recordCount: number; settlement: string }> {
@@ -190,17 +199,35 @@ export class KubusApiClient {
 
   // Managed requester bridge. These use the Node's own operator token and always name this node; the backend
   // accepts only the configured pilot requester owned by that operator.
-  claimReconstruction(nodeId: string): Promise<ManagedReconstruction | null> {
-    return this.request('/api/spatial/reconstruction-bridge/claim', { method: 'POST', body: { nodeId } });
+  private claim?: { id: string; generation: number };
+
+  private claimHeaders(path: string): Record<string, string> {
+    if (path === '/api/spatial/reconstruction-bridge/claim') return { 'X-Kubus-Requester-Protocol': '3' };
+    const pass = requesterPass.getStore();
+    pass?.controller.signal.throwIfAborted();
+    const claim = pass ?? this.claim;
+    return claim && path.startsWith(`/api/spatial/reconstruction-bridge/${claim.id}/`)
+      ? { 'X-Kubus-Claim-Generation': String(claim.generation) } : {};
   }
 
-  reconstructionRetention(nodeId: string): Promise<{ purge: string[] }> {
-    return this.request(`/api/spatial/reconstruction-bridge/retention${queryString({ nodeId })}`);
+  async claimReconstruction(nodeId: string): Promise<ManagedReconstruction | null> {
+    const row = await this.request<ManagedReconstruction | null>('/api/spatial/reconstruction-bridge/claim', { method: 'POST', body: { nodeId } });
+    if (row && (!row.ownerRoute || !Number.isSafeInteger(row.claimGeneration) || (row.claimGeneration ?? 0) < 1 ||
+        row.maskReview?.required !== true || !row.artworkId || !row.ownerRoute.providerNodeId ||
+        row.ownerRoute.providerNodeId === nodeId || row.ownerRoute.requesterNodeId !== nodeId ||
+        row.ownerRoute.artworkId !== row.artworkId)) throw new Error('managed_owner_route_invalid');
+    this.claim = row ? { id: row.id, generation: row.claimGeneration! } : undefined;
+    return row;
   }
 
-  /** Tells the backend that the local copies of these attempts (root, staged results, input pins) are gone; at most 100 ids. */
-  ackReconstructionRetention(nodeId: string, ids: string[]): Promise<{ acknowledged: number }> {
-    return this.request('/api/spatial/reconstruction-bridge/retention/ack', { method: 'POST', body: { nodeId, ids } });
+  reconstructionRetention(nodeId: string, cursor?: string): Promise<{ purge: string[]; cleanupSequences?: Record<string, number>; nextCursor?: string | null }> {
+    return this.request(`/api/spatial/reconstruction-bridge/retention${queryString({ nodeId, cursor })}`);
+  }
+
+  /** Acknowledge deleted sources. Pins and work may still require a retained journal. */
+  ackReconstructionRetention(nodeId: string, ids: string[], pendingPinIds: string[], failedPinIds: string[] = [],
+    reports?: Array<{ id: string; sequence: number; pins: string; state: string }>): Promise<{ acknowledged: number; sequences?: Record<string, number> }> {
+    return this.request('/api/spatial/reconstruction-bridge/retention/ack', { method: 'POST', body: { nodeId, ids, pendingPinIds, failedPinIds, reports } });
   }
 
   readReconstructionChunk(id: string, fileId: string, offset: number, nodeId: string): Promise<Buffer> {
@@ -213,15 +240,15 @@ export class KubusApiClient {
     return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/${action}`, { method: 'POST', body });
   }
 
-  /** The attempt's current provider job, or the named earlier one with `jobId` (a backend that ignores it answers with the current job). */
-  getReconstructionComputeJob(id: string, nodeId: string, jobId?: string): Promise<RemoteComputeJob> {
-    return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/compute-job${queryString({ nodeId, jobId })}`);
+  /** Current job, historical job, or the job holding this attempt's encrypted input hash. */
+  getReconstructionComputeJob(id: string, nodeId: string, jobId?: string, inputHash?: string): Promise<RemoteComputeJob> {
+    return this.request(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/compute-job${queryString({ nodeId, jobId, inputHash })}`);
   }
 
   /** One chunk of the full candidate, or of its lightweight companion with `variant: 'lightweight'`; the answer names the server's `receivedBytes`. */
-  async appendReconstructionCandidate(id: string, offset: number, bytes: Buffer, nodeId: string, variant?: 'lightweight'): Promise<{ reconstruction: ManagedReconstruction; candidate: { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } }> {
+  async appendReconstructionCandidate(id: string, offset: number, bytes: Buffer, nodeId: string, variant?: 'lightweight'): Promise<{ reconstruction: ManagedReconstruction; candidate: null | { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } }> {
     const response = await this.binary(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/candidate/chunks/${offset}${queryString({ nodeId, variant })}`, 'PUT', bytes);
-    return normalizeData(safeJson(response.toString('utf8'))) as { reconstruction: ManagedReconstruction; candidate: { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } };
+    return normalizeData(safeJson(response.toString('utf8'))) as { reconstruction: ManagedReconstruction; candidate: null | { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } };
   }
 
   /** The attempt's mask review: its state, and the reduced decisions with their digest once they exist (`decided` or `applied`). */
@@ -249,9 +276,9 @@ export class KubusApiClient {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), Math.max(this.timeoutMs, 60_000));
       try {
-        const headers: Record<string, string> = { Accept: method === 'GET' ? 'application/octet-stream' : 'application/json', ...this.options.auth.headers(), ...extraHeaders };
+        const headers: Record<string, string> = { Accept: method === 'GET' ? 'application/octet-stream' : 'application/json', ...this.options.auth.headers(), ...this.claimHeaders(path), ...extraHeaders };
         if (body) headers['Content-Type'] = 'application/octet-stream';
-        const response = await fetch(`${this.baseUrl}${path}`, { method, headers, body: body ? new Uint8Array(body) : undefined, signal: controller.signal });
+        const response = await fetch(`${this.baseUrl}${path}`, { method, headers, body: body ? new Uint8Array(body) : undefined, signal: requestSignal(controller) });
         const bytes = Buffer.from(await response.arrayBuffer());
         if (!response.ok) {
           const parsed = safeJson(bytes.toString('utf8'));
@@ -277,7 +304,7 @@ export class KubusApiClient {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
-        const headers: Record<string, string> = { Accept: 'application/json' };
+        const headers: Record<string, string> = { Accept: 'application/json', ...this.claimHeaders(path) };
         if (init.body !== undefined) headers['Content-Type'] = 'application/json';
         if (init.authorization) headers.Authorization = init.authorization;
         else if (init.auth !== false) Object.assign(headers, this.options.auth.headers());
@@ -285,7 +312,7 @@ export class KubusApiClient {
           method,
           headers,
           body: init.body === undefined ? undefined : JSON.stringify(init.body),
-          signal: controller.signal,
+          signal: requestSignal(controller),
         });
         const text = await response.text();
         const parsed = text ? safeJson(text) : null;

@@ -39,6 +39,9 @@ async function jobWithManifest(manifest: unknown) {
     return sealOutputBlob({ source, temporaryDirectory: directory, kubo: kubo as never, role, jobId, requesterPublicKey: publicKey });
   };
   const variant = await seal('spatial_preview', Buffer.from('variant bytes'));
+  if (manifest && typeof manifest === 'object' && !('variants' in manifest)) {
+    manifest = { ...manifest, variants: [{ role: variant.role, cid: variant.cid, sizeBytes: variant.plaintextBytes, format: 'ply', mimeType: 'application/octet-stream' }] };
+  }
   const manifestBlob = await seal('manifest', Buffer.from(JSON.stringify(manifest)));
   const outputCids = [manifestBlob.cid, variant.cid];
   const payload = { jobId, inputHash: 'a'.repeat(64), jobSpecHash: 'b'.repeat(64), protocolVersion: 'kubus.compute/1', outputCids,
@@ -50,8 +53,8 @@ async function jobWithManifest(manifest: unknown) {
     verification: { providerSigningPublicKey: signer.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') },
   } as never;
   const runtime = new RemoteComputeRuntime({
-    api: {} as never, kubo: kubo as never, store: {} as never, captures: {} as never, jobs: {} as never, gate: {} as never, transport: {} as never, logger: {} as never,
-    identity: { encryptionPrivateKey: async () => requester.privateKey } as never,
+    api: {} as never, kubo: kubo as never, store: {} as never, captures: {} as never, jobs: {} as never, gate: {} as never, transport: {} as never, logger: { warn() {} } as never,
+    identity: { encryptionPrivateKey: async () => requester.privateKey, signPayload: async () => 'signed' } as never,
     config: { localDataPath: directory } as never,
   });
   return { job, runtime };
@@ -62,6 +65,64 @@ describe('a provider manifest of the wrong shape', () => {
     schema: 'kubus.spatial/1', type: 'gaussianSplat', id: 'sp1', artworkId: 'a1', captureId: 'c1', capturedAt: '2026-01-01T00:00:00Z',
     processing: { protocol: 'kubus.spatial-job/1', workerVersion: '1', reconstruction: { engine: 'nerfstudio', method: 'splatfacto', iterations: 10, outputFormat: 'ply' } },
   };
+  test.each(['{', 'null', '{}', 'missing'])('rebuilds a %s marker from verified bytes at every stage', async damage => {
+    const { job, runtime } = await jobWithManifest(valid);
+    const { directory: staged, record } = await runtime.stagePrivateOutput(job);
+    const marker = path.join(staged, 'verified.json');
+    const corrupt = () => damage === 'missing' ? fs.unlink(marker) : fs.writeFile(marker, damage);
+    const read = async () => JSON.parse(await fs.readFile(marker, 'utf8'));
+    blocks.clear(); // There is no provider copy to fetch.
+    await corrupt();
+    expect((await runtime.stagePrivateOutput(job)).record).toEqual(record);
+    expect(await read()).toEqual(record);
+    await corrupt();
+    await expect(runtime.signedAcknowledgement(job, true)).resolves.toMatchObject({ signature: 'signed' });
+    expect(await read()).toEqual(record);
+    await corrupt();
+    Object.assign(job, { state: 'COMPLETED' });
+    expect((await runtime.stagePrivateOutput(job)).record).toEqual(record);
+    expect(await read()).toEqual(record);
+  });
+
+  test('an unreadable, irreplaceable cache cannot strand a verified completed import', async () => {
+    const { job, runtime } = await jobWithManifest(valid);
+    const { directory: staged, record } = await runtime.stagePrivateOutput(job);
+    const marker = path.join(staged, 'verified.json');
+    await fs.unlink(marker);
+    await fs.mkdir(marker);
+    Object.assign(job, { state: 'COMPLETED' });
+    expect((await runtime.stagePrivateOutput(job)).record).toEqual(record);
+  });
+
+  test('a truncated marker cannot hide damaged bytes before or after acknowledgement', async () => {
+    const { job, runtime } = await jobWithManifest(valid);
+    const { directory: staged } = await runtime.stagePrivateOutput(job);
+    const damage = async () => {
+      await fs.writeFile(path.join(staged, 'verified.json'), '{');
+      await fs.writeFile(path.join(staged, 'spatial_preview'), 'variant bytEs');
+    };
+    await damage();
+    await runtime.stagePrivateOutput(job);
+    expect(await fs.readFile(path.join(staged, 'spatial_preview'), 'utf8')).toBe('variant bytes');
+    await damage();
+    Object.assign(job, { state: 'COMPLETED' });
+    await expect(runtime.stagePrivateOutput(job)).rejects.toMatchObject({ code: 'provider_output_missing' });
+  });
+
+  test.each(['missing', 'short', 'changed'])('a marker with %s staged bytes cannot authorize signing or import', async damage => {
+    const { job, runtime } = await jobWithManifest(valid);
+    const { directory: staged } = await runtime.stagePrivateOutput(job);
+    const file = path.join(staged, 'spatial_preview');
+    const corrupt = () => damage === 'missing' ? fs.unlink(file) : fs.writeFile(file, damage === 'short' ? 'x' : 'variant bytEs');
+    await corrupt();
+    await expect(runtime.signedAcknowledgement(job, true)).rejects.toMatchObject({ code: 'private_output_not_staged' });
+    await runtime.stagePrivateOutput(job);
+    expect(await fs.readFile(file, 'utf8')).toBe('variant bytes');
+    await corrupt();
+    Object.assign(job, { state: 'COMPLETED' });
+    await expect(runtime.stagePrivateOutput(job)).rejects.toMatchObject({ code: 'provider_output_missing' });
+  });
+
   test.each([
     ['a null variant', { ...valid, variants: [null] }],
     ['a null revision', { ...valid, variants: [{ cid: 'x', sizeBytes: 1, mimeType: 'a/b', format: 'f', role: 'spatial_preview' }], revision: null }],

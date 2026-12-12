@@ -15,8 +15,8 @@ import type { Logger } from '../logging/logger.js';
  */
 export const PROVIDER_CLEANUP_SCHEMA = 'kubus.provider-cleanup/1';
 
-export type CleanupItemStatus = 'deleted' | 'not_present' | 'failed';
-export type OutputPinStatus = 'released' | 'not_present' | 'failed';
+export type CleanupItemStatus = 'deleted' | 'not_present' | 'failed' | 'unresolved';
+export type OutputPinStatus = 'released' | 'not_present' | 'failed' | 'unresolved';
 export const TERMINAL_JOB_STATES = ['COMPLETED', 'FAILED', 'EXPIRED', 'DECLINED', 'CANCELLED', 'DISPUTED'] as const;
 
 export interface ProviderCleanupPayload {
@@ -30,6 +30,7 @@ export interface ProviderCleanupPayload {
   workerFinishedAt: string | null;
   cancelledAt: string | null;
   items: { decryptedInput: CleanupItemStatus; workDirectory: CleanupItemStatus; plaintextOutputs: CleanupItemStatus; sealedOutputs: CleanupItemStatus };
+  inputPins?: 'removed' | 'pending' | 'unresolved';
   outputPins: OutputPinStatus;
   state: 'complete' | 'failed';
   reason: string | null;
@@ -38,8 +39,8 @@ export interface ProviderCleanupPayload {
 
 export interface ProviderCleanupAttestation { payload: ProviderCleanupPayload; signature: string }
 
-const ITEM_STATUSES = new Set<string>(['deleted', 'not_present', 'failed']);
-const PIN_STATUSES = new Set<string>(['released', 'not_present', 'failed']);
+const ITEM_STATUSES = new Set<string>(['deleted', 'not_present', 'failed', 'unresolved']);
+const PIN_STATUSES = new Set<string>(['released', 'not_present', 'failed', 'unresolved']);
 const ITEM_KEYS = ['decryptedInput', 'workDirectory', 'plaintextOutputs', 'sealedOutputs'] as const;
 const REASON = /^[a-z0-9_:.-]{1,80}$/;
 
@@ -48,9 +49,9 @@ export function cleanupAttestationMessage(payload: ProviderCleanupPayload): Buff
   return Buffer.from(`${PROVIDER_CLEANUP_SCHEMA}\n${stableStringify(payload) ?? ''}`, 'utf8');
 }
 
-/** `complete` iff no item and no output pin failed. */
-export function cleanupState(items: ProviderCleanupPayload['items'], outputPins: OutputPinStatus): 'complete' | 'failed' {
-  return outputPins === 'failed' || Object.values(items).includes('failed') ? 'failed' : 'complete';
+/** Ordinary results have no pilot pin field. Private verification requires it before comparing states. */
+export function cleanupState(items: ProviderCleanupPayload['items'], outputPins: OutputPinStatus, inputPins?: ProviderCleanupPayload['inputPins']): 'complete' | 'failed' {
+  return (inputPins !== undefined && inputPins !== 'removed') || [outputPins, ...Object.values(items)].some(x => x === 'failed' || x === 'unresolved') ? 'failed' : 'complete';
 }
 
 function invalid(code: string): Error {
@@ -65,7 +66,7 @@ const isoOrNull = (value: unknown) => value === null || (typeof value === 'strin
  * The backend runs the same checks; the requester repeats them before it records the statement.
  */
 export function verifyProviderCleanupAttestation(
-  job: Pick<RemoteComputeJob, 'id' | 'providerNodeId' | 'inputHash' | 'state' | 'verification'>,
+  job: Pick<RemoteComputeJob, 'id' | 'providerNodeId' | 'inputHash' | 'state' | 'verification' | 'canonicalJobSpec'> & { outputCids?: string[]; providerCleanup?: unknown },
   attestation: unknown,
 ): ProviderCleanupPayload {
   const value = attestation as Partial<ProviderCleanupAttestation> | null;
@@ -78,7 +79,12 @@ export function verifyProviderCleanupAttestation(
   if (!(TERMINAL_JOB_STATES as readonly string[]).includes(job.state) || payload.finalState !== job.state) throw invalid('provider_cleanup_state_mismatch');
   const items = payload.items as ProviderCleanupPayload['items'] | undefined;
   if (!items || ITEM_KEYS.some(key => !ITEM_STATUSES.has(items[key])) || !PIN_STATUSES.has(payload.outputPins)) throw invalid('provider_cleanup_items_invalid');
-  if (payload.state !== cleanupState(items, payload.outputPins)) throw invalid('provider_cleanup_state_inconsistent');
+  // The requester verifies the attached statement. Detached ordinary statements keep the original wire format.
+  const privateOutput = isManagedJob(job) && (job.verification?.sameOwner === true || job.providerCleanup != null);
+  if ((privateOutput && job.outputCids?.length && [payload.outputPins, items.sealedOutputs, items.workDirectory, items.plaintextOutputs].includes('not_present')) ||
+      (privateOutput && ((payload.outputPins === 'released') !== (items.sealedOutputs === 'deleted'))) ||
+      ((privateOutput || payload.inputPins !== undefined) && !['removed', 'pending', 'unresolved'].includes(payload.inputPins ?? '')) ||
+      payload.state !== cleanupState(items, payload.outputPins, payload.inputPins)) throw invalid('provider_cleanup_state_inconsistent');
   if (payload.reason !== null && (typeof payload.reason !== 'string' || !REASON.test(payload.reason))) throw invalid('provider_cleanup_reason_invalid');
   if (typeof payload.receivedAt !== 'string' || !isoOrNull(payload.receivedAt) || typeof payload.completedAt !== 'string' || !isoOrNull(payload.completedAt) ||
       !isoOrNull(payload.workerStartedAt) || !isoOrNull(payload.workerFinishedAt) || !isoOrNull(payload.cancelledAt)) throw invalid('provider_cleanup_time_invalid');
@@ -246,6 +252,6 @@ export class ProviderCleanupAttestor {
   }
 }
 
-function isManagedJob(job: RemoteComputeJob): boolean {
+function isManagedJob(job: Pick<RemoteComputeJob, 'canonicalJobSpec'>): boolean {
   return (job.canonicalJobSpec?.processing as { outputMode?: unknown } | undefined)?.outputMode === 'kubus.private-output/1';
 }

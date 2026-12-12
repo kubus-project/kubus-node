@@ -57,7 +57,7 @@ export interface LocalJob {
    * the Node's own job record and is not part of the manifest, which can be pinned and published.
    */
   maskingDetail?: Record<string, unknown>;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; workerFailed?: true };
   createdAt: string;
   updatedAt: string;
   startedAt?: string;
@@ -730,7 +730,7 @@ export class JobRuntime {
       if (!response.ok) {
         // FastAPI reports the reason under `detail`, as a string or as a typed object.
         const failure = workerFailure(body, response.status);
-        throw Object.assign(new Error(failure.message), { code: failure.code });
+        throw Object.assign(new Error(failure.message), { code: failure.code, workerFailed: true });
       }
       // Nothing is imported, and no record is made, for a result whose faces the worker did not mask.
       const unmasked = missingMasking(job.input.maskFaces as { photos?: boolean; video?: boolean } | undefined, body.provenance);
@@ -761,6 +761,11 @@ export class JobRuntime {
         current.state = aborted ? 'cancelled' : 'failed';
         current.stage = aborted ? 'cancelled' : 'failed';
         current.error = { code: String((error as { code?: string }).code || (aborted ? 'cancelled' : 'job_failed')), message: String((error as Error).message || error) };
+        // A failed child alone is ambiguous: this catch also handles local storage and transport errors.
+        const remote = current.input.remoteComputeJobId;
+        if (typeof remote === 'string' && this.deps.store.snapshot().pilotProviders?.[remote] &&
+            ((error as { workerFailed?: boolean }).workerFailed || ['provider_face_review_required', 'face_masking_failed'].includes(current.error.code)))
+          current.error.workerFailed = true;
         current.completedAt = current.updatedAt = new Date().toISOString();
         current.logs.push({ at: current.updatedAt, level: aborted ? 'warn' : 'error', message: current.error.message });
       });
