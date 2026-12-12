@@ -55,7 +55,7 @@ async function tidyProvider(overrides: { sealedReleased?: boolean; plaintext?: '
   await store.update(state => {
     state.remoteJobs = { [jobId]: { backendJobId: jobId, role: 'provider', state: 'OUTPUT_READY', updatedAt: '', localJobId: localId,
       cleanup: { version: 1, inputCid: 'bafyinput', expiresAt: '2030-01-01T00:00:00.000Z', requested: true, plaintext: overrides.plaintext ?? 'complete',
-        inputPinReleasePending: false, receivedAt: '2026-11-27T09:01:00.000Z', decryptedInputRemoved: true } } };
+        inputPins: 'removed', inputPinReleasePending: false, receivedAt: '2026-11-27T09:01:00.000Z', decryptedInputRemoved: true } } };
     state.jobs = { [localId]: { id: localId, input: { remoteComputeJobId: jobId }, state: 'completed', startedAt: '2026-11-27T09:02:00.000Z', completedAt: '2026-11-27T09:30:00.000Z' } };
     state.jobCleanup = { [localId]: { version: 1, jobId: localId, type: 'spatial.reconstruct', state: overrides.workJournal ?? 'complete', workerAttempted: true, removed: overrides.workRemoved ?? true, updatedAt: '', ...(overrides.journalReason ? { reason: overrides.journalReason } : {}) } };
     state.privateComputeCids = { [cid]: { jobId, role: 'private_output', createdAt: '', pinOwner: `provider-output:${jobId}`, ...(overrides.sealedReleased === false ? {} : { releasedAt: '2026-11-27T09:40:00.000Z' }) } };
@@ -79,7 +79,7 @@ function payloadFor(overrides: Partial<ProviderCleanupPayload> = {}): ProviderCl
   return {
     schema: PROVIDER_CLEANUP_SCHEMA, jobId, providerNodeId, inputHash, finalState: 'COMPLETED', receivedAt: '2026-11-27T09:01:00.000Z',
     workerStartedAt: null, workerFinishedAt: null, cancelledAt: null,
-    items: { decryptedInput: 'deleted', workDirectory: 'deleted', plaintextOutputs: 'deleted', sealedOutputs: 'deleted' }, outputPins: 'released',
+    inputPins: 'removed', items: { decryptedInput: 'deleted', workDirectory: 'deleted', plaintextOutputs: 'deleted', sealedOutputs: 'deleted' }, outputPins: 'released',
     state: 'complete', reason: null, completedAt: '2026-11-27T10:00:00.000Z', ...overrides,
   };
 }
@@ -197,10 +197,27 @@ describe('provider cleanup attestor', () => {
     expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { finalState: 'FAILED', state: 'failed', items: { decryptedInput: 'failed', workDirectory: 'failed', plaintextOutputs: 'failed' } } } });
   });
 
-  it('a job that was declined before any data arrived is attested as not present everywhere', async () => {
+  it.each(['pending', 'unresolved'])('signs %s input pins even if no outputs exist', async inputPins => {
+    await tidyProvider();
+    await store.update(state => {
+      state.privateComputeCids = {};
+      Object.assign((state.remoteJobs![jobId] as { cleanup: object }).cleanup, { inputPins, inputPinReleasePending: true });
+    });
+    const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
+    await attestor(submit).attest(job('FAILED'));
+    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', inputPins, outputPins: 'not_present' } } });
+  });
+
+  it('does not turn a never accepted timeout into an outstanding provider hold', async () => {
+    const submit = vi.fn(async () => ({}));
+    await attestor(submit).attest(job('EXPIRED', { acceptedAt: null }));
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('absence of a journal does not prove pin removal', async () => {
     const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
     await attestor(submit).attest(job('DECLINED'));
-    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'complete', outputPins: 'not_present',
+    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', inputPins: 'unresolved', outputPins: 'not_present',
       items: { decryptedInput: 'not_present', workDirectory: 'not_present', plaintextOutputs: 'not_present', sealedOutputs: 'not_present' } } } });
   });
 

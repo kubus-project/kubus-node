@@ -17,7 +17,7 @@ afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
 });
 async function fixture(
-  failure: 'download' | 'decrypt' | 'create' | 'transition' | 'none' = 'none',
+  failure: 'download' | 'decrypt' | 'create' | 'transition' | 'none' = 'none', releaseEnabled = true,
 ) {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'kubus-provider-integration-'),
@@ -100,7 +100,7 @@ async function fixture(
       remoteComputeMaxQueueDepth: 1,
       remoteComputeMaxInputBytes: 1024,
       operatorToken: 'synthetic-token',
-      managedPinReleaseEnabled: true,
+      managedPinReleaseEnabled: releaseEnabled,
     } as never,
     kubo: { pinAdd, pinRm, pinLs: async () => ({ Keys: {} }), cat: async () => new Uint8Array(5) } as never,
     api: api as never,
@@ -186,6 +186,18 @@ it('successful preparation keeps readable source while the child is still active
   );
 });
 
+it.each([true, false])('keeps provider input cleanup open after release failure or disabled release (%s)', async enabled => {
+  const { poll, store, pinRm, api } = await fixture('none', enabled);
+  await poll();
+  if (enabled) pinRm.mockRejectedValue(new Error('offline'));
+  api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ id, state: 'FAILED' } as RemoteComputeJob] });
+  await poll();
+  expect((store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).cleanup).toMatchObject({
+    inputPinReleasePending: true, inputPins: enabled ? 'unresolved' : 'pending',
+  });
+  if (!enabled) expect(pinRm).not.toHaveBeenCalled();
+});
+
 it('releases only the provider owner while preserving a shared archive pin', async () => {
   const { poll, runtime, store, pinRm, api } = await fixture();
   await poll();
@@ -196,7 +208,7 @@ it('releases only the provider owner while preserving a shared archive pin', asy
   });
   api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ id, state: 'CANCELLED' } as RemoteComputeJob] });
   await poll();
-  expect((store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).cleanup?.inputPinReleasePending).toBe(false);
+  expect((store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).cleanup).toMatchObject({ inputPinReleasePending: true, inputPins: 'unresolved' });
   expect(Object.values(store.snapshot().managedPins!)[0]!.owners).not.toHaveProperty(provider.cleanup!.pinOwner!);
   expect(pinRm).not.toHaveBeenCalled();
   expect(runtime.cleanupDiagnostics().plaintextPending).toBe(0);

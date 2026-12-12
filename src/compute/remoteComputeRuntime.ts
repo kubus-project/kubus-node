@@ -23,7 +23,7 @@ import { effectiveComputeProviderSettings, validateComputeProviderSettings, type
 
 import { ProviderCleanup, type RemoteRuntimeRecord } from './providerCleanup.js';
 import { ProviderCleanupAttestor } from './providerCleanupAttestation.js';
-import { ManagedPins } from '../ipfs/managedPins.js';
+import { ManagedPins, canonicalPinCid } from '../ipfs/managedPins.js';
 import { jobIdPattern } from '../jobs/ownedWorkDirectory.js';
 import {
   PRIVATE_OUTPUT_PROTOCOL, openOutputBlob, outputCommitmentDigest, validatePrivateOutput, verifyingOutput, type PrivateOutputCommitment,
@@ -122,7 +122,8 @@ export class RemoteComputeRuntime {
     gate: NetworkParticipationGate; identity: ComputeIdentityService; transport: PrivatePayloadTransport; logger: Logger;
   }) {
     this.providerCleanup = new ProviderCleanup(deps.store, deps.jobs, deps.config.localDataPath, async (cid, owner) => {
-      await new ManagedPins(deps.kubo, deps.store, { allowUnpin: deps.config.managedPinReleaseEnabled === true }).release(cid, owner);
+      const result = await new ManagedPins(deps.kubo, deps.store, { allowUnpin: deps.config.managedPinReleaseEnabled === true }).release(cid, owner);
+      return result.pinRemoved ? 'removed' : result.reason === 'pin_release_activation_required' ? 'pending' : 'unresolved';
     });
     this.attestor = new ProviderCleanupAttestor({
       store: deps.store, nodeId: () => deps.store.snapshot().nodeId, logger: deps.logger,
@@ -492,7 +493,8 @@ export class RemoteComputeRuntime {
    */
   async releaseUnusedInput(inputCid: string): Promise<InputReleaseOutcome> {
     const record = this.deps.store.snapshot().privateComputeCids?.[inputCid];
-    if (!record || record.role !== 'encrypted_input' || !record.pinOwner || record.releasedAt) return { released: true };
+    if (!record || record.role !== 'encrypted_input' || !record.pinOwner) return { released: false, reason: 'unresolved' };
+    if (record.releasedAt) return { released: this.deps.store.snapshot().managedPins?.[canonicalPinCid(inputCid)]?.state === 'released' };
     return this.releaseInputPin(inputCid, record.pinOwner);
   }
 
@@ -501,13 +503,15 @@ export class RemoteComputeRuntime {
    * died before it learned the CID) finds the pin again this way. Not released while any of them is still held.
    */
   async releaseInputsOwnedBy(owner: string): Promise<InputReleaseOutcome> {
+    let found = false;
     let pending: InputReleaseOutcome | undefined;
     for (const [cid, record] of Object.entries(this.deps.store.snapshot().privateComputeCids || {})) {
-      if (record.role !== 'encrypted_input' || record.pinOwner !== owner || record.releasedAt) continue;
-      const outcome = await this.releaseInputPin(cid, owner);
-      if (!outcome.released) pending ??= outcome;
+      if (record.role !== 'encrypted_input' || record.pinOwner !== owner) continue;
+      found = true;
+      const outcome = await this.releaseUnusedInput(cid);
+      if (!outcome.released && (!pending || outcome.reason !== 'pin_release_activation_required')) pending = outcome;
     }
-    return pending ?? { released: true };
+    return pending ?? (found ? { released: true } : { released: false, reason: 'unresolved' });
   }
 
   /**
@@ -517,7 +521,7 @@ export class RemoteComputeRuntime {
    */
   private async releaseInputPin(cid: string, owner: string): Promise<InputReleaseOutcome> {
     const result = await new ManagedPins(this.deps.kubo, this.deps.store, { allowUnpin: this.deps.config.managedPinReleaseEnabled === true }).release(cid, owner);
-    if (result.reason === 'pin_release_activation_required') return { released: false, reason: result.reason };
+    if (!result.pinRemoved) return { released: false, reason: result.reason };
     await this.deps.store.update((state) => { const item = state.privateComputeCids?.[cid]; if (item) item.releasedAt = new Date().toISOString(); });
     return { released: true };
   }
@@ -837,7 +841,7 @@ export class RemoteComputeRuntime {
     const managed = new ManagedPins(this.deps.kubo, this.deps.store, { allowUnpin: this.deps.config.managedPinReleaseEnabled === true });
     for (const [cid, record] of Object.entries(this.deps.store.snapshot().privateComputeCids || {})) {
       if (record.role !== 'private_output' || record.jobId !== jobId || record.pinOwner !== owner || record.releasedAt) continue;
-      await managed.release(cid, owner);
+      if (!(await managed.release(cid, owner)).pinRemoved) continue;
       await this.deps.store.update(state => {
         const saved = state.privateComputeCids?.[cid];
         if (saved?.pinOwner === owner) saved.releasedAt = new Date().toISOString();
@@ -849,9 +853,7 @@ export class RemoteComputeRuntime {
     if (!['COMPLETED', 'DISPUTED', 'FAILED', 'CANCELLED', 'EXPIRED', 'DECLINED'].includes(job.state)) {
       throw localError(409, 'remote_compute_not_terminal');
     }
-    const owner = this.deps.store.snapshot().privateComputeCids?.[job.inputCid]?.pinOwner;
-    if (!owner) return { released: true }; // Legacy/manual ownership requires a separate migration.
-    return this.releaseInputPin(job.inputCid, owner);
+    return this.releaseUnusedInput(job.inputCid);
   }
 
   private async readRemoteCapture(id: string, directory: string): Promise<CaptureRecord> {

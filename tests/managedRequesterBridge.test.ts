@@ -110,6 +110,13 @@ function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDep
       return { reconstruction: view(), candidate: { ...dto(server.full!), lightweight: server.lightweight ? dto(server.lightweight) : null } };
     }),
     reconstructionCall: vi.fn(async (_id: string, action: string, body: Record<string, unknown>) => {
+      // Keep the action trace focused on state. The API spy retains the complete report for replay assertions.
+      if (action === 'cleanup') {
+        expect(body.sequence).toEqual(expect.any(Number));
+        expect(['pending', 'removed', 'unresolved']).toContain(body.pins);
+        if (body.state === 'complete') expect(body.pins).toBe('removed');
+        body = { nodeId: body.nodeId, state: body.state };
+      }
       calls.push({ action, body });
       if (action === 'progress') return attempt({ state: body.state as ManagedReconstruction['state'] });
       // Like the backend, never offers a provider the request excludes.
@@ -145,9 +152,9 @@ function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDep
       return { directory: staged, record: { binding: BINDING } };
     }),
     signedAcknowledgement: vi.fn(async (_job: RemoteComputeJob, accepted: boolean, reason?: string) => ({ payload: { accepted, reason }, signature: 'sig' })),
-    releaseInput: vi.fn(async (_job?: RemoteComputeJob): Promise<{ released: boolean; reason?: string } | undefined> => undefined),
-    releaseUnusedInput: vi.fn(async (_cid: string): Promise<{ released: boolean; reason?: string } | undefined> => undefined),
-    releaseInputsOwnedBy: vi.fn(async (_owner: string): Promise<{ released: boolean; reason?: string } | undefined> => undefined),
+    releaseInput: vi.fn(async (_job?: RemoteComputeJob): Promise<{ released: boolean; reason?: string } | undefined> => ({ released: true })),
+    releaseUnusedInput: vi.fn(async (_cid: string): Promise<{ released: boolean; reason?: string } | undefined> => ({ released: true })),
+    releaseInputsOwnedBy: vi.fn(async (_owner: string): Promise<{ released: boolean; reason?: string } | undefined> => ({ released: true })),
   };
   const prepareFn = vi.fn(async ({ outputDirectory }: { outputDirectory: string }): Promise<PrepareOutcome> => {
     if (prepareOutcome) return prepareOutcome;
@@ -167,7 +174,7 @@ function signedAttestation(overrides: Partial<ProviderCleanupPayload> = {}, key 
   const payload: ProviderCleanupPayload = {
     schema: PROVIDER_CLEANUP_SCHEMA, jobId, providerNodeId: providerA, inputHash: 'a'.repeat(64), finalState: 'COMPLETED', receivedAt: '2026-11-27T09:00:00.000Z',
     workerStartedAt: null, workerFinishedAt: null, cancelledAt: null,
-    items: { decryptedInput: 'deleted', workDirectory: 'deleted', plaintextOutputs: 'deleted', sealedOutputs: 'deleted' }, outputPins: 'released',
+    items: { decryptedInput: 'deleted', workDirectory: 'deleted', plaintextOutputs: 'deleted', sealedOutputs: 'deleted' }, inputPins: 'removed', outputPins: 'released',
     state: 'complete', reason: null, completedAt: '2026-11-27T10:00:00.000Z', ...overrides,
   };
   return { payload, signature: crypto.sign(null, cleanupAttestationMessage(payload), key).toString('base64') };
@@ -488,6 +495,7 @@ describe('managed requester bridge', () => {
   test('retention removes the local copies of attempts the backend lists', async () => {
     const { bridge, api } = makeBridge();
     await fs.mkdir(path.join(root(), 'set'), { recursive: true });
+    await fs.writeFile(path.join(root(), 'state.json'), '{"excludedProviders":[]}');
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId, '../escape'] });
     // Only a real attempt id is purged (and acknowledged); anything else the backend lists is ignored.
     expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
@@ -523,13 +531,13 @@ describe('full and lightweight delivery', () => {
     expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'complete' });
   });
 
-  test('a full file within the backend limit is its own preview, so a lightweight is not sent', async () => {
+  test('sends a 4 MiB preview with a 12 MiB full file', async () => {
     blobRoles = ['manifest', 'spatial_mobile', 'spatial_preview'];
-    resultFiles = { spatial_mobile: result, spatial_preview: lightResult, spatial_archive: null };
+    resultFiles = { spatial_mobile: Buffer.alloc(12 * 1024 * 1024), spatial_preview: Buffer.alloc(4 * 1024 * 1024), spatial_archive: null };
     const { bridge } = await prepared();
-    await bridge.advance(nodeId, processing());
-    expect(calls.find(call => call.action === 'candidate')!.body).not.toHaveProperty('lightweight');
-    expect(appended.every(item => item.variant === 'full')).toBe(true);
+    await bridge.advance(nodeId, bigAttempt());
+    expect(calls.find(call => call.action === 'candidate')!.body).toMatchObject({ lightweight: { sizeBytes: 4194304 } });
+    expect(appended.some(item => item.variant === 'lightweight')).toBe(true);
     expect(calls.at(-1)).toMatchObject({ action: 'cleanup', body: { state: 'complete' } });
   });
 
@@ -626,6 +634,14 @@ describe('full and lightweight delivery', () => {
 describe('legacy provider output', () => {
   const legacy = () => { blobRoles = ['manifest', 'spatial_archive']; resultFiles = { spatial_mobile: result, spatial_preview: null, spatial_archive: result }; };
   const eligible = (id: string) => ({ nodeId: id, encryptionPublicKey: 'k', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL });
+  test.each(['legacy', 'invalid'])('ends the restricted attempt on the first permanent %s rejection', async kind => {
+    const { bridge, remote } = makeBridge();
+    await bridge.advance(nodeId, attempt());
+    if (kind === 'legacy') legacy();
+    else remote.stagePrivateOutput.mockRejectedValueOnce(Object.assign(new Error('bad'), { code: 'private_output_signature_invalid' }));
+    await bridge.advance(nodeId, { ...processing(), ownerRoute: { artworkId: attempt().artworkId, requesterNodeId: nodeId, providerNodeId: providerA } });
+    expect(calls.slice(-2)).toMatchObject([{ action: 'failure', body: { code: kind === 'legacy' ? 'provider_output_outdated' : 'provider_output_invalid' } }, { action: 'cleanup' }]);
+  });
 
   test('a result with spatial_archive and no spatial_mobile is rejected as provider_output_outdated and never imported', async () => {
     legacy();
@@ -1229,6 +1245,7 @@ describe('face review gate', () => {
     return made;
   }
 
+
   test('a dataset with an image flagged for a human look never leaves the Node: no capture, no encryption, no provider', async () => {
     preparedRecord = flaggedRecord();
     const { bridge, captures, transport } = makeFlagged();
@@ -1628,6 +1645,57 @@ describe('requester cleanup is only complete when the pin was released', () => {
 describe('retention purge', () => {
   const stagedDir = (id = jobId) => path.join(dataRoot, 'private', 'remote-results', id);
 
+  test('restart removes only the interrupted job staging directory', async () => {
+    await finished();
+    for (const suffix of ['-x12345', '-unrelated']) {
+      await fs.mkdir(stagedDir(jobId + suffix));
+      await fs.writeFile(path.join(stagedDir(jobId + suffix), 'spatial_mobile'), 'synthetic');
+    }
+    const { bridge, api } = makeBridge();
+    api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    await bridge.purgeExpired(nodeId);
+    await expect(fs.stat(stagedDir(jobId + '-x12345'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await fs.stat(stagedDir(jobId + '-unrelated'))).isDirectory()).toBe(true);
+  });
+
+  test.each(['capture', 'listing'])('retains the capture reference on %s access errors', async kind => {
+    const { bridge, api, captures } = makeBridge();
+    await bridge.advance(nodeId, attempt());
+    const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+    if (kind === 'capture') captures.removeRemote.mockRejectedValueOnce(denied);
+    const original = fs.readdir;
+    const spy = vi.spyOn(fs, 'readdir');
+    if (kind === 'listing') spy.mockImplementation((async (dir: string) => {
+      if (dir === root()) throw denied;
+      return original(dir);
+    }) as typeof fs.readdir);
+    try {
+      api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+      expect(await bridge.purgeExpired(nodeId)).toEqual([]);
+      expect((await stateFile()).captureId).toBeTruthy();
+      expect(api.ackReconstructionRetention).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
+  });
+
+  test.each(['pending', 'failed', 'complete'])('retries the first %s report unchanged after restart', async state => {
+    const { bridge, api, remote } = makeBridge();
+    await bridge.advance(nodeId, attempt());
+    if (state !== 'complete') remote.releaseInput.mockResolvedValueOnce({ released: false,
+      reason: state === 'pending' ? 'pin_release_activation_required' : 'other_references' });
+    const send = api.reconstructionCall.getMockImplementation()!;
+    api.reconstructionCall.mockImplementation(async (id, action, body) => {
+      if (action === 'cleanup') throw new Error('offline');
+      return send(id, action, body);
+    });
+    await bridge.advance(nodeId, processing());
+    const report = (await stateFile()).cleanupReport;
+    expect(report).toMatchObject({ state, sequence: 1, pins: state === 'failed' ? 'unresolved' : state === 'pending' ? 'pending' : 'removed' });
+    const restarted = makeBridge();
+    await restarted.bridge.sweep(nodeId);
+    expect(restarted.api.reconstructionCall.mock.calls[0]).toEqual(api.reconstructionCall.mock.calls.at(-1));
+    expect((await stateFile()).cleanupReport).toBeUndefined();
+  });
+
   /** An attempt that finished (ready): it left a record with the provider job, and a staged result is put back. */
   async function finished() {
     const made = makeBridge();
@@ -1645,7 +1713,7 @@ describe('retention purge', () => {
     await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.stat(stagedDir())).rejects.toMatchObject({ code: 'ENOENT' });
     expect(captures.removeRemote).toHaveBeenCalledWith(`managed-${reconstructionId}`);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], [], expect.any(Array));
   });
 
   test('a staged result the attempt never recorded as finished (a crash while verifying) is removed too', async () => {
@@ -1667,7 +1735,7 @@ describe('retention purge', () => {
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
     await bridge.purgeExpired(nodeId);
     expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], [], expect.any(Array));
     await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
@@ -1678,12 +1746,12 @@ describe('retention purge', () => {
     api.reconstructionRetention.mockResolvedValue({ purge: [reconstructionId] });
     remote.releaseUnusedInput.mockRejectedValueOnce(new Error('kubo offline'));
     expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], [reconstructionId]);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], [reconstructionId], expect.any(Array));
     expect((await fs.stat(path.join(root(), 'state.json'))).isFile()).toBe(true);
     // The staged result and the capture are gone regardless: only the unreleased pin keeps the record.
     await expect(fs.stat(stagedDir())).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], [], expect.any(Array));
     await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
@@ -1698,7 +1766,7 @@ describe('retention purge', () => {
     api.ackReconstructionRetention.mockImplementation(async (_nodeId: string, ids: string[]) => { ids.forEach(id => acknowledged.add(id)); return { acknowledged: ids.length }; });
     remote.releaseUnusedInput.mockResolvedValue({ released: false, reason: 'pin_release_activation_required' });
     expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], []);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], [], expect.any(Array));
     await expect(fs.stat(path.join(root(), 'set'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.stat(stagedDir())).rejects.toMatchObject({ code: 'ENOENT' });
     const state = await stateFile();
@@ -1716,7 +1784,7 @@ describe('retention purge', () => {
     await bridge.purgeExpired(nodeId);
     await bridge.sweep(nodeId);
     expect((await fs.stat(root())).isDirectory()).toBe(true);
-    remote.releaseUnusedInput.mockResolvedValue(undefined);
+    remote.releaseUnusedInput.mockResolvedValue({ released: true });
     await bridge.sweep(nodeId);
     expect(remote.releaseUnusedInput).toHaveBeenLastCalledWith('bafyinput1');
     await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
@@ -1735,7 +1803,7 @@ describe('retention purge', () => {
     const restarted = makeBridge();
     await restarted.bridge.sweep(nodeId);
     expect(restarted.remote.releaseUnusedInput).not.toHaveBeenCalled();
-    expect(restarted.api.reconstructionCall).toHaveBeenCalledWith(reconstructionId, 'cleanup', { nodeId, state: 'complete' });
+    expect(restarted.api.reconstructionCall).toHaveBeenCalledWith(reconstructionId, 'cleanup', { nodeId, state: 'complete', sequence: 2, pins: 'removed' });
     await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
@@ -1756,28 +1824,52 @@ describe('retention purge', () => {
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
     remote.releaseUnusedInput.mockRejectedValueOnce(new Error('kubo offline'));
     expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], [reconstructionId]);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], [reconstructionId], expect.any(Array));
     expect((await fs.stat(root())).isDirectory()).toBe(true);
   });
 
   test('an unreadable record is neither purged nor acknowledged, and does not stop the others', async () => {
     const other = '1b6f6f0e-2d3c-4b8a-9a52-6c1f3e0d7a22';
     await fs.mkdir(path.join(dataRoot, 'private', 'reconstructions', other, 'set'), { recursive: true });
+    await fs.writeFile(path.join(dataRoot, 'private', 'reconstructions', other, 'state.json'), '{"excludedProviders":[]}');
     const { bridge, api } = await finished();
     await fs.writeFile(path.join(root(), 'state.json'), '{"half');
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId, other] });
     expect(await bridge.purgeExpired(nodeId)).toEqual([other]);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [other], [], []);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [other], [], [], expect.any(Array));
     expect(await fs.readFile(path.join(root(), 'state.json'), 'utf8')).toBe('{"half');
     // Whatever else it holds is unknown, but the raw sources are known and past retention.
     await expect(fs.stat(path.join(root(), 'set'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  test('an attempt that was already purged is acknowledged (the earlier acknowledgement was lost)', async () => {
+  test.each(['missing root', 'missing journal', '{}', '{'])('never clears pins after a %s', async loss => {
     const { bridge, api } = makeBridge();
+    await bridge.advance(nodeId, attempt());
+    expect((await stateFile()).heldInputs).toHaveLength(1);
+    if (loss === 'missing root') await fs.rm(root(), { recursive: true });
+    else if (loss === 'missing journal') await fs.unlink(path.join(root(), 'state.json'));
+    else await fs.writeFile(path.join(root(), 'state.json'), loss);
+    const restart = makeBridge();
+    restart.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId], cleanupSequences: { [reconstructionId]: 7 } } as { purge: string[] });
+    expect(await restart.bridge.purgeExpired(nodeId)).toEqual([]);
+    expect(restart.api.ackReconstructionRetention).not.toHaveBeenCalled();
+    expect(restart.api.reconstructionCall).toHaveBeenCalledWith(reconstructionId, 'cleanup',
+      { nodeId, state: 'failed', sequence: 8, pins: 'unresolved' });
+    expect(api.ackReconstructionRetention).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])('replays a lost ack after restart with committed=%s', async committed => {
+    const { bridge, api } = await finished();
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
-    expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
+    api.ackReconstructionRetention.mockRejectedValueOnce(new Error('offline'));
+    await bridge.purgeExpired(nodeId);
+    expect((await stateFile()).cleanupReport.purge).toBe(true);
+    const restart = makeBridge();
+    restart.api.reconstructionRetention.mockResolvedValueOnce({ purge: committed ? [] : [reconstructionId] });
+    await restart.bridge.purgeExpired(nodeId);
+    await restart.bridge.sweep(nodeId);
+    expect(restart.api.ackReconstructionRetention.mock.calls).toEqual(api.ackReconstructionRetention.mock.calls);
+    await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   test('a failed acknowledgement is logged, not thrown: the backend lists the attempt again next time', async () => {
@@ -1791,6 +1883,11 @@ describe('retention purge', () => {
   test('ids that are not attempt ids are never touched or acknowledged, and acknowledgements go out in batches of 100', async () => {
     const { bridge, api } = makeBridge();
     const ids = Array.from({ length: 120 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`);
+    for (const id of ids) {
+      const dir = path.join(dataRoot, 'private', 'reconstructions', id);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'state.json'), '{"excludedProviders":[]}');
+    }
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [...ids, '../escape'] });
     const purged = await bridge.purgeExpired(nodeId);
     expect(purged).toEqual(ids);

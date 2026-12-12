@@ -70,7 +70,7 @@ it('journals ownership before decryption and removes a partially created source 
 });
 it('retries pin release after restart without repeating successful plaintext cleanup', async () => {
   const { store, root, jobs, target, file } = await fixture();
-  const releasePin = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('synthetic pin RPC offline'));
+  const releasePin = vi.fn(async () => 'removed' as const).mockRejectedValueOnce(new Error('synthetic pin RPC offline'));
   const cleanup = new ProviderCleanup(store, jobs, root, releasePin);
   await cleanup.own(job());
   await readable(target);

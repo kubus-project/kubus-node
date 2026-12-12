@@ -54,7 +54,7 @@ const manifest = () => ({
   schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/16', artifactPolicy: 'blurred-only/1',
   artifacts: [{ kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' }],
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
-  images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
+  images: [{ name: 'photo_00000', input: 'photos/11111111-1111-4111-8111-111111111111.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });
 
 /** The attempt as the claim returns it now: this Node's own attempt, with the review's state the backend holds at this moment. */
@@ -149,6 +149,13 @@ function harness() {
       return { state: current.state ?? 'collecting' };
     }),
     reconstructionCall: vi.fn(async (id: string, action: string, body: Record<string, unknown>) => {
+      // Keep the action trace focused on state. The API spy retains the complete report for replay assertions.
+      if (action === 'cleanup') {
+        expect(body.sequence).toEqual(expect.any(Number));
+        expect(['pending', 'removed', 'unresolved']).toContain(body.pins);
+        if (body.state === 'complete') expect(body.pins).toBe('removed');
+        body = { nodeId: body.nodeId, state: body.state };
+      }
       calls.push({ id, action, body });
       if (action === 'progress') return claimView(id, { state: body.state as ManagedReconstruction['state'], cancelRequested: cancelled.has(id) });
       if (action.startsWith('mask-review')) return reviewRoute(id, action, body);
@@ -164,9 +171,9 @@ function harness() {
   const transport = { encryptCapture: vi.fn(async () => ({ inputCid: 'bafyinput1', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 1 } })) };
   const remote = {
     stagePrivateOutput: vi.fn(), signedAcknowledgement: vi.fn(),
-    releaseInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
-    releaseUnusedInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
-    releaseInputsOwnedBy: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
+    releaseInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
+    releaseUnusedInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
+    releaseInputsOwnedBy: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
   };
   const bridgeWith = (extra: Partial<ManagedRequesterDeps> = {}) => new ManagedRequesterBridge({
     api: api as never, nodeId: () => nodeId, dataRoot, prepare, cancelPrepare, captures: captures as never, transport: transport as never, remote: remote as never, logger, ...extra,

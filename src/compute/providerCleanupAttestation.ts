@@ -30,6 +30,7 @@ export interface ProviderCleanupPayload {
   workerFinishedAt: string | null;
   cancelledAt: string | null;
   items: { decryptedInput: CleanupItemStatus; workDirectory: CleanupItemStatus; plaintextOutputs: CleanupItemStatus; sealedOutputs: CleanupItemStatus };
+  inputPins: 'removed' | 'pending' | 'unresolved';
   outputPins: OutputPinStatus;
   state: 'complete' | 'failed';
   reason: string | null;
@@ -48,9 +49,9 @@ export function cleanupAttestationMessage(payload: ProviderCleanupPayload): Buff
   return Buffer.from(`${PROVIDER_CLEANUP_SCHEMA}\n${stableStringify(payload) ?? ''}`, 'utf8');
 }
 
-/** `complete` iff no item and no output pin failed. */
-export function cleanupState(items: ProviderCleanupPayload['items'], outputPins: OutputPinStatus): 'complete' | 'failed' {
-  return outputPins === 'failed' || Object.values(items).includes('failed') ? 'failed' : 'complete';
+/** Only verified input release and successful output and work cleanup can be complete. */
+export function cleanupState(items: ProviderCleanupPayload['items'], outputPins: OutputPinStatus, inputPins: ProviderCleanupPayload['inputPins']): 'complete' | 'failed' {
+  return inputPins !== 'removed' || outputPins === 'failed' || Object.values(items).includes('failed') ? 'failed' : 'complete';
 }
 
 function invalid(code: string): Error {
@@ -78,7 +79,8 @@ export function verifyProviderCleanupAttestation(
   if (!(TERMINAL_JOB_STATES as readonly string[]).includes(job.state) || payload.finalState !== job.state) throw invalid('provider_cleanup_state_mismatch');
   const items = payload.items as ProviderCleanupPayload['items'] | undefined;
   if (!items || ITEM_KEYS.some(key => !ITEM_STATUSES.has(items[key])) || !PIN_STATUSES.has(payload.outputPins)) throw invalid('provider_cleanup_items_invalid');
-  if (payload.state !== cleanupState(items, payload.outputPins)) throw invalid('provider_cleanup_state_inconsistent');
+  if (!['removed', 'pending', 'unresolved'].includes(payload.inputPins) ||
+      payload.state !== cleanupState(items, payload.outputPins, payload.inputPins)) throw invalid('provider_cleanup_state_inconsistent');
   if (payload.reason !== null && (typeof payload.reason !== 'string' || !REASON.test(payload.reason))) throw invalid('provider_cleanup_reason_invalid');
   if (typeof payload.receivedAt !== 'string' || !isoOrNull(payload.receivedAt) || typeof payload.completedAt !== 'string' || !isoOrNull(payload.completedAt) ||
       !isoOrNull(payload.workerStartedAt) || !isoOrNull(payload.workerFinishedAt) || !isoOrNull(payload.cancelledAt)) throw invalid('provider_cleanup_time_invalid');
@@ -105,7 +107,7 @@ export interface StoredCleanupAttestation extends ProviderCleanupAttestation {
 }
 
 type LocalJobView = { id?: string; input?: { remoteComputeJobId?: string }; startedAt?: string; completedAt?: string };
-type ProviderRecordView = { role?: string; localJobId?: string; cleanup?: { plaintext?: string; receivedAt?: string; decryptedInputRemoved?: boolean; requestedAt?: string } };
+type ProviderRecordView = { role?: string; localJobId?: string; cleanup?: { inputPins?: ProviderCleanupPayload['inputPins']; plaintext?: string; receivedAt?: string; decryptedInputRemoved?: boolean; requestedAt?: string } };
 
 const RETRY_BASE_MS = 5_000;
 const RETRY_MAX_MS = 15 * 60_000;
@@ -140,20 +142,21 @@ export class ProviderCleanupAttestor {
     if (!nodeId || job.providerNodeId !== nodeId) return;
     const state = this.deps.store.snapshot();
     const record = state.remoteJobs?.[job.id] as ProviderRecordView | undefined;
-    // A job this Node never journaled is only attested when it is a managed job it saw end recently: there was nothing to clean.
+    // The server explicitly identifies jobs never accepted. An absent local record alone proves nothing.
+    if (!record && job.acceptedAt === null && ['DECLINED', 'EXPIRED', 'CANCELLED'].includes(job.state)) return;
     if (record && (record.role !== 'provider' || !record.cleanup)) return;
     if (!record && (Date.now() - Date.parse(job.createdAt || '') > MAX_JOB_AGE_MS || !isManagedJob(job))) return;
     const stored = state.providerCleanupAttestations?.[job.id];
     if (stored?.status === 'rejected' || stored?.status === 'pending') return;
-    if (stored?.status === 'accepted' && stored.payload.state === 'complete') return;
+    if (stored?.status === 'accepted' && stored.payload.state === 'complete' && stored.payload.inputPins === 'removed') return;
     const evaluated = this.evaluate(job, record, state);
     // A `failed` statement is replaced only by a better one; the same failure again is not re-sent.
-    if (stored && evaluated.state === 'failed') return;
+    if (stored && evaluated.state === 'failed' && stored.payload.inputPins === evaluated.inputPins) return;
     const payload: ProviderCleanupPayload = {
       schema: PROVIDER_CLEANUP_SCHEMA, jobId: job.id, providerNodeId: nodeId, inputHash: job.inputHash, finalState: job.state,
       receivedAt: evaluated.receivedAt, workerStartedAt: evaluated.workerStartedAt, workerFinishedAt: evaluated.workerFinishedAt,
       cancelledAt: job.state === 'CANCELLED' ? (stored?.payload.cancelledAt ?? new Date(this.now()).toISOString()) : null,
-      items: evaluated.items, outputPins: evaluated.outputPins, state: evaluated.state, reason: evaluated.reason,
+      items: evaluated.items, inputPins: evaluated.inputPins, outputPins: evaluated.outputPins, state: evaluated.state, reason: evaluated.reason,
       completedAt: new Date(this.now()).toISOString(),
     };
     const signature = await this.deps.sign(payload);
@@ -234,11 +237,12 @@ export class ProviderCleanupAttestor {
     const sealedOutputs: CleanupItemStatus = !sealed.length ? 'not_present' : released ? 'deleted' : 'failed';
     const items = { decryptedInput, workDirectory, plaintextOutputs, sealedOutputs };
     const failedKey = ITEM_KEYS.find(key => items[key] === 'failed');
-    const resultState = cleanupState(items, outputPins);
+    const inputPins = record?.cleanup?.inputPins ?? 'unresolved';
+    const resultState = cleanupState(items, outputPins, inputPins);
     const timed = (value?: string) => (value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null);
     return {
-      items, outputPins, state: resultState,
-      reason: resultState === 'complete' ? (restartedWorker ? 'worker_restarted' : null) : failedKey ? `${failedKey.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)}_not_cleaned` : 'output_pins_not_released',
+      items, inputPins, outputPins, state: resultState,
+      reason: resultState === 'complete' ? (restartedWorker ? 'worker_restarted' : null) : failedKey ? `${failedKey.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)}_not_cleaned` : inputPins !== 'removed' ? 'input_pins_not_released' : 'output_pins_not_released',
       receivedAt: timed(record?.cleanup?.receivedAt) ?? timed(job.createdAt) ?? new Date(this.now()).toISOString(),
       workerStartedAt: timed(children.map(child => child.startedAt).filter(Boolean).sort()[0]),
       workerFinishedAt: timed(children.map(child => child.completedAt).filter(Boolean).sort().at(-1)),
