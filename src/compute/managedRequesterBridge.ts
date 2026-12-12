@@ -141,8 +141,9 @@ interface LocalState {
   providerCleanups?: Record<string, ProviderCleanupRecord>;
   /** What this requester reported for its own cleanup of the attempt: everything released (`complete`), a pin still held because release is switched off (`pending`), or a step that failed (`failed`). */
   requesterCleanup?: 'complete' | 'pending' | 'failed';
-  /** Retention acknowledged this attempt while an input pin was still held (release switched off); the sweep removes the record once the pin is released. */
+  /** Source deletion is independent of pin release and of the backend receiving the acknowledgement. */
   sourcesPurged?: boolean;
+  finalReportPending?: boolean;
   /**
    * Where the attempt's mask review stands on this Node, so every step resumes after a restart. `collected`: the review set
    * is held here; `uploaded`: every blurred thumbnail the backend lacks is stored, and `ready` is called or about to be (its answer is
@@ -577,34 +578,41 @@ export class ManagedRequesterBridge {
   }
 
   /**
-   * Purges every attempt the backend lists as past retention, then tells the backend which ones are gone. An attempt is
-   * acknowledged only after everything it held here is released: its input pins (unused and job-held), the decrypted
-   * provider results staged for it, its prepared capture and its root. One whose pins cannot be released yet, or whose
-   * record cannot be read, is kept and not acknowledged, so the next purge tries again. Returns the purged ids.
+   * Acknowledge deleted sources and work separately from pins. Unreadable records and failed work
+   * removal stay on the retention list. The sweep owns retries for acknowledged pin holds.
    */
   async purgeExpired(nodeId: string): Promise<string[]> {
     const { purge } = await this.deps.api.reconstructionRetention(nodeId);
     const purged: string[] = [];
+    const pending = new Set<string>();
+    const failed = new Set<string>();
     for (const id of purge) {
       if (!UUID.test(id)) continue;
       try {
-        if (await this.purgeAttempt(id)) purged.push(id);
+        const outcome = await this.purgeAttempt(id);
+        if (outcome === 'pending' || outcome === 'pin_failed') pending.add(id);
+        if (outcome === 'pin_failed') failed.add(id);
+        if (outcome !== 'failed') purged.push(id);
       } catch (error) {
         this.deps.logger.warn({ code: 'managed_requester_purge_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'requester attempt could not be purged; it stays for the next pass');
       }
     }
     for (let offset = 0; offset < purged.length; offset += ACK_BATCH) {
       const batch = purged.slice(offset, offset + ACK_BATCH);
-      await this.deps.api.ackReconstructionRetention(nodeId, batch)
+      const pins = batch.filter(id => pending.has(id));
+      await this.deps.api.ackReconstructionRetention(nodeId, batch, pins, pins.filter(id => failed.has(id)))
         .catch(error => this.deps.logger.warn({ code: 'managed_requester_retention_ack_failed', error: String((error as Error)?.message || error) }, 'retention acknowledgement failed; the backend lists the attempts again'));
     }
     return purged;
   }
 
-  private async purgeAttempt(id: string): Promise<boolean> {
+  private async purgeAttempt(id: string): Promise<CleanupOutcome | 'pin_failed'> {
     const directory = this.root(id);
     // Already gone: only the acknowledgement was lost.
-    if (!(await fs.stat(directory).then(() => true, () => false))) return true;
+    try { await fs.stat(directory); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'complete';
+      throw error;
+    }
     let state: LocalState;
     try { state = await this.readState(id); } catch (error) {
       if ((error as { code?: string })?.code !== 'reconstruction_state_unreadable') throw error;
@@ -613,34 +621,25 @@ export class ManagedRequesterBridge {
       this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: id }, 'attempt record cannot be read; not purged');
       await this.removeSources(id);
       await this.removeReview(id);
-      return false;
+      return 'failed';
     }
-    const outcome = await this.cleanupAttempt(id, state).catch(error => {
+    const outcome = state.finalReportPending ? 'complete' : await this.cleanupAttempt(id, state).catch(error => {
       this.deps.logger.warn({ code: 'managed_requester_purge_cleanup_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'attempt cleanup failed during purge');
       return 'failed' as CleanupOutcome;
     });
-    // The artist's raw photos and clips are deleted at retention whatever else is still held: a pin that cannot be released
-    // (release switched off, Kubo down) keeps only the record, with the CID, unacknowledged, so the next pass retries it.
+    // Delete raw photos and clips at retention even when release failed.
     await this.removeSources(id);
-    if (outcome === 'failed') return false;
-    if (outcome === 'pending') {
-      // Pin release is switched off (a deliberate state, not an error): the sources, results and work files are gone, so the
-      // attempt is acknowledged and the backend's retention list moves on; waiting for a pin that may never release would
-      // keep the oldest rows listed for ever and starve every later attempt. The pin stays tracked in the record, and the
-      // sweep releases it and removes the record once release works.
+    if (outcome === 'failed') return 'failed';
+    if (outcome === 'pending' || outcome === 'pin_failed') {
+      const status = outcome === 'pending' ? 'pending' : 'failed';
       const current = await this.readState(id);
-      if (current.requesterCleanup !== 'pending' || !current.sourcesPurged) {
-        await this.writeState(id, { ...current, requesterCleanup: 'pending', sourcesPurged: true });
-        const nodeId = this.deps.nodeId();
-        if (current.requesterCleanup !== 'pending' && nodeId) {
-          await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: 'pending' })
-            .catch(error => this.deps.logger.warn({ code: 'managed_requester_cleanup_report_failed', error: String((error as Error).message) }, 'requester cleanup could not be reported'));
-        }
+      if (current.requesterCleanup !== status || !current.sourcesPurged) {
+        await this.writeState(id, { ...current, requesterCleanup: status, sourcesPurged: true });
       }
-      return true;
+      return outcome;
     }
     await fs.rm(directory, { recursive: true, force: true });
-    return true;
+    return 'complete';
   }
 
   /** Deletes the verified raw source copies of an attempt (the `set` directory); the record and everything else stay. */
@@ -685,7 +684,7 @@ export class ManagedRequesterBridge {
    * prepared capture and its work files. The source copies and the record stay (retention removes them). Reports
    * `pending` when a pin is still held because pin release is switched off, `failed` when a step failed.
    */
-  private async cleanupAttempt(id: string, state: LocalState): Promise<CleanupOutcome> {
+  private async cleanupAttempt(id: string, state: LocalState): Promise<CleanupOutcome | 'pin_failed'> {
     let outcome: CleanupOutcome = 'complete';
     const entries = Array.from(new Set([
       ...(state.unusedInputs ?? []), ...(state.heldInputs ?? []),
@@ -703,10 +702,10 @@ export class ManagedRequesterBridge {
       await this.removeStaged(id);
       await this.purgeWork(id, state.captureId);
     } catch (error) {
-      outcome = 'failed';
       this.deps.logger.warn({ code: 'managed_requester_work_purge_failed', error: String((error as Error).message) }, 'requester work files remain for retention');
+      return 'failed';
     }
-    return outcome;
+    return outcome === 'failed' ? 'pin_failed' : outcome;
   }
 
   /**
@@ -794,13 +793,17 @@ export class ManagedRequesterBridge {
    */
   private async sweepRelease(nodeId: string, id: string, state: LocalState): Promise<void> {
     this.reviewCheckedAt.delete(id);
-    const outcome = await this.cleanupAttempt(id, state);
+    const result = state.finalReportPending ? 'complete' : await this.cleanupAttempt(id, state);
+    const outcome = result === 'pin_failed' ? 'failed' : result;
     if (outcome === state.requesterCleanup) return;
-    await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
-    await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: outcome })
-      .catch(error => this.deps.logger.warn({ code: 'managed_requester_cleanup_report_failed', error: String((error as Error).message) }, 'requester cleanup could not be reported'));
+    // Keep the previous retryable state until the server confirms the final report.
+    if (state.sourcesPurged && outcome === 'complete' && !state.finalReportPending) {
+      await this.writeState(id, { ...(await this.readState(id)), finalReportPending: true });
+    }
+    await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: outcome });
     // Retention already acknowledged this attempt and nothing lists it again: with its last pin released, the record goes.
     if (outcome === 'complete' && state.sourcesPurged) await fs.rm(this.root(id), { recursive: true, force: true });
+    else await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
   }
 
   /**
@@ -1849,12 +1852,19 @@ export class ManagedRequesterBridge {
       await this.failPrepared(nodeId, attempt, gate.kind === 'flagged' ? 'face_review_required' : 'face_masking_failed', gate.kind === 'flagged' ? this.faceReviewInputs(inputs) : inputs, {}, state.captureId);
       return;
     }
+    const route = attempt.ownerRoute;
+    if (route != null && (route.artworkId !== attempt.artworkId || route.requesterNodeId !== nodeId ||
+        !UUID.test(route.providerNodeId) || route.providerNodeId === nodeId || !attempt.maskReview?.required)) {
+      throw new Error('managed_owner_route_invalid');
+    }
+    const excludeNodeIds = await this.excludedNow(attempt.id, state);
     const nodes = await this.deps.api.reconstructionCall<ComputeCandidate[]>(attempt.id, 'providers', {
-      nodeId, inputBytes: state.inputBytes, excludeNodeIds: await this.excludedNow(attempt.id, state),
+      nodeId, inputBytes: state.inputBytes, excludeNodeIds,
     });
     // Only a provider whose worker writes the full and lightweight variants (`kubus.spatial-output/2`) is eligible;
     // one that does not report it is a legacy provider and would return the raw training file.
     const provider = (Array.isArray(nodes) ? nodes : []).find(node =>
+      (route == null || (node.nodeId === route.providerNodeId && !excludeNodeIds.includes(node.nodeId))) &&
       node.privateOutputProtocol === PRIVATE_OUTPUT_PROTOCOL && node.spatialOutputProtocol === SPATIAL_OUTPUT_PROTOCOL);
     if (!provider) {
       // Also renews the lease while no eligible provider has capacity. The backend refuses this report while a job bound to the
@@ -1866,6 +1876,8 @@ export class ManagedRequesterBridge {
       return;
     }
     const encrypted = await this.inputFor(nodeId, attempt.id, state, provider, attempt.maskReview?.required === true);
+    // Recovery can return a descriptor held by an earlier job. Never replay it across routes.
+    if (route && encrypted.providerNodeId !== route.providerNodeId) throw new Error('managed_owner_route_invalid');
     try {
       await this.deps.api.reconstructionCall(attempt.id, 'compute-job', {
         nodeId, providerNodeId: encrypted.providerNodeId, type: 'spatial.reconstruct',

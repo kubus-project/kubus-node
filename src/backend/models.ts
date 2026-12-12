@@ -217,6 +217,7 @@ export interface ComputeCandidate {
 
 /** One reconstruction attempt as the managed requester sees it: digests and sizes, never file names or the artist. */
 export interface ManagedReconstruction {
+  ownerRoute?: { artworkId: string; requesterNodeId: string; providerNodeId: string } | null;
   id: string;
   artworkId: string;
   attempt: number;
