@@ -5,6 +5,17 @@ import { BearerAuthProvider } from '../src/backend/operatorAuth.js';
 afterEach(() => vi.restoreAllMocks());
 
 describe('KubusApiClient', () => {
+  it('sends the latest generation on JSON and binary calls for the claimed attempt only', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ success: true, data: { id: 'attempt', claimGeneration: 7 } })));
+    const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('synthetic'), retries: 0 });
+    await client.claimReconstruction('requester');
+    await client.readReconstructionChunk('attempt', 'file', 0, 'requester');
+    await client.reconstructionCall('attempt', 'progress', {});
+    await client.reconstructionCall('other', 'cleanup', {});
+    expect(fetch.mock.calls.map(([, options]) => new Headers(options?.headers).get('X-Kubus-Claim-Generation')))
+      .toEqual([null, '7', '7', null]);
+  });
   it('constructs bearer requests and unwraps data', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ success: true, data: { ok: true } })));
     const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('secret'), retries: 0 });

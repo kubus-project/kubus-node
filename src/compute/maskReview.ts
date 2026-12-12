@@ -40,7 +40,7 @@ const IMAGE_NAME = /^(photo|video)_[0-9]{5}$/;
 
 export type MaskReviewUploadKind = 'thumb';
 
-/** One region the masker filled (`masked`) or flagged without filling (`flagged`), as fractions of the upright image. */
+/** Both masked and flagged regions are filled. Flagged regions also require an artist decision. */
 export interface ReviewRegion {
   index: number;
   kind: 'masked' | 'flagged';
@@ -81,8 +81,9 @@ export interface ReviewUpload {
  * limits, or a typed artifact refusal for anything that could name a path outside the blurred-only set. A worker set that fails
  * here is one the Node will not send.
  */
+const fail = (code = 'mask_review_manifest_invalid'): never => { throw Object.assign(new Error(code), { code }); };
 export function validateReviewManifest(raw: unknown): ReviewManifest {
-  const fail = (code = 'mask_review_manifest_invalid'): never => { throw Object.assign(new Error(code), { code }); };
+
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail();
   const manifest = raw as Partial<ReviewManifest>;
   if (manifest.schema !== MASK_REVIEW_SET_SCHEMA || !Array.isArray(manifest.images)) fail();
@@ -158,7 +159,19 @@ export function expectedReviewUploads(manifest: ReviewManifest): ReviewUpload[] 
 
 /** Both the wire-size check and the POST use the complete, validated covered-only set. */
 export function backendReviewManifest(manifest: ReviewManifest): ReviewManifest {
-  return validateReviewManifest(manifest);
+  const { schema, workerVersion, artifactPolicy, artifacts, images } = validateReviewManifest(manifest);
+  const id = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}';
+  const photo = new RegExp(`^photos/${id}[.](jpg|png)$`);
+  const frame = new RegExp(`^videos/${id}[.](mp4|mov)$`);
+  return {
+    schema, workerVersion, artifactPolicy,
+    artifacts: artifacts.map(({ kind, name, relative }) => ({ kind, name, relative })),
+    images: images.map(({ name, input, kind, width, height, seconds, regions }) => {
+      if (!(kind === 'frame' ? frame : photo).test(input)) fail();
+      return { name, input, kind, width, height, ...(kind === 'frame' ? { seconds } : {}),
+        regions: regions.map(({ index, kind, box }) => ({ index, kind, box })) };
+    }),
+  };
 }
 
 /** Validate both the manifest's own artifact list and every entry found on disk. */

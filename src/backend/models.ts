@@ -217,6 +217,7 @@ export interface ComputeCandidate {
 
 /** One reconstruction attempt as the managed requester sees it: digests and sizes, never file names or the artist. */
 export interface ManagedReconstruction {
+  claimGeneration?: number;
   ownerRoute?: { artworkId: string; requesterNodeId: string; providerNodeId: string } | null;
   id: string;
   artworkId: string;
@@ -259,6 +260,7 @@ export interface RemoteComputeJob {
   jobSpecHash: string;
   state: string;
   createdAt: string;
+  acceptedAt?: string | null;
   expiresAt: string;
   outputManifestCid?: string | null;
   outputCids: string[];

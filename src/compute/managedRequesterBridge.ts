@@ -81,7 +81,7 @@ export interface ProviderCleanupRecord {
   inputHash?: string;
   providerSigningPublicKey?: string;
   code?: string;
-  attestation?: Pick<ProviderCleanupPayload, 'state' | 'items' | 'outputPins' | 'reason' | 'completedAt' | 'finalState'> & { verifiedAt: string };
+  attestation?: Pick<ProviderCleanupPayload, 'state' | 'items' | 'inputPins' | 'outputPins' | 'reason' | 'completedAt' | 'finalState'> & { verifiedAt: string };
 }
 
 /**
@@ -143,7 +143,9 @@ interface LocalState {
   requesterCleanup?: 'complete' | 'pending' | 'failed';
   /** Source deletion is independent of pin release and of the backend receiving the acknowledgement. */
   sourcesPurged?: boolean;
-  finalReportPending?: boolean;
+  cleanupSequence?: number;
+  cleanupReport?: CleanupReport;
+  cleanupPins?: CleanupReport['pins'];
   /**
    * Where the attempt's mask review stands on this Node, so every step resumes after a restart. `collected`: the review set
    * is held here; `uploaded`: every blurred thumbnail the backend lacks is stored, and `ready` is called or about to be (its answer is
@@ -165,7 +167,7 @@ interface LocalState {
   reviewFailure?: { code: string; feedback: Record<string, unknown> };
 }
 
-/** The backend refuses a lightweight companion for a full file at or under this size; the full file serves as its own preview. */
+/** A companion must fit this limit and be strictly smaller than the full file. */
 export const LIGHTWEIGHT_MAX_BYTES = 20 * 1024 * 1024;
 const ATTESTATION_RETRY_BASE_MS = 60_000;
 const ATTESTATION_RETRY_MAX_MS = 30 * 60_000;
@@ -309,6 +311,22 @@ function reviewedRouteCode(code: string): string {
 const PROVIDER_FACE_REVIEW = 'provider_face_review_required';
 export const DEFAULT_PROVIDER_EXCLUSION_MS = 10 * 60_000;
 type CleanupOutcome = 'complete' | 'pending' | 'failed';
+interface CleanupReport {
+  id: string;
+  sequence: number;
+  state: CleanupOutcome;
+  pins: 'removed' | 'pending' | 'unresolved';
+  purge: boolean;
+}
+
+function pinStatus(outcome: CleanupOutcome): CleanupReport['pins'] {
+  return outcome === 'complete' ? 'removed' : outcome === 'pending' ? 'pending' : 'unresolved';
+}
+
+function missingOnly(error: unknown): string[] {
+  if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+  return [];
+}
 const WORSE: Record<CleanupOutcome, number> = { complete: 0, pending: 1, failed: 2 };
 const worse = (a: CleanupOutcome, b: CleanupOutcome): CleanupOutcome => (WORSE[b] > WORSE[a] ? b : a);
 
@@ -582,64 +600,88 @@ export class ManagedRequesterBridge {
    * removal stay on the retention list. The sweep owns retries for acknowledged pin holds.
    */
   async purgeExpired(nodeId: string): Promise<string[]> {
-    const { purge } = await this.deps.api.reconstructionRetention(nodeId);
-    const purged: string[] = [];
-    const pending = new Set<string>();
-    const failed = new Set<string>();
+    const { purge, cleanupSequences } = await this.deps.api.reconstructionRetention(nodeId);
+    const reports: CleanupReport[] = [];
     for (const id of purge) {
       if (!UUID.test(id)) continue;
       try {
-        const outcome = await this.purgeAttempt(id);
-        if (outcome === 'pending' || outcome === 'pin_failed') pending.add(id);
-        if (outcome === 'pin_failed') failed.add(id);
-        if (outcome !== 'failed') purged.push(id);
+        const report = await this.purgeAttempt(id);
+        if (report?.purge) reports.push(report);
+        else if (report) await this.deliver(nodeId, [report]);
+        else if (cleanupSequences?.[id] !== undefined) {
+          // A lost journal has no trustworthy local sequence. Revoke any earlier clearance
+          // using the server snapshot and leave the retention offer open for reconciliation.
+          await this.deps.api.reconstructionCall(id, 'cleanup', {
+            nodeId, sequence: cleanupSequences[id]! + 1, state: 'failed', pins: 'unresolved',
+          });
+        }
       } catch (error) {
         this.deps.logger.warn({ code: 'managed_requester_purge_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'requester attempt could not be purged; it stays for the next pass');
       }
     }
-    for (let offset = 0; offset < purged.length; offset += ACK_BATCH) {
-      const batch = purged.slice(offset, offset + ACK_BATCH);
-      const pins = batch.filter(id => pending.has(id));
-      await this.deps.api.ackReconstructionRetention(nodeId, batch, pins, pins.filter(id => failed.has(id)))
-        .catch(error => this.deps.logger.warn({ code: 'managed_requester_retention_ack_failed', error: String((error as Error)?.message || error) }, 'retention acknowledgement failed; the backend lists the attempts again'));
+    for (let offset = 0; offset < reports.length; offset += ACK_BATCH) {
+      await this.deliver(nodeId, reports.slice(offset, offset + ACK_BATCH))
+        .catch(error => this.deps.logger.warn({ code: 'managed_requester_retention_ack_failed', error: String(error) }, 'retention acknowledgement remains queued'));
     }
-    return purged;
+    return reports.map(report => report.id);
   }
 
-  private async purgeAttempt(id: string): Promise<CleanupOutcome | 'pin_failed'> {
-    const directory = this.root(id);
-    // Already gone: only the acknowledgement was lost.
-    try { await fs.stat(directory); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'complete';
-      throw error;
+  private async queueCleanup(id: string, state: CleanupOutcome, purge: boolean, pins = pinStatus(state)): Promise<CleanupReport> {
+    const current = await this.readState(id);
+    const sequence = (current.cleanupSequence ?? 0) + 1;
+    const report = { id, sequence, state, pins, purge };
+    await this.writeState(id, { ...current, cleanupSequence: sequence, cleanupReport: report, cleanupPins: pins,
+      requesterCleanup: state, sourcesPurged: purge || current.sourcesPurged });
+    return report;
+  }
+
+  private async deliver(nodeId: string, reports: CleanupReport[]): Promise<void> {
+    const first = reports[0]!;
+    if (first.purge) {
+      const ids = reports.map(item => item.id);
+      const pending = reports.filter(item => item.pins !== 'removed');
+      const result = await this.deps.api.ackReconstructionRetention(nodeId, ids, pending.map(item => item.id),
+        pending.filter(item => item.state === 'failed').map(item => item.id), reports);
+      if (result.acknowledged !== ids.length) throw new Error('incomplete_retention_ack');
+    } else {
+      const { id, state, sequence, pins } = first;
+      await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state, sequence, pins });
     }
+    for (const report of reports) {
+      const current = await this.readState(report.id, true);
+      if (current.cleanupReport?.sequence !== report.sequence) continue;
+      if (current.sourcesPurged && report.state === 'complete' && report.pins === 'removed') {
+        await fs.rm(this.root(report.id), { recursive: true, force: true });
+      } else {
+        await this.writeState(report.id, { ...current, cleanupReport: undefined });
+      }
+    }
+  }
+
+  private async purgeAttempt(id: string): Promise<CleanupReport | undefined> {
     let state: LocalState;
-    try { state = await this.readState(id); } catch (error) {
+    try { state = await this.readState(id, true); } catch (error) {
       if ((error as { code?: string })?.code !== 'reconstruction_state_unreadable') throw error;
       // What it holds (pins, staged results) cannot be known: it is left for review, neither purged nor acknowledged.
       // Raw source and review files are known and past retention, so they go regardless.
       this.deps.logger.warn({ code: 'reconstruction_state_unreadable', reconstructionId: id }, 'attempt record cannot be read; not purged');
       await this.removeSources(id);
       await this.removeReview(id);
-      return 'failed';
+      return undefined;
     }
-    const outcome = state.finalReportPending ? 'complete' : await this.cleanupAttempt(id, state).catch(error => {
+    if (state.cleanupReport?.purge) return state.cleanupReport;
+    const outcome = await this.cleanupAttempt(id, state).catch(error => {
       this.deps.logger.warn({ code: 'managed_requester_purge_cleanup_failed', reconstructionId: id, error: String((error as Error)?.message || error) }, 'attempt cleanup failed during purge');
       return 'failed' as CleanupOutcome;
     });
     // Delete raw photos and clips at retention even when release failed.
     await this.removeSources(id);
-    if (outcome === 'failed') return 'failed';
-    if (outcome === 'pending' || outcome === 'pin_failed') {
-      const status = outcome === 'pending' ? 'pending' : 'failed';
-      const current = await this.readState(id);
-      if (current.requesterCleanup !== status || !current.sourcesPurged) {
-        await this.writeState(id, { ...current, requesterCleanup: status, sourcesPurged: true });
-      }
-      return outcome;
+
+    if (outcome === 'failed') {
+      const current = await this.readState(id, true);
+      return this.queueCleanup(id, 'failed', false, current.cleanupPins ?? 'unresolved');
     }
-    await fs.rm(directory, { recursive: true, force: true });
-    return 'complete';
+    return this.queueCleanup(id, outcome === 'pin_failed' ? 'failed' : outcome, true);
   }
 
   /** Deletes the verified raw source copies of an attempt (the `set` directory); the record and everything else stay. */
@@ -696,8 +738,8 @@ export class ManagedRequesterBridge {
       else outcome = worse(outcome, released);
     }
     try {
-      // A run an earlier process left going is stopped before its work directories are removed; if it cannot be stopped, they stay
-      // for the next pass, as they do when a pin cannot be released.
+      await this.writeState(id, { ...(await this.readState(id)), cleanupPins: pinStatus(outcome) });
+      // Stop an inherited worker before touching its directories.
       await this.stopInheritedRun(id);
       await this.removeStaged(id);
       await this.purgeWork(id, state.captureId);
@@ -742,12 +784,13 @@ export class ManagedRequesterBridge {
 
   /** One attempt's pass of the sweep (see sweep). Its failure is handled by the caller, so it cannot stop the other attempts. */
   private async sweepAttempt(nodeId: string, id: string, abandonedAfter: number, reviewAbandonedAfter: number): Promise<void> {
-    const state = await this.readState(id).catch(() => null);
+    const state = await this.readState(id, true).catch(() => null);
     if (!state) {
       // A record that cannot be read names nothing it holds, but its review files go all the same.
       await this.removeReview(id);
       return;
     }
+    if (state.cleanupReport) return this.deliver(nodeId, [state.cleanupReport]);
     if (state.requesterCleanup === 'complete') return;
     const finished = state.requesterCleanup !== undefined;
     if (!finished && this.isParked(state)) {
@@ -793,17 +836,11 @@ export class ManagedRequesterBridge {
    */
   private async sweepRelease(nodeId: string, id: string, state: LocalState): Promise<void> {
     this.reviewCheckedAt.delete(id);
-    const result = state.finalReportPending ? 'complete' : await this.cleanupAttempt(id, state);
+    const result = await this.cleanupAttempt(id, state);
     const outcome = result === 'pin_failed' ? 'failed' : result;
-    if (outcome === state.requesterCleanup) return;
-    // Keep the previous retryable state until the server confirms the final report.
-    if (state.sourcesPurged && outcome === 'complete' && !state.finalReportPending) {
-      await this.writeState(id, { ...(await this.readState(id)), finalReportPending: true });
-    }
-    await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: outcome });
-    // Retention already acknowledged this attempt and nothing lists it again: with its last pin released, the record goes.
-    if (outcome === 'complete' && state.sourcesPurged) await fs.rm(this.root(id), { recursive: true, force: true });
-    else await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome });
+    const pins = (await this.readState(id)).cleanupPins ?? 'unresolved';
+    if (outcome === state.requesterCleanup && pins === state.cleanupPins) return;
+    await this.deliver(nodeId, [await this.queueCleanup(id, outcome, false, pins)]);
   }
 
   /**
@@ -979,21 +1016,28 @@ export class ManagedRequesterBridge {
   private async reopen(id: string): Promise<void> {
     const state = await this.readState(id);
     if (state.requesterCleanup === undefined) return;
-    const { requesterCleanup: _earlier, ...rest } = state;
+    const { requesterCleanup: _earlier, cleanupReport: _superseded, ...rest } = state;
     await this.writeState(id, rest);
   }
 
-  private async readState(id: string): Promise<LocalState> {
+  private async readState(id: string, required = false): Promise<LocalState> {
     let raw: string;
     try { raw = await fs.readFile(path.join(this.root(id), 'state.json'), 'utf8'); } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { excludedProviders: [] };
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (required) throw Object.assign(new Error('reconstruction_state_unreadable'), { code: 'reconstruction_state_unreadable' });
+        return { excludedProviders: [] };
+      }
       throw error;
     }
     // A record that cannot be read is never treated as a new attempt: it names the prepared capture and the unused input
     // pin, and starting over would orphan both. The file is left in place for review. Its run id is unknown, so a worker run an
-    // earlier process left may write review files again after a removal; every later purge removes them again, and the attempt root
-    // goes at retention. That residual is accepted, not fixed.
-    try { return JSON.parse(raw) as LocalState; } catch {
+    // earlier process left may write review files again. Keep the unresolved root for inspection.
+    try {
+      const state = JSON.parse(raw) as LocalState;
+      if (!Array.isArray(state.excludedProviders) || (state.cleanupReport && (state.cleanupReport.id !== id ||
+          state.cleanupReport.sequence !== state.cleanupSequence))) throw new Error('invalid journal');
+      return state;
+    } catch {
       throw Object.assign(new Error('reconstruction_state_unreadable'), { code: 'reconstruction_state_unreadable' });
     }
   }
@@ -1501,7 +1545,12 @@ export class ManagedRequesterBridge {
     try {
       raw = JSON.parse(await fs.readFile(path.join(reviewDirectory, 'review.json'), 'utf8'));
       manifest = validateReviewManifest(raw);
-      } catch (error) {
+      const body = JSON.stringify({ nodeId, manifest: backendReviewManifest(manifest) });
+      if (reviewSizeRefusal(Buffer.byteLength(body), [])) {
+        await this.failReviewed(nodeId, attempt, 'mask_review_too_large', outcome.inputs, {});
+        return null;
+      }
+    } catch (error) {
       const typed = (error as { code?: unknown })?.code;
       if (typeof typed === 'string' && REVIEW_QUARANTINE_CODES.has(typed)) throw error;
       // A set over a backend limit that this Node measures (more images than the backend takes, or more regions in one image) is named
@@ -1857,6 +1906,10 @@ export class ManagedRequesterBridge {
         !UUID.test(route.providerNodeId) || route.providerNodeId === nodeId || !attempt.maskReview?.required)) {
       throw new Error('managed_owner_route_invalid');
     }
+    if (route && (state.outdatedProviders?.includes(route.providerNodeId) ||
+        this.lossesOf(state).some(loss => loss.providerNodeId === route.providerNodeId && loss.permanent))) {
+      return this.endRejected(nodeId, attempt, state, route.providerNodeId);
+    }
     const excludeNodeIds = await this.excludedNow(attempt.id, state);
     const nodes = await this.deps.api.reconstructionCall<ComputeCandidate[]>(attempt.id, 'providers', {
       nodeId, inputBytes: state.inputBytes, excludeNodeIds,
@@ -2001,7 +2054,8 @@ export class ManagedRequesterBridge {
   private async releaseEntry(entry: string): Promise<'released' | 'pending' | 'failed'> {
     try {
       const outcome: InputReleaseOutcome | void = entry.startsWith('requester-input:') ? await this.deps.remote.releaseInputsOwnedBy(entry) : await this.deps.remote.releaseUnusedInput(entry);
-      return outcome && outcome.released === false ? 'pending' : 'released';
+      if (outcome?.released) return 'released';
+      return outcome?.reason === 'pin_release_activation_required' ? 'pending' : 'failed';
     } catch (error) {
       this.deps.logger.warn({ code: 'managed_requester_input_release_failed', error: String((error as { code?: string }).code || (error as Error).message) }, 'unused encrypted input release requires retry');
       return 'failed';
@@ -2065,7 +2119,17 @@ export class ManagedRequesterBridge {
   private async removeStaged(id: string): Promise<void> {
     const state = await this.readState(id);
     for (const jobId of new Set([...Object.keys(state.providerCleanups ?? {}), ...(state.stagedJobs ?? [])])) {
-      if (UUID.test(jobId)) await fs.rm(path.join(this.deps.dataRoot, 'private', 'remote-results', jobId), { recursive: true, force: true });
+      if (!UUID.test(jobId)) continue;
+      const parent = path.join(this.deps.dataRoot, 'private', 'remote-results');
+      const staging = new RegExp(`^${jobId}-[a-zA-Z0-9]{6}$`);
+      for (const name of await fs.readdir(parent).catch(missingOnly)) {
+        if (name !== jobId && !staging.test(name)) continue;
+        const target = path.join(parent, name);
+        const info = await fs.lstat(target);
+        if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('invalid_result_directory');
+        await fs.rm(target, { recursive: true, force: true });
+      }
+
     }
   }
 
@@ -2163,10 +2227,16 @@ export class ManagedRequesterBridge {
     await this.finish(nodeId, attempt, state.captureId, job);
   }
 
+  private async endRejected(nodeId: string, attempt: ManagedReconstruction, state: LocalState, provider: string): Promise<void> {
+    const code = state.outdatedProviders?.includes(provider) ? 'provider_output_outdated' : 'provider_output_invalid';
+    await this.deps.api.reconstructionCall(attempt.id, 'failure', { nodeId, code });
+    await this.finish(nodeId, attempt, state.captureId);
+  }
+
   private async providerLost(nodeId: string, attempt: ManagedReconstruction, job: RemoteComputeJob): Promise<void> {
-    const released = await this.deps.remote.releaseInput(job);
+    const released = await this.deps.remote.releaseInput(job).catch(() => ({ released: false }));
     // Pin release switched off: the pin stays, so it is listed and retried instead of being forgotten.
-    if (released && released.released === false) await this.list(attempt.id, job.inputCid);
+    if (!released?.released) await this.list(attempt.id, job.inputCid);
     const state = await this.readState(attempt.id);
     // One entry per job, so a pass repeated after a crash does not count the same loss twice.
     const losses = this.lossesOf(state);
@@ -2176,6 +2246,7 @@ export class ManagedRequesterBridge {
     const excludedProviders = Array.from(new Set(losses.map(loss => loss.providerNodeId)));
     await this.writeState(attempt.id, { ...state, excludedProviders, providerLosses: losses });
     await this.trackProviderJob(attempt.id, job);
+    if (attempt.ownerRoute && job.state === 'DISPUTED') return this.endRejected(nodeId, attempt, state, job.providerNodeId);
     if (losses.length >= (this.deps.maxProviderAttempts ?? 3)) {
       // Every provider that was tried returned the legacy output: say that, not a generic loss.
       const outdated = state.outdatedProviders ?? [];
@@ -2220,8 +2291,7 @@ export class ManagedRequesterBridge {
       lightFile = path.join(staged.directory, 'spatial_preview');
       light = await sha256File(lightFile);
       if (light.size > LIGHTWEIGHT_MAX_BYTES) return this.failImport(nodeId, attempt, job, 'provider_output_invalid');
-      // The full file is within the limit: it is its own preview and the backend would refuse a companion.
-      if (full.size <= LIGHTWEIGHT_MAX_BYTES) { lightFile = undefined; light = undefined; }
+      if (light.size >= full.size) { lightFile = undefined; light = undefined; }
     }
     const created = await this.deps.api.reconstructionCall<{ reconstruction?: ManagedReconstruction; candidate: { receivedBytes?: number; state: string; lightweight?: { receivedBytes?: number; state: string } | null } }>(attempt.id, 'candidate', {
       nodeId, fileName: 'reconstruction.ply', format: 'ply', sizeBytes: full.size, sha256: full.sha256,
@@ -2329,13 +2399,17 @@ export class ManagedRequesterBridge {
     if (job) {
       try {
         const released = await this.deps.remote.releaseInput(job);
-        if (released && released.released === false) { outcome = worse(outcome, 'pending'); await this.list(id, job.inputCid); }
+        if (!released?.released) {
+          outcome = worse(outcome, released?.reason === 'pin_release_activation_required' ? 'pending' : 'failed');
+          await this.list(id, job.inputCid);
+        }
       } catch (error) {
         outcome = 'failed';
         await this.list(id, job.inputCid).catch(() => undefined);
         this.deps.logger.warn({ code: 'managed_requester_input_release_failed', error: String((error as Error).message) }, 'encrypted input release requires retry');
       }
     }
+    const pins = pinStatus(outcome);
     try {
       // A run the record names may still be writing into the work directories: it is
       // stopped first. When it cannot be confirmed stopped nothing is removed, and the cleanup is reported failed, as cleanupAttempt does.
@@ -2347,8 +2421,8 @@ export class ManagedRequesterBridge {
       outcome = 'failed';
       this.deps.logger.warn({ code: 'managed_requester_work_purge_failed', error: String((error as Error).message) }, 'requester work files remain for retention');
     }
-    await this.writeState(id, { ...(await this.readState(id)), requesterCleanup: outcome }).catch(() => undefined);
-    await this.deps.api.reconstructionCall(id, 'cleanup', { nodeId, state: outcome })
+    const report = await this.queueCleanup(id, outcome, false, pins);
+    await this.deliver(nodeId, [report])
       .catch(error => this.deps.logger.warn({ code: 'managed_requester_cleanup_report_failed', error: String((error as Error).message) }, 'requester cleanup could not be reported'));
   }
 
@@ -2387,7 +2461,7 @@ export class ManagedRequesterBridge {
         const stale = replaceable && Date.parse(payload.completedAt) <= Date.parse(current.attestation!.completedAt);
         if (!stale) {
           changed = true;
-          next = { ...next, status: 'verified', code: undefined, nextCheckAt: payload.state === 'failed' ? new Date(Date.now() + ATTESTATION_RETRY_BASE_MS).toISOString() : undefined, attestation: { state: payload.state, items: payload.items, outputPins: payload.outputPins, reason: payload.reason, completedAt: payload.completedAt, finalState: payload.finalState, verifiedAt: new Date().toISOString() } };
+          next = { ...next, status: 'verified', code: undefined, nextCheckAt: payload.state === 'failed' ? new Date(Date.now() + ATTESTATION_RETRY_BASE_MS).toISOString() : undefined, attestation: { state: payload.state, items: payload.items, inputPins: payload.inputPins, outputPins: payload.outputPins, reason: payload.reason, completedAt: payload.completedAt, finalState: payload.finalState, verifiedAt: new Date().toISOString() } };
         }
       } catch (error) {
         const code = String((error as { code?: string }).code || 'provider_cleanup_attestation_invalid');
@@ -2451,9 +2525,9 @@ export class ManagedRequesterBridge {
    * the stage A and B directories, whatever state the review was in.
    */
   private async purgeWork(id: string, captureId?: string): Promise<void> {
-    if (captureId) await this.deps.captures.removeRemote(captureId).catch(() => undefined);
+    if (captureId) await this.deps.captures.removeRemote(captureId).catch(missingOnly);
     const root = this.root(id);
-    for (const entry of await fs.readdir(root).catch(() => [] as string[])) {
+    for (const entry of await fs.readdir(root).catch(missingOnly)) {
       if (entry !== 'set' && entry !== 'state.json') await fs.rm(path.join(root, entry), { recursive: true, force: true });
     }
     // The attempt's record stays (provider statements, cleanup outcome) but no longer names a prepared capture or a review.

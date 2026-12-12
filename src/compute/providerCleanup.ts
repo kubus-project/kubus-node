@@ -14,6 +14,7 @@ export interface ProviderCleanupState {
   requested: boolean;
   plaintext: 'pending' | 'blocked' | 'complete';
   inputPinReleasePending: boolean;
+  inputPins?: 'removed' | 'pending' | 'unresolved';
   pinOwner?: string;
   /** When this Node first took the job (before any download); a cleanup attestation states it. */
   receivedAt?: string;
@@ -41,7 +42,7 @@ export class ProviderCleanup {
     private readonly store: LocalStore,
     private readonly jobs: JobRuntime,
     private readonly dataRoot: string,
-    private readonly releaseInputPin?: (cid: string, owner: string) => Promise<void>,
+    private readonly releaseInputPin?: (cid: string, owner: string) => Promise<'removed' | 'pending' | 'unresolved' | void>,
   ) {}
 
   async own(job: RemoteComputeJob): Promise<RemoteRuntimeRecord> {
@@ -225,15 +226,18 @@ export class ProviderCleanup {
     // Older journals do not establish pin ownership; retain them for review.
     if (!cleanup.inputPinReleasePending || !cleanup.pinOwner || !this.releaseInputPin) return;
     try {
-      await this.releaseInputPin(cleanup.inputCid, cleanup.pinOwner);
+      const result = await this.releaseInputPin(cleanup.inputCid, cleanup.pinOwner);
       await this.store.update(state => {
         const current = state.remoteJobs![record.backendJobId] as RemoteRuntimeRecord;
-        current.cleanup!.inputPinReleasePending = false;
+        current.cleanup!.inputPins = result || 'unresolved';
+        current.cleanup!.inputPinReleasePending = result !== 'removed';
         current.cleanup!.reason = undefined;
       });
     } catch (error) {
       await this.store.update(state => {
-        (state.remoteJobs![record.backendJobId] as RemoteRuntimeRecord).cleanup!.reason = 'provider_pin_release_retry_required';
+        const current = state.remoteJobs![record.backendJobId] as RemoteRuntimeRecord;
+        current.cleanup!.inputPins = 'unresolved';
+        current.cleanup!.reason = 'provider_pin_release_retry_required';
       });
       throw error;
     }

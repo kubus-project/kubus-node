@@ -209,6 +209,13 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
       return { state: 'collecting' };
     }),
     reconstructionCall: vi.fn(async (id: string, action: string, body: Record<string, unknown>) => {
+      // Keep the action trace focused on state. The API spy retains the complete report for replay assertions.
+      if (action === 'cleanup') {
+        expect(body.sequence).toEqual(expect.any(Number));
+        expect(['pending', 'removed', 'unresolved']).toContain(body.pins);
+        if (body.state === 'complete') expect(body.pins).toBe('removed');
+        body = { nodeId: body.nodeId, state: body.state };
+      }
       calls.push({ action, body });
       if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'], cancelRequested: cancelNow || (cancelOnStage !== null && body.stage === cancelOnStage) });
       const reviewed = reviewRoute(action, body);
@@ -227,9 +234,9 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
   const transport = { encryptCapture: vi.fn(async () => ({ inputCid: 'bafyinput1', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 2 } })) };
   const remote = {
     stagePrivateOutput: vi.fn(), signedAcknowledgement: vi.fn(),
-    releaseInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
-    releaseUnusedInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
-    releaseInputsOwnedBy: vi.fn(async (): Promise<{ released: boolean } | undefined> => undefined),
+    releaseInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
+    releaseUnusedInput: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
+    releaseInputsOwnedBy: vi.fn(async (): Promise<{ released: boolean } | undefined> => ({ released: true })),
   };
   const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> => runWorker(input));
   const cancelPrepare = vi.fn(async () => undefined);
@@ -282,11 +289,11 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
       'prepared.json': worker.unverifiedStageA ? '{"schema":"kubus.prepared-dataset/1"}' : prepared(worker.flaggedStageA, undefined, !worker.noPointCloud),
     });
     const manifest = worker.manyRegions ? manyRegionsFixture() : worker.manyImages ? manyImagesFixture() : manifestFixture();
-    // About 18 bytes a name, so 130,000 names put the request body past the 2 MiB limit.
     if (worker.oversizeManifest) {
-      // Exactly one byte over with the policy and artifact list. Removing either would pass.
-      manifest.groups = [{ names: [''], sameCamera: false }];
-      manifest.groups[0]!.names[0] = 'x'.repeat(2 * 1024 * 1024 + 1 - Buffer.byteLength(JSON.stringify({ nodeId, manifest })));
+      const first = manifest.images[0]!;
+      manifest.images = Array.from({ length: 600 }, (_, i) => ({ ...first, name: 'photo_' + String(i).padStart(5, '0'),
+        regions: Array.from({ length: 64 }, (_, index) => ({ ...first.regions[0]!, index })) }));
+      manifest.artifacts = manifest.images.map(({ name }) => ({ kind: 'thumb', name, relative: 'thumb/' + name + '.jpg' }));
     }
     await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifest), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
@@ -375,8 +382,9 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     // Only the blurred thumbnail is sent, and nothing is kept as a capture yet.
     expect(puts.map(put => `${put.kind}/${put.name}`).sort()).toEqual(EXPECTED_UPLOADS.map(item => `${item.kind}/${item.name}`).sort());
     expect(puts.every(put => put.kind === 'thumb')).toBe(true);
-    const shared = await fs.readFile(new URL('./fixtures/mask-review/covered-request.json', import.meta.url), 'utf8');
-    expect(JSON.stringify(calls.find(call => call.action === 'mask-review')!.body)).toBe(shared.trim());
+    const sent = calls.find(call => call.action === 'mask-review')!.body;
+    expect(sent).toEqual({ nodeId, manifest: backendReviewManifest(validateReviewManifest(manifestFixture())) });
+    expect(sent.manifest).not.toHaveProperty('groups');
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
     expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
     expect(api.getMaskReview).not.toHaveBeenCalled();
@@ -1715,7 +1723,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
     await bridge.purgeExpired(nodeId);
     expect(await exists(root())).toBe(false);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], [], expect.any(Array));
   });
 
   test('a sweep of an unparked attempt nobody advances removes the review files and reports the cleanup complete', async () => {
@@ -1943,7 +1951,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     third.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
     expect(await third.bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
     expect(await exists(root())).toBe(false);
-    expect(third.api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
+    expect(third.api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], [], expect.any(Array));
   });
 
   test('a purge of an attempt whose record cannot be read removes its review set and stage directories, and does not acknowledge the attempt', async () => {
@@ -2375,6 +2383,20 @@ describe('mask review: the pure helpers', () => {
 
   test('a manifest is accepted only in the shape the backend and the worker agree on', () => {
     expect(() => validateReviewManifest(manifestFixture())).not.toThrow();
+  });
+
+  test('projects a mixed worker set before sizing and sending and refuses camera names', async () => {
+    const shared = await fs.readFile(new URL('./fixtures/mask-review/covered-request.json', import.meta.url), 'utf8');
+    const workerSet = manifestFixture();
+    const raw = { ...workerSet, local: 'private', artifacts: [...workerSet.artifacts,
+      { kind: 'thumb', name: 'video_00001', relative: 'thumb/video_00001.jpg', local: 'private' }],
+      images: [{ ...workerSet.images[0]!, extra: 1, regions: [{ ...workerSet.images[0]!.regions[0]!, local: 'private' }] },
+        { name: 'video_00001', input: 'videos/22222222-2222-4222-8222-222222222222.mp4', kind: 'frame',
+          width: 1280, height: 720, seconds: 1.5, regions: [] }] };
+    const wire = () => backendReviewManifest(validateReviewManifest(raw));
+    expect(JSON.stringify({ nodeId, manifest: wire() })).toBe(shared.trim());
+    raw.images[1]!.input = 'videos/camera.mp4';
+    expect(wire).toThrow('mask_review_manifest_invalid');
     const bad = (mutate: (m: ReturnType<typeof manifestFixture>) => void) => { const m = manifestFixture(); mutate(m); return () => validateReviewManifest(m); };
     expect(bad(m => { m.images[0]!.name = '../etc'; })).toThrow('mask_review_manifest_invalid');
     expect(bad(m => { m.images[0]!.regions[0]!.index = 1; })).toThrow('mask_review_manifest_invalid');
