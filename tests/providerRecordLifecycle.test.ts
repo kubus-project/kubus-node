@@ -32,14 +32,14 @@ function staleRecord(id: string, overrides: Partial<RemoteRuntimeRecord> = {}, l
 
 function backendJob(id: string, state: string): RemoteComputeJob {
   return {
-    id, type: 'spatial.optimize', state, inputCid: syntheticCid(`input-${id}`), inputHash: 'synthetic-hash', inputBytes: 5, inputKeyEnvelope: {},
+    id, providerNodeId: 'synthetic-node', type: 'spatial.optimize', state, inputCid: syntheticCid(`input-${id}`), inputHash: 'synthetic-hash', inputBytes: 5, inputKeyEnvelope: {},
     expiresAt: new Date(Date.now() + HOUR).toISOString(),
   } as RemoteComputeJob;
 }
 
-async function fixture(records: RemoteRuntimeRecord[]) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-provider-records-'));
-  roots.push(root);
+async function fixture(records: RemoteRuntimeRecord[], restart?: string) {
+  const root = restart ?? await fs.mkdtemp(path.join(os.tmpdir(), 'kubus-provider-records-'));
+  if (!restart) roots.push(root);
   const store = new LocalStore(path.join(root, 'state.json'));
   await store.load();
   await store.update((state) => {
@@ -50,7 +50,7 @@ async function fixture(records: RemoteRuntimeRecord[]) {
   const warn = vi.fn();
   const api = {
     getProviderComputeJobs: vi.fn(async () => ({ jobs: [] as RemoteComputeJob[] })),
-    transitionProviderComputeJob: vi.fn(async (_id: string, payload: { state: string }) => ({ state: payload.state })),
+    transitionProviderComputeJob: vi.fn(async (id: string, payload: { state: string }) => backendJob(id, payload.state)),
   };
   const jobs = new JobRuntime({
     store, captureStore: captures, kubo: {} as never, logger: { warn } as never, dataRoot: root, concurrency: 0,
@@ -70,13 +70,74 @@ async function fixture(records: RemoteRuntimeRecord[]) {
   });
   const poll = () => (runtime as unknown as { pollProvider: () => Promise<number> }).pollProvider();
   const record = (id: string) => store.snapshot().remoteJobs?.[id] as RemoteRuntimeRecord;
-  return { store, api, poll, record, warn, runtime };
+  return { root, store, api, poll, record, warn, runtime };
 }
 
 const declined = (api: Awaited<ReturnType<typeof fixture>>['api']) =>
   api.transitionProviderComputeJob.mock.calls.filter(([, payload]) => (payload as { state: string }).state === 'DECLINED');
 
 describe('a provider record takes the state the backend reports for its job', () => {
+  it.each(['ACCEPTED', 'MATCHED', 'EXPIRED'])('a paused restart settles a lost acceptance against only its own job in %s', async state => {
+    const id = ids[0]!;
+    const first = await fixture([]);
+    first.api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(id, 'MATCHED')] });
+    let atSend: RemoteRuntimeRecord | undefined;
+    first.api.transitionProviderComputeJob.mockImplementationOnce(async () => {
+      atSend = first.record(id);
+      throw new Error('answer lost');
+    });
+    await first.poll();
+    expect(atSend).toMatchObject({ role: 'provider', state: 'ACCEPTING', cleanup: { requested: false } });
+    expect(first.api.transitionProviderComputeJob).toHaveBeenCalledTimes(1);
+    await first.runtime.updateSettings({ paused: true });
+    const next = await fixture([], first.root);
+    expect(next.record(id)).toEqual(atSend);
+    next.api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(ids[1]!, 'ACCEPTED')] });
+    await next.poll();
+    expect(next.record(id)).toEqual(atSend);
+    const job = { ...backendJob(id, state), acceptedAt: state === 'MATCHED' ? null : new Date().toISOString() };
+    next.api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [job] });
+    await next.poll();
+    expect(next.api.getProviderComputeJobs.mock.calls).toEqual(Array(2).fill(['synthetic-node', [], id]));
+    if (state === 'MATCHED') expect(next.record(id)).toBeUndefined();
+    else if (state === 'EXPIRED') expect(next.record(id)).toMatchObject({ state, cleanup: { requested: true } });
+    else expect(next.record(id)).toMatchObject({ state: 'RUNNING', localJobId: expect.any(String) });
+    expect(next.api.transitionProviderComputeJob).not.toHaveBeenCalledWith(id, expect.objectContaining({ state: 'ACCEPTED' }));
+  });
+
+  it('an unanswered intention cannot delay another owned job or acquire its state', async () => {
+    const [id, owned] = ids as [string, string];
+    const intent = staleRecord(id, { state: 'ACCEPTING', cleanup: { ...staleRecord(id).cleanup!, plaintext: 'pending', requested: false } });
+    const { api, runtime, poll, record } = await fixture([intent, staleRecord(owned, { state: 'OUTPUT_READY' })]);
+    await runtime.updateSettings({ paused: true });
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(owned, 'COMPLETED'), backendJob(id, 'EXPIRED')] })
+      .mockResolvedValueOnce({ jobs: [] });
+    await poll();
+    expect(record(owned).state).toBe('COMPLETED');
+    expect(record(id)).toEqual(intent);
+  });
+
+  it('only a bound never-accepted answer removes the intention', async () => {
+    const id = ids[0]!;
+    const { api, poll, record } = await fixture([]);
+    const match = backendJob(id, 'MATCHED');
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [match] });
+    api.transitionProviderComputeJob.mockResolvedValueOnce({ ...match, providerNodeId: 'other', acceptedAt: null });
+    await poll();
+    expect(record(id).state).toBe('ACCEPTING');
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ ...match, state: 'CANCELLED', acceptedAt: null }] });
+    await poll();
+    expect(record(id)).toBeUndefined();
+  });
+
+  it('does not send acceptance when its intention could not be persisted', async () => {
+    const { api, poll, store } = await fixture([]);
+    api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [backendJob(ids[0]!, 'MATCHED')] });
+    vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('disk full'));
+    await poll();
+    expect(api.transitionProviderComputeJob).not.toHaveBeenCalled();
+  });
+
   it('records every terminal state, and a fourth job is accepted after three have ended (it was declined as provider_capacity_full)', async () => {
     const [cancelled, failed, expired, fresh] = ids as [string, string, string, string];
     const { api, poll, record } = await fixture([cancelled, failed, expired].map(id => staleRecord(id)));
