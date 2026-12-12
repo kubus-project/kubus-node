@@ -5,13 +5,12 @@ import crypto from 'node:crypto';
  * backend expects for it, and the digests both ends agree on. Nothing here touches the disk or the network; the bridge
  * reads files, uploads them and decides what to do with the answers.
  *
- * The review is the owner's rule that a face stays blurred unless the person whose face it is has given permission (or
- * the mark sits on the artwork). What leaves this Node for the review, and what never does:
+ * A region stays blurred or its entire view is excluded. No reveal is offered.
  *
  * - `thumb/<name>.jpg`: each image with all reported regions already blurred. It is the only image artifact in a review set.
  *   The artist receives region positions and counts from the manifest and can report a missed face.
- * - `artifactPolicy` and `artifacts` in the local manifest declare and enumerate that blurred-only set. They are stripped before
- *   posting the existing manifest shape to the backend. Any legacy folder, unknown entry, or backend request for `original` or
+ * - `artifactPolicy` and `artifacts` declare and enumerate that blurred-only set in the posted manifest.
+ *   Any legacy folder, unknown entry, or backend request for `original` or
  *   `crop` is refused; the Node never sends those files.
  * - Stage B copies only the already blurred dataset images. The final dataset remains blurred before it can be offered to a provider.
  *
@@ -157,12 +156,9 @@ export function expectedReviewUploads(manifest: ReviewManifest): ReviewUpload[] 
   return manifest.artifacts.map(artifact => ({ ...artifact }));
 }
 
-/** Local-only safety fields are not part of the current backend manifest request. */
-export function backendReviewManifest(manifest: ReviewManifest): Omit<ReviewManifest, 'artifactPolicy' | 'artifacts'> {
-  const body = { ...manifest } as Record<string, unknown>;
-  delete body.artifactPolicy;
-  delete body.artifacts;
-  return body as Omit<ReviewManifest, 'artifactPolicy' | 'artifacts'>;
+/** Both the wire-size check and the POST use the complete, validated covered-only set. */
+export function backendReviewManifest(manifest: ReviewManifest): ReviewManifest {
+  return validateReviewManifest(manifest);
 }
 
 /** Validate both the manifest's own artifact list and every entry found on disk. */

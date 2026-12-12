@@ -52,7 +52,7 @@ const manifestFixture = () => ({
   schema: 'kubus.mask-review-set/1', workerVersion: 'kubus-spatial-worker/16', artifactPolicy: 'blurred-only/1',
   artifacts: [{ kind: 'thumb', name: 'photo_00000', relative: 'thumb/photo_00000.jpg' }],
   groups: [{ names: ['photo_00000.jpg'], sameCamera: false }],
-  images: [{ name: 'photo_00000', input: 'photos/IMG_1.jpg', kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
+  images: [{ name: 'photo_00000', input: `photos/${PHOTO_ID}.jpg`, kind: 'photo', width: 1600, height: 1200, regions: [{ index: 0, kind: 'masked', box: [0.1, 0.2, 0.3, 0.4] }] }],
 });
 /** A manifest with one image of 65 regions, one more than the backend takes. */
 const manyRegionsFixture = () => {
@@ -283,7 +283,11 @@ async function runWorker(input: { captureDirectory: string; outputDirectory: str
     });
     const manifest = worker.manyRegions ? manyRegionsFixture() : worker.manyImages ? manyImagesFixture() : manifestFixture();
     // About 18 bytes a name, so 130,000 names put the request body past the 2 MiB limit.
-    if (worker.oversizeManifest) manifest.groups = [{ names: Array.from({ length: 130_000 }, (_, index) => `photo_${String(index % 100000).padStart(5, '0')}.jpg`), sameCamera: false }];
+    if (worker.oversizeManifest) {
+      // Exactly one byte over with the policy and artifact list. Removing either would pass.
+      manifest.groups = [{ names: [''], sameCamera: false }];
+      manifest.groups[0]!.names[0] = 'x'.repeat(2 * 1024 * 1024 + 1 - Buffer.byteLength(JSON.stringify({ nodeId, manifest })));
+    }
     await writeTree(input.outputDirectory, { 'review/review.json': worker.invalidReviewSet ? '{"schema":"nope"}' : JSON.stringify(manifest), ...reviewFiles() });
     return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
   }
@@ -371,8 +375,8 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     // Only the blurred thumbnail is sent, and nothing is kept as a capture yet.
     expect(puts.map(put => `${put.kind}/${put.name}`).sort()).toEqual(EXPECTED_UPLOADS.map(item => `${item.kind}/${item.name}`).sort());
     expect(puts.every(put => put.kind === 'thumb')).toBe(true);
-    expect(calls.find(call => call.action === 'mask-review')!.body.manifest).not.toHaveProperty('artifactPolicy');
-    expect(calls.find(call => call.action === 'mask-review')!.body.manifest).not.toHaveProperty('artifacts');
+    const shared = await fs.readFile(new URL('./fixtures/mask-review/covered-request.json', import.meta.url), 'utf8');
+    expect(JSON.stringify(calls.find(call => call.action === 'mask-review')!.body)).toBe(shared.trim());
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
     expect(await exists(path.join(root(), 'review', 'review.json'))).toBe(true);
     expect(api.getMaskReview).not.toHaveBeenCalled();
@@ -1711,7 +1715,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
     await bridge.purgeExpired(nodeId);
     expect(await exists(root())).toBe(false);
-    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId]);
+    expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
   });
 
   test('a sweep of an unparked attempt nobody advances removes the review files and reports the cleanup complete', async () => {
@@ -1939,7 +1943,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     third.api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
     expect(await third.bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
     expect(await exists(root())).toBe(false);
-    expect(third.api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId]);
+    expect(third.api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [], []);
   });
 
   test('a purge of an attempt whose record cannot be read removes its review set and stage directories, and does not acknowledge the attempt', async () => {
@@ -2056,6 +2060,21 @@ describe('mask review: the job read of a reviewed attempt reads only a typed ans
   function onlyProviderB(): void {
     providers = [{ nodeId: providerB, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
   }
+
+  test('the claimed owner route wins over ranking and never encrypts to a substitute after a restart', async () => {
+    const { bridge, transport } = makeHarness();
+    const ownerRoute = { artworkId: attempt().artworkId, requesterNodeId: nodeId, providerNodeId: providerB };
+    await bridge.advance(nodeId, reviewAttempt({ ownerRoute }));
+    decide(decisionsFixture());
+    await bridge.advance(nodeId, reviewAttempt({ ownerRoute }));
+    expect(transport.encryptCapture).not.toHaveBeenCalled();
+    expect(actions()).not.toContain('compute-job');
+    const resumed = makeHarness();
+    providers.push({ ...providers[0]!, nodeId: providerB, encryptionPublicKey: 'key-b' });
+    await resumed.bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node', ownerRoute }));
+    expect(resumed.transport.encryptCapture).toHaveBeenCalledWith(expect.anything(), providerB, 'key-b', expect.anything());
+    expect(calls.find(call => call.action === 'compute-job')?.body.providerNodeId).toBe(providerB);
+  });
 
   test('an input the backend may hold is kept when the job read answers a 404 with no typed code, and the pass fails', async () => {
     // A route this backend does not serve, or a proxy in front of it, answers an untyped 404. That says nothing about the jobs, so the
@@ -2366,7 +2385,7 @@ describe('mask review: the pure helpers', () => {
     expect(bad(m => { m.images[0]!.regions = Array.from({ length: 65 }, (_, index) => ({ index, kind: 'masked', box: [0, 0, 0.5, 0.5] })) as never; })).toThrow('mask_review_too_large');
   });
 
-  test('legacy raw artifacts and unknown filenames fail closed, while the backend manifest stays in its current shape', () => {
+  test('legacy raw artifacts and unknown filenames fail closed and the backend gets the ordered policy and artifacts', () => {
     const manifest = validateReviewManifest(manifestFixture());
     expect(reviewFileRefusal(['review.json', 'thumb/photo_00000.jpg'], manifest)).toBeNull();
     expect(reviewFileRefusal(['review.json', 'crop/photo_00000.0.jpg'], manifest)).toBe('mask_review_legacy_unblurred_files');
@@ -2380,8 +2399,7 @@ describe('mask review: the pure helpers', () => {
     const rawArtifact = manifestFixture();
     rawArtifact.artifacts = [{ kind: 'original', name: 'photo_00000', relative: 'thumb-original/photo_00000.jpg' }] as never;
     expect(() => validateReviewManifest(rawArtifact)).toThrow('mask_review_legacy_unblurred_files');
-    expect(backendReviewManifest(manifest)).not.toHaveProperty('artifactPolicy');
-    expect(backendReviewManifest(manifest)).not.toHaveProperty('artifacts');
+    expect(backendReviewManifest(manifest)).toMatchObject({ artifactPolicy: 'blurred-only/1', artifacts: manifest.artifacts });
     expect(backendReviewManifest(manifest).images).toEqual(manifest.images);
   });
 

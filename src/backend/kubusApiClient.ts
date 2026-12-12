@@ -199,8 +199,8 @@ export class KubusApiClient {
   }
 
   /** Tells the backend that the local copies of these attempts (root, staged results, input pins) are gone; at most 100 ids. */
-  ackReconstructionRetention(nodeId: string, ids: string[]): Promise<{ acknowledged: number }> {
-    return this.request('/api/spatial/reconstruction-bridge/retention/ack', { method: 'POST', body: { nodeId, ids } });
+  ackReconstructionRetention(nodeId: string, ids: string[], pendingPinIds: string[], failedPinIds: string[] = []): Promise<{ acknowledged: number }> {
+    return this.request('/api/spatial/reconstruction-bridge/retention/ack', { method: 'POST', body: { nodeId, ids, pendingPinIds, failedPinIds } });
   }
 
   readReconstructionChunk(id: string, fileId: string, offset: number, nodeId: string): Promise<Buffer> {
