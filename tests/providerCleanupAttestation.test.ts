@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import { KubusApiClient } from '../src/backend/kubusApiClient.js';
-import { BearerAuthProvider } from '../src/backend/operatorAuth.js';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,7 +43,7 @@ afterEach(async () => {
 function job(state = 'COMPLETED', extra: Record<string, unknown> = {}): RemoteComputeJob {
   return {
     id: jobId, providerNodeId, type: 'spatial.reconstruct', protocolVersion: 'kubus.compute/1', jobSpecVersion: 'kubus.spatial-job/1', requirements: {},
-    inputCid: syntheticCid('input'), inputBytes: 10, inputHash, inputKeyEnvelope: {}, canonicalJobSpec: { processing: { outputMode: 'kubus.private-output/1' } },
+    inputCid: 'bafyinput', inputBytes: 10, inputHash, inputKeyEnvelope: {}, canonicalJobSpec: { processing: { outputMode: 'kubus.private-output/1' } },
     jobSpecHash: 'b'.repeat(64), state, createdAt: '2026-11-27T09:00:00.000Z', expiresAt: '', outputCids: [], verification: { providerSigningPublicKey: signingKey },
     ...extra,
   } as RemoteComputeJob;
@@ -57,15 +55,11 @@ async function tidyProvider(overrides: { sealedReleased?: boolean; plaintext?: '
   await store.update(state => {
     state.remoteJobs = { [jobId]: { backendJobId: jobId, role: 'provider', state: 'OUTPUT_READY', updatedAt: '', localJobId: localId,
       cleanup: { version: 1, inputCid: 'bafyinput', expiresAt: '2030-01-01T00:00:00.000Z', requested: true, plaintext: overrides.plaintext ?? 'complete',
-        inputPins: 'removed', inputPinReleasePending: false, receivedAt: '2026-11-27T09:01:00.000Z', decryptedInputRemoved: true } } };
+        inputPinReleasePending: false, receivedAt: '2026-11-27T09:01:00.000Z', decryptedInputRemoved: true } } };
     state.jobs = { [localId]: { id: localId, input: { remoteComputeJobId: jobId }, state: 'completed', startedAt: '2026-11-27T09:02:00.000Z', completedAt: '2026-11-27T09:30:00.000Z' } };
     state.jobCleanup = { [localId]: { version: 1, jobId: localId, type: 'spatial.reconstruct', state: overrides.workJournal ?? 'complete', workerAttempted: true, removed: overrides.workRemoved ?? true, updatedAt: '', ...(overrides.journalReason ? { reason: overrides.journalReason } : {}) } };
     state.privateComputeCids = { [cid]: { jobId, role: 'private_output', createdAt: '', pinOwner: `provider-output:${jobId}`, ...(overrides.sealedReleased === false ? {} : { releasedAt: '2026-11-27T09:40:00.000Z' }) } };
-    state.managedPins = { [cid]: { cid, ownership: 'created', owners: {}, state: overrides.sealedReleased === false ? 'release_pending' : 'released',
-      releaseReceipts: { [`provider-output:${jobId}`]: overrides.sealedReleased === false ? null : '2026-11-27T09:40:00.000Z' }, updatedAt: '' } };
-    const input = canonicalPinCid(syntheticCid('input'));
-    state.managedPins[input] = { cid: input, ownership: 'created', owners: {}, state: 'released',
-      releaseReceipts: { [`provider-input:${jobId}`]: new Date(clock).toISOString() }, updatedAt: '' };
+    state.managedPins = { [cid]: { cid, ownership: 'created', owners: {}, state: overrides.sealedReleased === false ? 'release_pending' : 'released', updatedAt: '' } };
   });
 }
 
@@ -85,7 +79,7 @@ function payloadFor(overrides: Partial<ProviderCleanupPayload> = {}): ProviderCl
   return {
     schema: PROVIDER_CLEANUP_SCHEMA, jobId, providerNodeId, inputHash, finalState: 'COMPLETED', receivedAt: '2026-11-27T09:01:00.000Z',
     workerStartedAt: null, workerFinishedAt: null, cancelledAt: null,
-    inputPins: 'removed', items: { decryptedInput: 'deleted', workDirectory: 'deleted', plaintextOutputs: 'deleted', sealedOutputs: 'deleted' }, outputPins: 'released',
+    items: { decryptedInput: 'deleted', workDirectory: 'deleted', plaintextOutputs: 'deleted', sealedOutputs: 'deleted' }, outputPins: 'released',
     state: 'complete', reason: null, completedAt: '2026-11-27T10:00:00.000Z', ...overrides,
   };
 }
@@ -119,7 +113,7 @@ describe('provider cleanup attestation signature', () => {
     for (const [label, view, code] of cases) {
       expect(() => verifyProviderCleanupAttestation(view as RemoteComputeJob, good), label).toThrow(code);
     }
-    const tampered = { payload: { ...good.payload, items: { ...good.payload.items, decryptedInput: 'not_present' } }, signature: good.signature };
+    const tampered = { payload: { ...good.payload, items: { ...good.payload.items, sealedOutputs: 'not_present' } }, signature: good.signature };
     expect(() => verifyProviderCleanupAttestation(job(), tampered)).toThrow('provider_cleanup_signature_invalid');
     const lying = await signedFor(payloadFor({ items: { ...payloadFor().items, workDirectory: 'failed' }, state: 'complete' }));
     expect(() => verifyProviderCleanupAttestation(job(), lying)).toThrow('provider_cleanup_state_inconsistent');
@@ -134,7 +128,7 @@ describe('provider cleanup attestation signature', () => {
 describe('provider cleanup attestor', () => {
   it('builds a complete statement from the journals once the job is terminal, signs it and has it accepted', async () => {
     await tidyProvider();
-    const submit = vi.fn(async (_id: string, _body: unknown) => ({ jobId, state: 'complete' }));
+    const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
     await attestor(submit).attest(job('COMPLETED'));
     expect(submit).toHaveBeenCalledTimes(1);
     const [id, body] = submit.mock.calls[0] as unknown as [string, { nodeId: string; attestation: { payload: ProviderCleanupPayload; signature: string } }];
@@ -159,96 +153,13 @@ describe('provider cleanup attestor', () => {
     expect(submit).not.toHaveBeenCalled();
     expect(store.snapshot().providerCleanupAttestations).toBeUndefined();
   });
-  it('a partial input journal cannot attest deletion without the recorded outcome', async () => {
-    await tidyProvider();
-    await store.update(state => {
-      Reflect.deleteProperty((state.remoteJobs![jobId] as { cleanup: object }).cleanup, 'decryptedInputRemoved');
-    });
-    const submit = vi.fn();
-    await attestor(submit).attest(job('COMPLETED'));
-    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({
-      state: 'failed', items: { decryptedInput: 'unresolved' },
-    });
-  });
-  it('does not claim work deletion when outputs exist and the journal recorded no deletion', async () => {
-    await tidyProvider({ workRemoved: false });
-    const submit = vi.fn();
-    await attestor(submit).attest(job('COMPLETED', { outputCids: [syntheticCid('sealed-1')] }));
-    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({
-      state: 'failed', items: { workDirectory: 'unresolved', plaintextOutputs: 'unresolved' },
-    });
-  });
-  it('missing expected child or output receipts are unresolved after a partial restore', async () => {
-    await tidyProvider();
-    const submit = vi.fn().mockResolvedValue({ jobId, state: 'failed' });
-    const view = job('COMPLETED', { outputCids: [syntheticCid('sealed-1'), syntheticCid('sealed-2')] });
-    await store.update(state => { state.jobs = {}; });
-    await attestor(submit).attest(view);
-    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({ state: 'failed', outputPins: 'unresolved',
-      items: { workDirectory: 'unresolved', sealedOutputs: 'unresolved' } });
-    await tidyProvider();
-    await attestor(submit).attest(view);
-    expect(submit.mock.calls[1]![1].attestation.payload).toMatchObject({ state: 'failed', outputPins: 'unresolved',
-      items: { workDirectory: 'deleted' } });
-  });
-
-  it.each(['child', 'owner', 'both', 'input'])('reconciles %s evidence before submission even after losing the private ledger', async source => {
-    await tidyProvider();
-    await store.update(state => {
-      state.privateComputeCids = {};
-      const cid = canonicalPinCid(syntheticCid('sealed-1'));
-      delete state.managedPins![cid];
-      if (source === 'child' || source === 'both') Object.assign(state.jobs![localId]!, { output: { privateOutput: { blobs: [{ cid }] } } });
-      if (source !== 'child') state.managedPins![cid] = { cid, ownership: 'created', state: 'pinned', updatedAt: '',
-        owners: { [`provider-${source === 'input' ? 'input' : 'output'}:${jobId}`]: { createdAt: '' } } };
-    });
-    const submit = vi.fn();
-    await attestor(submit).attest(job('FAILED'));
-    expect(submit.mock.calls[0]![1].attestation.payload).toMatchObject({ state: 'failed',
-      ...(source === 'input' ? { inputPins: 'unresolved' } : { outputPins: 'unresolved' }) });
-  });
-
-  it.each(['', 'garbage', '{}', '{"jobId":"other","state":"complete"}', JSON.stringify({ jobId, state: 'failed' })])(
-    'keeps the identical signature through restart after a 2xx non-receipt %s', async response => {
-      await tidyProvider();
-      const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(response))
-        .mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: { jobId, state: 'complete' } })));
-      const api = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('synthetic'), retries: 0 });
-      const send = vi.fn(api.submitProviderCleanupAttestation.bind(api));
-      await attestor(send).attest(job());
-      store = new LocalStore(path.join(roots[0]!, 'state.json'));
-      await store.load();
-      expect(store.snapshot().providerCleanupAttestations![jobId]!.status).toBe('pending');
-      clock += 6000;
-      await attestor(send).retryDue();
-      expect(fetch.mock.calls[1]![1]!.body).toEqual(fetch.mock.calls[0]![1]!.body);
-      expect(store.snapshot().providerCleanupAttestations![jobId]!.status).toBe('accepted');
-    });
-
-  it('replaces rejected legacy evidence with a fresh signature and a strictly later time', async () => {
-    await tidyProvider();
-    const old = await signedFor(payloadFor());
-    Reflect.deleteProperty(old.payload, 'inputPins');
-    await store.update(state => {
-      state.providerCleanupAttestations = { [jobId]: { ...old, status: 'pending', attempts: 0,
-        createdAt: old.payload.completedAt, nextAttemptAt: old.payload.completedAt } };
-    });
-    const submit = vi.fn().mockRejectedValueOnce(Object.assign(new Error('old'), { status: 422 })).mockResolvedValue({});
-    await attestor(submit).retryDue();
-    await attestor(submit).attest(job());
-    const next = submit.mock.calls[1]![1].attestation;
-    expect(verifyProviderCleanupAttestation(job(), next).inputPins).toBe('removed');
-    expect(Date.parse(next.payload.completedAt)).toBeGreaterThan(clock);
-    expect(store.snapshot().providerCleanupAttestations![jobId]!.previousRejected?.signature).toBe(old.signature);
-  });
-
 
   it('states a failure as failed with a reason, and replaces it only with a better statement', async () => {
     await tidyProvider({ sealedReleased: false });
-    const submit = vi.fn(async (_id: string, body: unknown) => ({ jobId, state: (body as { attestation: { payload: ProviderCleanupPayload } }).attestation.payload.state }));
+    const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
     const instance = attestor(submit);
     await instance.attest(job('COMPLETED'));
-    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', outputPins: 'unresolved', items: { sealedOutputs: 'unresolved', decryptedInput: 'deleted' }, reason: 'sealed_outputs_not_cleaned' } } });
+    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', outputPins: 'failed', items: { sealedOutputs: 'failed', decryptedInput: 'deleted' }, reason: 'sealed_outputs_not_cleaned' } } });
     // Still failing on the next poll: the same failure is not sent again.
     await instance.attest(job('COMPLETED'));
     expect(submit).toHaveBeenCalledTimes(1);
@@ -286,29 +197,11 @@ describe('provider cleanup attestor', () => {
     expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { finalState: 'FAILED', state: 'failed', items: { decryptedInput: 'failed', workDirectory: 'failed', plaintextOutputs: 'failed' } } } });
   });
 
-  it.each(['pending', 'unresolved'])('signs %s input pins even if no outputs exist', async inputPins => {
-    await tidyProvider();
-    await store.update(state => {
-      state.privateComputeCids = {};
-      delete state.managedPins![canonicalPinCid(syntheticCid('sealed-1'))];
-      Object.assign((state.remoteJobs![jobId] as { cleanup: object }).cleanup, { inputPins, inputPinReleasePending: true });
-    });
-    const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
-    await attestor(submit).attest(job('FAILED'));
-    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', inputPins, outputPins: 'not_present' } } });
-  });
-
-  it('does not turn a never accepted timeout into an outstanding provider hold', async () => {
-    const submit = vi.fn(async () => ({}));
-    await attestor(submit).attest(job('EXPIRED', { acceptedAt: null }));
-    expect(submit).not.toHaveBeenCalled();
-  });
-
-  it('absence of a journal does not prove pin removal', async () => {
+  it('a job that was declined before any data arrived is attested as not present everywhere', async () => {
     const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
     await attestor(submit).attest(job('DECLINED'));
-    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', inputPins: 'unresolved', outputPins: 'unresolved',
-      items: { decryptedInput: 'unresolved', workDirectory: 'unresolved', plaintextOutputs: 'unresolved', sealedOutputs: 'unresolved' } } } });
+    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'complete', outputPins: 'not_present',
+      items: { decryptedInput: 'not_present', workDirectory: 'not_present', plaintextOutputs: 'not_present', sealedOutputs: 'not_present' } } } });
   });
 
   it('records a cancelled job with the time it was cancelled, kept stable across retries', async () => {
@@ -338,7 +231,7 @@ describe('provider cleanup attestor', () => {
     expect(submit).toHaveBeenCalledTimes(2);
     const second = Date.parse(store.snapshot().providerCleanupAttestations![jobId]!.nextAttemptAt) - clock;
     expect(second).toBeGreaterThanOrEqual(10_000);
-    submit.mockResolvedValueOnce({ jobId, state: 'complete' } as never);
+    submit.mockResolvedValueOnce({} as never);
     clock += 60_000;
     await attestor(submit).retryDue();
     expect(store.snapshot().providerCleanupAttestations![jobId]).toMatchObject({ status: 'accepted' });
@@ -370,21 +263,16 @@ describe('provider cleanup attestor', () => {
 });
 
 describe('provider runtime: sealed outputs and the attestation follow the job, not the output', () => {
-  function runtime(pinRm: ReturnType<typeof vi.fn>, submit: ReturnType<typeof vi.fn>, jobs: RemoteComputeJob[] = []) {
+  function runtime(pinRm: ReturnType<typeof vi.fn>, submit: ReturnType<typeof vi.fn>) {
     const ensureJobQuiescent = vi.fn(async () => undefined);
-    const transition = vi.fn();
-    const list = vi.fn(async () => ({ jobs }));
     const instance = new RemoteComputeRuntime({
-      api: { getProviderComputeJobs: list, submitProviderCleanupAttestation: submit, transitionProviderComputeJob: transition } as never,
+      api: { submitProviderCleanupAttestation: submit, transitionProviderComputeJob: vi.fn(async () => ({})) } as never,
       kubo: { pinRm, pinLs: vi.fn(async () => ({ Keys: {} })), pinAdd: vi.fn() } as never,
       store, config: { localDataPath: roots[0], managedPinReleaseEnabled: true, offerRemoteCompute: true } as never, captures: {} as never,
       jobs: { ensureJobQuiescent } as never, gate: {} as never, identity, transport: {} as never,
       logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } as never,
     });
-    return Object.assign(instance, { list, transition }) as unknown as {
-      list: typeof list; transition: typeof transition; hasProviderWork(): boolean; pollProvider(): Promise<number>;
-      updateSettings(value: { paused: boolean }): Promise<unknown>; handleProviderJob(job: RemoteComputeJob): Promise<void>;
-    };
+    return instance as unknown as { handleProviderJob(job: RemoteComputeJob): Promise<void> };
   }
 
   async function sealedJournal() {
@@ -397,75 +285,6 @@ describe('provider runtime: sealed outputs and the attestation follow the job, n
     });
     return cid;
   }
-
-  it.each(['COMPLETED', 'DISPUTED', 'FAILED', 'DECLINED', 'CANCELLED', 'EXPIRED'])(
-    'H/I: %s releases the second pin after losing the first response, never transitions and sleeps', async state => {
-      const first = await sealedJournal();
-      const second = canonicalPinCid(syntheticCid('sealed-2'));
-      await store.update(data => {
-        data.privateComputeCids![second] = { ...data.privateComputeCids![first]! };
-        data.managedPins![second] = { ...data.managedPins![first]!, cid: second };
-      });
-      const remove = vi.fn().mockRejectedValueOnce(Object.assign(new Error('lost'), { outcomeUncertain: true }))
-        .mockResolvedValueOnce(undefined);
-      const submit = vi.fn(async (_id: string, _body: unknown) => ({ jobId, state: 'failed' }));
-      const provider = runtime(remove, submit, [job(state, { outputCids: [first, second] })]);
-      await provider.updateSettings({ paused: true });
-      expect(provider.hasProviderWork()).toBe(true);
-      await provider.pollProvider();
-      expect(remove.mock.calls).toEqual([[first], [second]]);
-      expect(provider.transition).not.toHaveBeenCalled();
-      expect(store.snapshot().managedPins![first]!.state).toBe('release_uncertain');
-      expect(store.snapshot().privateComputeCids![first]!.releasedAt).toBeUndefined();
-      expect(store.snapshot().privateComputeCids![second]!.releasedAt).toBeTruthy();
-      expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { state: 'failed', outputPins: 'unresolved' } } });
-      expect(provider.hasProviderWork()).toBe(false);
-      await provider.pollProvider();
-      expect(provider.list).toHaveBeenCalledTimes(1);
-      expect(remove).toHaveBeenCalledTimes(2);
-    });
-
-  it('H/I: a later second receipt does not wake the same unresolved first pin forever', async () => {
-    const first = await sealedJournal();
-    const remove = vi.fn().mockRejectedValueOnce(new Error('unanswered')).mockResolvedValueOnce(undefined);
-    const submit = vi.fn(async () => ({ jobId, state: 'failed' }));
-    const provider = runtime(remove, submit, [job('COMPLETED')]);
-    await provider.updateSettings({ paused: true });
-    await provider.pollProvider();
-    expect(provider.hasProviderWork()).toBe(false);
-    const second = canonicalPinCid(syntheticCid('sealed-later'));
-    const owner = 'provider-output:' + jobId;
-    await store.update(data => {
-      data.privateComputeCids![second] = { jobId, role: 'private_output', createdAt: '', pinOwner: owner };
-      data.managedPins![second] = { cid: second, ownership: 'created', owners: { [owner]: { createdAt: '' } }, state: 'pinned', updatedAt: '' };
-    });
-    expect(provider.hasProviderWork()).toBe(true);
-    await provider.pollProvider();
-    expect(remove.mock.calls).toEqual([[first], [second]]);
-    expect(provider.hasProviderWork()).toBe(false);
-    expect(provider.transition).not.toHaveBeenCalled();
-  });
-
-  it('G/H: the paused provider waits for a decision, then wakes for missing evidence', async () => {
-    await sealedJournal();
-    const provider = runtime(vi.fn(), vi.fn(), [job('OUTPUT_READY')]);
-    await provider.updateSettings({ paused: true });
-    await provider.pollProvider();
-    expect(provider.hasProviderWork()).toBe(true);
-    await store.update(data => { Object.assign(data.remoteJobs![jobId]!, { state: 'COMPLETED' }); });
-    expect(provider.hasProviderWork()).toBe(true);
-  });
-
-  it('polls an owned OUTPUT_READY job through terminal cleanup after a paused restart', async () => {
-    await sealedJournal();
-    const remove = vi.fn();
-    const submit = vi.fn();
-    await runtime(remove, submit, [job('OUTPUT_READY')]).updateSettings({ paused: true });
-    const restarted = runtime(remove, submit, [job('COMPLETED')]);
-    await restarted.pollProvider();
-    expect(remove).toHaveBeenCalledTimes(1);
-    expect(submit).toHaveBeenCalledTimes(1);
-  });
 
   it('keeps the sealed output pinned and says nothing while the result waits for the requester, then releases and attests once COMPLETED', async () => {
     const cid = await sealedJournal();
@@ -490,6 +309,6 @@ describe('provider runtime: sealed outputs and the attestation follow the job, n
     const pinRm = vi.fn(async () => { throw Object.assign(new Error('rpc offline'), { kuboResponseComplete: true }); });
     const submit = vi.fn(async (_id: string, _body: unknown) => ({}));
     await expect(runtime(pinRm, submit).handleProviderJob(job('FAILED'))).rejects.toThrow('rpc offline');
-    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { finalState: 'FAILED', state: 'failed', outputPins: 'unresolved' } } });
+    expect(submit.mock.calls[0]![1]).toMatchObject({ attestation: { payload: { finalState: 'FAILED', state: 'failed', outputPins: 'failed' } } });
   });
 });

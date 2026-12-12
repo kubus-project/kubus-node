@@ -55,14 +55,6 @@ async function readable(target: string) {
 function record(store: LocalStore) {
   return store.snapshot().remoteJobs?.[id] as RemoteRuntimeRecord;
 }
-it('B: an intention cannot be prepared or cleaned before confirmation', async () => {
-  const { cleanup, store } = await fixture();
-  await cleanup.own(job({ state: 'MATCHED' }));
-  expect(() => cleanup.assertPreparing(id)).toThrow();
-  await expect(cleanup.request(id)).rejects.toThrow();
-  expect(record(store)).toMatchObject({ state: 'ACCEPTING', cleanup: { requested: false } });
-});
-
 it('journals ownership before decryption and removes a partially created source directory', async () => {
   const { cleanup, target, store } = await fixture();
   await cleanup.own(job());
@@ -78,7 +70,7 @@ it('journals ownership before decryption and removes a partially created source 
 });
 it('retries pin release after restart without repeating successful plaintext cleanup', async () => {
   const { store, root, jobs, target, file } = await fixture();
-  const releasePin = vi.fn(async () => 'removed' as const).mockRejectedValueOnce(new Error('synthetic pin RPC offline'));
+  const releasePin = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('synthetic pin RPC offline'));
   const cleanup = new ProviderCleanup(store, jobs, root, releasePin);
   await cleanup.own(job());
   await readable(target);

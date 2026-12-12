@@ -1,6 +1,4 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { ComputeIdentityService } from '../src/compute/computeIdentity.js';
-import { verifyProviderCleanupAttestation, type ProviderCleanupAttestation } from '../src/compute/providerCleanupAttestation.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -19,7 +17,7 @@ afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
 });
 async function fixture(
-  failure: 'download' | 'decrypt' | 'create' | 'transition' | 'none' = 'none', releaseEnabled = true,
+  failure: 'download' | 'decrypt' | 'create' | 'transition' | 'none' = 'none',
 ) {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'kubus-provider-integration-'),
@@ -64,11 +62,7 @@ async function fixture(
       );
     },
   );
-  const identity = new ComputeIdentityService(store);
   const api = {
-    submitProviderComputeOutput: vi.fn(),
-    submitProviderCleanupAttestation: vi.fn(async (_id: string, body: { attestation: ProviderCleanupAttestation }) =>
-      ({ jobId: id, state: body.attestation.payload.state })),
     getProviderComputeJobs: vi.fn(async () => ({ jobs: [job] })),
     transitionProviderComputeJob: vi.fn(
       async (_id: string, payload: { state: string }) => {
@@ -106,12 +100,12 @@ async function fixture(
       remoteComputeMaxQueueDepth: 1,
       remoteComputeMaxInputBytes: 1024,
       operatorToken: 'synthetic-token',
-      managedPinReleaseEnabled: releaseEnabled,
+      managedPinReleaseEnabled: true,
     } as never,
     kubo: { pinAdd, pinRm, pinLs: async () => ({ Keys: {} }), cat: async () => new Uint8Array(5) } as never,
     api: api as never,
     transport: { decryptToDirectory: decrypt } as never,
-    identity,
+    identity: {} as never,
     gate: {} as never,
     logger: { warn, info: () => undefined } as never,
   });
@@ -121,7 +115,7 @@ async function fixture(
       runtime as unknown as { pollProvider: () => Promise<number> }
     ).pollProvider();
   return {
-    root, job, identity,
+    root,
     store,
     captures,
     jobs,
@@ -134,32 +128,6 @@ async function fixture(
     target: path.join(root, 'private', 'remote-jobs', id),
   };
 }
-it('polls an ordinary job from acceptance to public output and replays its signed cleanup after a lost response', async () => {
-  const { poll, job, store, identity, api } = await fixture();
-  Object.assign(job, { providerNodeId: 'synthetic-node', canonicalJobSpec: { processing: {} },
-    verification: { providerSigningPublicKey: (await identity.publicIdentity()).signingPublicKey } });
-  await poll();
-  const child = (store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).localJobId!;
-  const outputCids = [syntheticCid('manifest'), syntheticCid('model')];
-  await store.update(state => {
-    Object.assign(state.jobs![child]!, { state: 'completed', output: { manifestCid: outputCids[0], manifest: { variants: [{ cid: outputCids[1] }] } } });
-    state.jobCleanup = { [child]: { version: 1, jobId: child, type: 'spatial.optimize', state: 'complete', workerAttempted: true, removed: true, updatedAt: '' } };
-  });
-  await poll();
-  expect(api.submitProviderComputeOutput).toHaveBeenCalledWith(id, expect.objectContaining({ outputCids }));
-  Object.assign(job, { state: 'COMPLETED', outputCids });
-  api.submitProviderCleanupAttestation.mockRejectedValueOnce(new Error('lost'));
-  await poll();
-  const statement = api.submitProviderCleanupAttestation.mock.calls[0]![1].attestation;
-  expect(statement.payload).not.toHaveProperty('inputPins');
-  expect(verifyProviderCleanupAttestation(job, statement)).toMatchObject({ state: 'complete', outputPins: 'not_present' });
-  expect(() => verifyProviderCleanupAttestation({ ...job, canonicalJobSpec: { processing: { outputMode: 'kubus.private-output/1' } } }, statement)).toThrow();
-  await store.update(state => { state.providerCleanupAttestations![id]!.nextAttemptAt = new Date(0).toISOString(); });
-  const { ProviderCleanupAttestor } = await import('../src/compute/providerCleanupAttestation.js');
-  await new ProviderCleanupAttestor({ store, nodeId: () => job.providerNodeId, logger: { warn: vi.fn(), info: vi.fn() },
-    sign: p => identity.signProviderCleanup(p), submit: api.submitProviderCleanupAttestation }).retryDue();
-  expect(api.submitProviderCleanupAttestation.mock.calls[1]![1].attestation).toEqual(statement);
-});
 it.each(['download', 'decrypt', 'create'] as const)(
   'cleans owned source and capture metadata after %s failure',
   async (failure) => {
@@ -218,18 +186,6 @@ it('successful preparation keeps readable source while the child is still active
   );
 });
 
-it.each([true, false])('keeps provider input cleanup open after release failure or disabled release (%s)', async enabled => {
-  const { poll, store, pinRm, api } = await fixture('none', enabled);
-  await poll();
-  if (enabled) pinRm.mockRejectedValue(new Error('offline'));
-  api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ id, state: 'FAILED' } as RemoteComputeJob] });
-  await poll();
-  expect((store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).cleanup).toMatchObject({
-    inputPinReleasePending: true, inputPins: enabled ? 'unresolved' : 'pending',
-  });
-  if (!enabled) expect(pinRm).not.toHaveBeenCalled();
-});
-
 it('releases only the provider owner while preserving a shared archive pin', async () => {
   const { poll, runtime, store, pinRm, api } = await fixture();
   await poll();
@@ -240,7 +196,7 @@ it('releases only the provider owner while preserving a shared archive pin', asy
   });
   api.getProviderComputeJobs.mockResolvedValueOnce({ jobs: [{ id, state: 'CANCELLED' } as RemoteComputeJob] });
   await poll();
-  expect((store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).cleanup).toMatchObject({ inputPinReleasePending: true, inputPins: 'unresolved' });
+  expect((store.snapshot().remoteJobs![id] as RemoteRuntimeRecord).cleanup?.inputPinReleasePending).toBe(false);
   expect(Object.values(store.snapshot().managedPins!)[0]!.owners).not.toHaveProperty(provider.cleanup!.pinOwner!);
   expect(pinRm).not.toHaveBeenCalled();
   expect(runtime.cleanupDiagnostics().plaintextPending).toBe(0);

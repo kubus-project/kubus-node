@@ -14,7 +14,6 @@ export interface ProviderCleanupState {
   requested: boolean;
   plaintext: 'pending' | 'blocked' | 'complete';
   inputPinReleasePending: boolean;
-  inputPins?: 'removed' | 'pending' | 'unresolved';
   pinOwner?: string;
   /** When this Node first took the job (before any download); a cleanup attestation states it. */
   receivedAt?: string;
@@ -29,8 +28,8 @@ export interface RemoteRuntimeRecord {
   role: 'requester' | 'provider';
   state: string;
   updatedAt: string;
-  /** A local observation, never evidence of server cancellation or cleanup. */
-  reconciled?: 'absent_past_lease' | 'expired_match';
+  /** Set when this Node, not the backend, moved the state: the job was no longer listed once its lease had ended. */
+  reconciled?: 'absent_past_lease';
   cleanup?: ProviderCleanupState;
 }
 
@@ -42,7 +41,7 @@ export class ProviderCleanup {
     private readonly store: LocalStore,
     private readonly jobs: JobRuntime,
     private readonly dataRoot: string,
-    private readonly releaseInputPin?: (cid: string, owner: string) => Promise<'removed' | 'pending' | 'unresolved' | void>,
+    private readonly releaseInputPin?: (cid: string, owner: string) => Promise<void>,
   ) {}
 
   async own(job: RemoteComputeJob): Promise<RemoteRuntimeRecord> {
@@ -63,7 +62,7 @@ export class ProviderCleanup {
         backendJobId: job.id,
         captureId: `remote-${job.id}`,
         role: 'provider',
-        state: job.state === 'MATCHED' ? 'ACCEPTING' : 'PREPARING',
+        state: 'PREPARING',
         updatedAt: new Date().toISOString(),
         cleanup: {
           version: 1,
@@ -77,7 +76,6 @@ export class ProviderCleanup {
         },
       };
       if (
-        previous?.state === 'ACCEPTING' ||
         result.cleanup!.inputCid !== job.inputCid ||
         result.cleanup!.requested ||
         result.cleanup!.plaintext === 'complete'
@@ -106,7 +104,7 @@ export class ProviderCleanup {
       | RemoteRuntimeRecord
       | undefined;
     if (
-      !record?.cleanup || record.state === 'ACCEPTING' ||
+      !record?.cleanup ||
       record.cleanup.requested ||
       record.cleanup.plaintext === 'complete' ||
       Date.parse(record.cleanup.expiresAt) <= Date.now()
@@ -122,7 +120,7 @@ export class ProviderCleanup {
     const alreadyRequested = current?.role === 'provider' && current.cleanup?.requested === true;
     if (!alreadyRequested) await this.store.update((state) => {
       const record = state.remoteJobs?.[id] as RemoteRuntimeRecord | undefined;
-      if (!record?.cleanup || record.role !== 'provider' || record.state === 'ACCEPTING')
+      if (!record?.cleanup || record.role !== 'provider')
         throw new Error('provider_cleanup_ownership_unverified');
       record.cleanup.requested = true;
       record.updatedAt = new Date().toISOString();
@@ -134,7 +132,7 @@ export class ProviderCleanup {
     for (const item of Object.values(this.store.snapshot().remoteJobs || {})) {
       const record = item as RemoteRuntimeRecord;
       if (
-        record.role !== 'provider' || record.state === 'ACCEPTING' ||
+        record.role !== 'provider' ||
         !record.cleanup ||
         (record.cleanup.plaintext === 'complete' && (!record.cleanup.inputPinReleasePending || !record.cleanup.pinOwner || !this.releaseInputPin))
       )
@@ -162,7 +160,7 @@ export class ProviderCleanup {
       | undefined;
     if (
       !record?.cleanup ||
-      record.role !== 'provider' || record.state === 'ACCEPTING' ||
+      record.role !== 'provider' ||
       !record.cleanup.requested ||
       !jobIdPattern.test(id)
     )
@@ -227,18 +225,15 @@ export class ProviderCleanup {
     // Older journals do not establish pin ownership; retain them for review.
     if (!cleanup.inputPinReleasePending || !cleanup.pinOwner || !this.releaseInputPin) return;
     try {
-      const result = await this.releaseInputPin(cleanup.inputCid, cleanup.pinOwner);
+      await this.releaseInputPin(cleanup.inputCid, cleanup.pinOwner);
       await this.store.update(state => {
         const current = state.remoteJobs![record.backendJobId] as RemoteRuntimeRecord;
-        current.cleanup!.inputPins = result || 'unresolved';
-        current.cleanup!.inputPinReleasePending = result !== 'removed';
+        current.cleanup!.inputPinReleasePending = false;
         current.cleanup!.reason = undefined;
       });
     } catch (error) {
       await this.store.update(state => {
-        const current = state.remoteJobs![record.backendJobId] as RemoteRuntimeRecord;
-        current.cleanup!.inputPins = 'unresolved';
-        current.cleanup!.reason = 'provider_pin_release_retry_required';
+        (state.remoteJobs![record.backendJobId] as RemoteRuntimeRecord).cleanup!.reason = 'provider_pin_release_retry_required';
       });
       throw error;
     }

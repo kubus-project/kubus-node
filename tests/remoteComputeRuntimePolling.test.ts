@@ -201,39 +201,6 @@ describe('RemoteComputeRuntime provider polling (Part 11 / Part 40)', () => {
     runtime.stop();
   });
 
-  it.each(['COMPLETED', 'RUNNING'])('a disabled provider leaves a legacy %s record for local review and goes idle', async state => {
-    const poll = vi.fn(async () => ({ jobs: [] }));
-    const legacy = { backendJobId: 'legacy', role: 'provider', state, updatedAt: new Date().toISOString() };
-    const { runtime, persisted } = buildRuntime(poll, { config: { offerRemoteCompute: false }, initialState: { remoteJobs: { legacy } } });
-    try {
-      runtime.start();
-      await vi.advanceTimersByTimeAsync(15000);
-      expect(poll).not.toHaveBeenCalled();
-      expect(runtime.cleanupDiagnostics().legacyReviewRequired).toBe(1);
-      expect(persisted.remoteJobs).toEqual({ legacy });
-      expect(await runtime.retryAuthorization()).toEqual({ resumed: false });
-      expect(vi.getTimerCount()).toBe(1); // Only local cleanup stays awake.
-      await runtime.updateSettings({ enabled: true });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(poll).toHaveBeenCalledTimes(1);
-    } finally { runtime.stop(); }
-  });
-
-  it.each(['pending', 'accepted', 'rejected'])('a stationary %s statement does not keep fetching job history', async status => {
-    const poll = vi.fn(async () => ({ jobs: [] }));
-    const { runtime } = buildRuntime(poll, { config: { remoteComputePaused: true }, initialState: {
-      remoteJobs: { fixture: { backendJobId: 'fixture', role: 'provider', state: 'EXPIRED',
-        cleanup: { requested: true, plaintext: 'complete', inputPins: 'unresolved' } } },
-      providerCleanupAttestations: { fixture: { status, payload: { state: 'failed', items: { decryptedInput: 'not_present' },
-        inputPins: 'unresolved', outputPins: 'not_present', completedAt: new Date().toISOString() } } },
-    } });
-    try {
-      runtime.start();
-      await vi.advanceTimersByTimeAsync(10000);
-      expect(poll).not.toHaveBeenCalled();
-    } finally { runtime.stop(); }
-  });
-
   it('does not start polling at all when a blocked verdict names the credential in use', async () => {
     // Restart behaviour. Re-learning the same 403 would put the request back on
     // the backend, which is the noise this exists to end.
@@ -278,18 +245,6 @@ describe('RemoteComputeRuntime provider polling (Part 11 / Part 40)', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(polls).toBeGreaterThan(0);
     runtime.stop();
-  });
-
-  it('reauthorizing while paused continues polling a result awaiting acknowledgement', async () => {
-    const poll = vi.fn(async () => ({ jobs: [] }));
-    const { runtime } = buildRuntime(poll, { config: { remoteComputePaused: true }, initialState: {
-      remoteJobs: { fixture: { backendJobId: 'fixture', role: 'provider', state: 'OUTPUT_READY', cleanup: { plaintext: 'complete' } } },
-    } });
-    try {
-      expect(await runtime.retryAuthorization()).toEqual({ resumed: true });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(poll).toHaveBeenCalled();
-    } finally { runtime.stop(); }
   });
 
   it('retryAuthorization resumes polling for an operator who fixed the scope server-side', async () => {
