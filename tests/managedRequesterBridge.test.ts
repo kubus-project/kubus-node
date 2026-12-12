@@ -50,6 +50,7 @@ const flaggedRecord = () => ({ schema: 'kubus.prepared-dataset/1', faceMasking: 
 function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
   return {
     id: reconstructionId, artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', attempt: 1, state: 'preparing', stage: null,
+    ownerRoute: { artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', requesterNodeId: nodeId, providerNodeId: providerA },
     sourceRevision: 3, sourceDigest: 'd'.repeat(64), chunkSizeBytes: 16, cancelRequested: false, computeJobId: null,
     providerNodeId: null, candidateDraftId: null, leaseExpiresAt: null,
     files: [
@@ -92,9 +93,12 @@ function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDep
   const api = {
     claimReconstruction: vi.fn(async () => null as ManagedReconstruction | null),
     reconstructionRetention: vi.fn(async () => ({ purge: [] as string[] })),
-    ackReconstructionRetention: vi.fn(async (_nodeId: string, _ids: string[]) => ({ acknowledged: _ids.length })),
+    ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[], _pending?: string[], _failed?: string[], reports: { id: string; sequence: number }[] = []) => ({ acknowledged: ids.length, sequences: Object.fromEntries(reports.map(item => [item.id, item.sequence])) })),
     readReconstructionChunk: vi.fn(async (_id: string, fileId: string, offset: number) => sources.get(fileId)!.subarray(offset, offset + 16)),
-    getReconstructionComputeJob: vi.fn(async () => job()),
+    getReconstructionComputeJob: vi.fn(async (_id?: string, _node?: string, _job?: string, hash?: string) => {
+      if (hash) throw new KubusApiError('no job', 404, { code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' });
+      return job();
+    }),
     appendReconstructionCandidate: vi.fn(async (_id: string, offset: number, bytes: Buffer, _nodeId: string, variant?: 'lightweight') => {
       const which = variant === 'lightweight' ? 'lightweight' : 'full';
       if (server.failNextAppend) { server.failNextAppend = false; throw new KubusApiError('boom', 500, { success: false }); }
@@ -115,7 +119,8 @@ function makeBridge(prepare?: PrepareOutcome, extra: Partial<ManagedRequesterDep
         expect(body.sequence).toEqual(expect.any(Number));
         expect(['pending', 'removed', 'unresolved']).toContain(body.pins);
         if (body.state === 'complete') expect(body.pins).toBe('removed');
-        body = { nodeId: body.nodeId, state: body.state };
+        calls.push({ action, body: { nodeId: body.nodeId, state: body.state } });
+        return { sequence: body.sequence };
       }
       calls.push({ action, body });
       if (action === 'progress') return attempt({ state: body.state as ManagedReconstruction['state'] });
@@ -252,10 +257,10 @@ describe('managed requester bridge', () => {
     expect(calls.filter(call => call.action === 'progress').at(-1)!.body).toMatchObject({ state: 'waiting_for_node' });
     expect(transport.encryptCapture).not.toHaveBeenCalled();
     // A later pass resumes from the prepared capture without downloading or preparing again.
-    providers = [{ nodeId: providerB, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
+    providers = [{ nodeId: providerA, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
     const reads = api.readReconstructionChunk.mock.calls.length;
     await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-    expect(transport.encryptCapture).toHaveBeenCalledWith(`managed-${reconstructionId}`, providerB, 'key-b', expect.anything());
+    expect(transport.encryptCapture).toHaveBeenCalledWith(`managed-${reconstructionId}`, providerA, 'key-b', expect.anything());
     expect(api.readReconstructionChunk.mock.calls.length).toBe(reads);
     expect(prepareFn).toHaveBeenCalledTimes(1);
   });
@@ -280,17 +285,15 @@ describe('managed requester bridge', () => {
     expect(calls.at(-1)).toMatchObject({ action: 'cleanup', body: { state: 'complete' } });
   });
 
-  test('a result that fails verification is disputed and the next provider is tried', async () => {
+  test('a permanent verification failure ends the only route', async () => {
     const { bridge, remote } = makeBridge();
     await bridge.advance(nodeId, attempt());
     remote.stagePrivateOutput.mockRejectedValueOnce(Object.assign(new Error('bad'), { code: 'private_output_signature_invalid' }));
     await bridge.advance(nodeId, processing());
     expect(remote.signedAcknowledgement).toHaveBeenCalledWith(expect.anything(), false, 'output_verification_failed');
     expect(calls.find(call => call.action === 'candidate')).toBeUndefined();
-    expect(calls.at(-1)!.body).toMatchObject({ state: 'waiting_for_node', stage: 'provider_lost' });
-    providers = [{ nodeId: providerB, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
-    await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-    expect(calls.filter(call => call.action === 'providers').at(-1)!.body).toMatchObject({ excludeNodeIds: [providerA] });
+    expect(actions().slice(-2)).toEqual(['failure','cleanup']);
+    expect(calls.at(-2)!.body.code).toBe('provider_output_invalid');
   });
 
   test('a provider lost three times ends the attempt as failed and reports the requester cleanup', async () => {
@@ -652,11 +655,8 @@ describe('legacy provider output', () => {
     expect(calls.find(call => call.action === 'compute-job/acknowledge')!.body).toMatchObject({ accepted: false });
     expect(calls.find(call => call.action === 'candidate')).toBeUndefined();
     expect(appended).toHaveLength(0);
-    expect(calls.at(-1)!.body).toMatchObject({ state: 'waiting_for_node', stage: 'provider_lost' });
-    // The provider is excluded for the rest of the attempt.
-    providers = [eligible(providerB)];
-    await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-    expect(calls.filter(call => call.action === 'providers').at(-1)!.body).toMatchObject({ excludeNodeIds: [providerA] });
+    expect(actions().slice(-2)).toEqual(['failure','cleanup']);
+    expect(calls.at(-2)!.body.code).toBe('provider_output_outdated');
   });
 
   test('when every provider tried returned the legacy output the attempt fails with provider_output_outdated', async () => {
@@ -807,9 +807,12 @@ describe('provider cleanup attestation replacement and earlier jobs', () => {
     jobState = 'COMPLETED';
     await bridge.collectAttestations(nodeId);
     expect((await stateFile()).providerCleanups[jobId]).toMatchObject({ status: 'verified', attestation: { state: 'complete', completedAt: '2026-11-27T11:00:00.000Z' } });
-    // A complete statement is final: a later scan neither asks again nor lets a failed one displace it.
-    const record = (await stateFile()).providerCleanups[jobId];
-    expect(record.nextCheckAt).toBeUndefined();
+    for (const [hour, expected] of [['10', 'complete'], ['11', 'complete'], ['12', 'failed']]) {
+      await makeDue();
+      attestation = signedAttestation({ ...failedStatement, completedAt: `2026-11-27T${hour}:00:00.000Z` });
+      await bridge.collectAttestations(nodeId);
+      expect((await stateFile()).providerCleanups[jobId].attestation.state).toBe(expected);
+    }
   });
 
   test('a replacement that does not verify, or is older, leaves the verified failed statement in place', async () => {
@@ -890,17 +893,15 @@ describe('encrypted input reuse', () => {
     });
   });
 
-  test('a different provider releases the unused input pin and encrypts for the new one', async () => {
+  test('a different provider cannot take the stored input or induce fresh encryption', async () => {
     const { bridge, api, transport, remote } = makeBridge();
     failJobCalls(api, 1);
     await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
     providers = [providerOf(providerB, 'key-b')];
     await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-    expect(remote.releaseUnusedInput).toHaveBeenCalledTimes(1);
-    expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
-    expect(transport.encryptCapture).toHaveBeenLastCalledWith(`managed-${reconstructionId}`, providerB, 'key-b', expect.anything());
-    expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
-    expect(await pending()).toBeUndefined();
+    expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+    expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
+    expect(await pending()).toMatchObject({ providerNodeId: providerA });
   });
 
   test('a changed provider key re-encrypts and releases the old input', async () => {
@@ -951,10 +952,8 @@ describe('encrypted input reuse', () => {
       });
     }
     /** The job the backend created from the first input, as the Node sees it when it asks. */
-    const bound = (cid = 'bafyinput1') => ({ ...job('MATCHED' as never, providerA), inputCid: cid }) as RemoteComputeJob;
-    // The backend's no-job answer for an attempt with no job bound. An unreviewed attempt reads any 404 on its job as no job; the typed
-    // answers that a reviewed attempt needs are tested with the reviewed route.
-    const notFound = () => new KubusApiError('no job', 404, { success: false });
+    const bound = (cid = 'bafyinput1') => ({ ...job('MATCHED' as never, providerA), inputCid: cid, inputHash: '1'.padStart(64, 'e') }) as RemoteComputeJob;
+    const notFound = () => new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' });
 
     test('a provider change does not unpin the input of a job the backend already created, and the same job is bound', async () => {
       const { bridge, api, transport, remote } = makeBridge();
@@ -970,29 +969,26 @@ describe('encrypted input reuse', () => {
       expect(await pending()).toBeUndefined();
     });
 
-    test('an input no job holds (the backend has no job for the attempt) is still released on a provider change', async () => {
+    test('an input no job holds (the backend has no job for the attempt) is still released on a key change', async () => {
       const { bridge, api, remote } = makeBridge();
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       api.getReconstructionComputeJob.mockRejectedValue(notFound());
-      providers = [providerOf(providerB, 'key-b')];
+      providers = [providerOf(providerA, 'key-b')];
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
       expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
-      expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+      expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerA, inputCid: 'bafyinput2' });
     });
 
-    test('a 404 with no typed code on the job read of an unreviewed attempt means no job, so the input is released as it always was', async () => {
-      // An unreviewed attempt keeps the reading it has always had: any 404 on its job is no job. The typed-only reading belongs to the
-      // reviewed route, and the reviewed route's test is in the mask review suite.
+    test('an untyped 404 cannot authorize release during key rotation', async () => {
       const { bridge, api, transport, remote } = makeBridge();
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
-      providers = [providerOf(providerB, 'key-b')];
-      await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-      expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
-      expect(transport.encryptCapture).toHaveBeenCalledTimes(2);
-      expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+      providers = [providerOf(providerA, 'key-b')];
+      await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }))).rejects.toThrow('Cannot GET');
+      expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+      expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
     });
 
     test('when the backend cannot say whether a job holds the input, nothing is released and nothing new is encrypted', async () => {
@@ -1000,7 +996,7 @@ describe('encrypted input reuse', () => {
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('down', 503, { success: false }));
-      providers = [providerOf(providerB, 'key-b')];
+      providers = [providerOf(providerA, 'key-b')];
       await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }))).rejects.toThrow('down');
       expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
       expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
@@ -1013,6 +1009,7 @@ describe('encrypted input reuse', () => {
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('response lost');
       api.getReconstructionComputeJob.mockResolvedValue(bound());
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node', cancelRequested: true }));
+      expect(api.getReconstructionComputeJob).toHaveBeenCalledExactlyOnceWith(reconstructionId, nodeId, undefined, bound().inputHash);
       expect(actions().slice(-3)).toEqual(['compute-job/cancel', 'cancelled', 'cleanup']);
       expect(remote.releaseInput).toHaveBeenCalledTimes(1);
       expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
@@ -1042,15 +1039,15 @@ describe('encrypted input reuse', () => {
   });
 
   describe('a stored input that cannot be released', () => {
-    test('does not stop matching: the next provider is tried and the pin stays on a retry list', async () => {
+    test('does not stop matching: the new key is tried and the pin stays on a retry list', async () => {
       const { bridge, api, transport, remote } = makeBridge();
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       remote.releaseUnusedInput.mockRejectedValueOnce(Object.assign(new Error('pin_release_outcome_requires_review'), { code: 'pin_release_outcome_requires_review' }));
-      providers = [providerOf(providerB, 'key-b')];
+      providers = [providerOf(providerA, 'key-b')];
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
       expect(transport.encryptCapture).toHaveBeenCalledTimes(2);
-      expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+      expect(jobCalls().at(-1)!.body).toMatchObject({ providerNodeId: providerA, inputCid: 'bafyinput2' });
       expect(await pending()).toBeUndefined();
       expect((await stateFile()).unusedInputs).toEqual(['bafyinput1']);
     });
@@ -1060,7 +1057,7 @@ describe('encrypted input reuse', () => {
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       remote.releaseUnusedInput.mockRejectedValueOnce(new Error('kubo offline')).mockRejectedValueOnce(new Error('kubo offline'));
-      providers = [providerOf(providerB, 'key-b')];
+      providers = [providerOf(providerA, 'key-b')];
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node', cancelRequested: true }));
       expect(calls.at(-1)).toMatchObject({ action: 'cleanup', body: { state: 'failed' } });
@@ -1076,7 +1073,7 @@ describe('encrypted input reuse', () => {
       failJobCalls(api, 2);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       remote.releaseUnusedInput.mockRejectedValueOnce(new Error('kubo offline'));
-      providers = [providerOf(providerB, 'key-b')];
+      providers = [providerOf(providerA, 'key-b')];
       await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }))).rejects.toThrow('unavailable');
       expect(remote.releaseUnusedInput).toHaveBeenCalledTimes(1);
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
@@ -1121,8 +1118,7 @@ describe('encrypted input reuse', () => {
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       await fs.writeFile(path.join(root(), 'state.json'), garbage);
       await bridge.advance(nodeId, attempt({ state: 'waiting_for_node' }));
-      // The platform failed, not the capture: a code an operator may retry.
-      expect(calls.at(-1)).toMatchObject({ action: 'failure', body: { nodeId, code: 'requester_unavailable' } });
+      expect(calls.at(-1)).toMatchObject({ action: 'failure', body: { nodeId, code: 'requester_journal_lost' } });
       expect(warned()).toHaveBeenCalledWith(expect.objectContaining({ code: 'reconstruction_state_unreadable' }), expect.any(String));
       // When even the report fails, the pass fails (and is tried again), rather than the attempt being forgotten.
       api.reconstructionCall.mockRejectedValueOnce(new KubusApiError('backend down', 503, { success: false }));
@@ -1158,18 +1154,15 @@ describe('encrypted input reuse', () => {
       expect(await pending()).toBeUndefined();
     });
 
-    test('cancelled, with an untyped 404 on the job read of an unreviewed attempt: no job, so the stored input is released', async () => {
-      // The cancel and the cleanup both read the job; an unreviewed attempt reads the untyped 404 as no job in each, as it always has.
+    test('cancellation holds the input on an untyped 404', async () => {
       const { bridge, api, remote } = makeBridge();
       failJobCalls(api, 1);
       await expect(bridge.advance(nodeId, attempt())).rejects.toThrow('unavailable');
       api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
-      await bridge.advance(nodeId, attempt({ state: 'waiting_for_node', cancelRequested: true }));
-      expect(actions()).not.toContain('compute-job/cancel');
-      expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
-      expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
-      expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'complete' });
-      expect(await pending()).toBeUndefined();
+      await expect(bridge.advance(nodeId, attempt({ state: 'waiting_for_node', cancelRequested: true }))).rejects.toThrow('Cannot GET');
+      expect(actions()).not.toContain('cancelled');
+      expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
+      expect(await pending()).toBeDefined();
     });
 
     test('ready', async () => {
@@ -1677,6 +1670,38 @@ describe('retention purge', () => {
     } finally { spy.mockRestore(); }
   });
 
+  test('resuming a cancelled attempt after journal loss never initializes a clean record', async () => {
+    const { bridge } = makeBridge();
+    await bridge.advance(nodeId, attempt({ claimGeneration: 1 }));
+    await fs.unlink(path.join(root(), 'state.json'));
+    await makeBridge().bridge.advance(nodeId, attempt({ claimGeneration: 2, cancelRequested: true }));
+    expect(calls.at(-1)).toMatchObject({ action: 'failure', body: { code: 'requester_journal_lost' } });
+    await expect(fs.stat(path.join(root(), 'state.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(actions()).not.toContain('cleanup');
+  });
+
+  test('an unresolved page cannot starve the next purge', async () => {
+    const { bridge, api } = await finished();
+    api.reconstructionRetention.mockResolvedValueOnce({ purge: [crypto.randomUUID()], nextCursor: 'next' } as never)
+      .mockResolvedValueOnce({ purge: [reconstructionId] });
+    expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
+    expect(api.reconstructionRetention).toHaveBeenLastCalledWith(nodeId, 'next');
+  });
+
+  test.each([{}, { sequence: 999 }])('requires the final cleanup sequence before deleting the journal %j', async response => {
+    const { bridge, api, remote } = makeBridge();
+    await bridge.advance(nodeId, attempt());
+    api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    remote.releaseUnusedInput.mockResolvedValue({ released: false, reason: 'pin_release_activation_required' });
+    await bridge.purgeExpired(nodeId);
+    remote.releaseUnusedInput.mockResolvedValue({ released: true });
+    api.reconstructionCall.mockResolvedValueOnce(response as never);
+    await bridge.sweep(nodeId);
+    expect((await stateFile()).cleanupReport).toMatchObject({ state: 'complete' });
+    await makeBridge().bridge.sweep(nodeId);
+    await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   test.each(['pending', 'failed', 'complete'])('retries the first %s report unchanged after restart', async state => {
     const { bridge, api, remote } = makeBridge();
     await bridge.advance(nodeId, attempt());
@@ -1739,7 +1764,7 @@ describe('retention purge', () => {
     await expect(fs.stat(root())).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  test('a failed pin is reported with the purge and retried if the acknowledgement was lost', async () => {
+  test('a repeated retention offer retries a failed pin after acknowledging the source purge', async () => {
     const { bridge, api, remote } = await finished();
     const state = await stateFile();
     await fs.writeFile(path.join(root(), 'state.json'), JSON.stringify({ ...state, unusedInputs: ['bafyleft'] }));
@@ -1763,7 +1788,10 @@ describe('retention purge', () => {
     // A backend list that drops a row only when it is acknowledged: an attempt that is never acknowledged blocks the rest of the list.
     const acknowledged = new Set<string>();
     api.reconstructionRetention.mockImplementation(async () => ({ purge: [reconstructionId].filter(id => !acknowledged.has(id)) }));
-    api.ackReconstructionRetention.mockImplementation(async (_nodeId: string, ids: string[]) => { ids.forEach(id => acknowledged.add(id)); return { acknowledged: ids.length }; });
+    api.ackReconstructionRetention.mockImplementation(async (_nodeId: string, ids: string[], _pending?: string[], _failed?: string[], reports: { id: string; sequence: number }[] = []) => {
+      ids.forEach(id => acknowledged.add(id));
+      return { acknowledged: ids.length, sequences: Object.fromEntries(reports.map(item => [item.id, item.sequence])) };
+    });
     remote.releaseUnusedInput.mockResolvedValue({ released: false, reason: 'pin_release_activation_required' });
     expect(await bridge.purgeExpired(nodeId)).toEqual([reconstructionId]);
     expect(api.ackReconstructionRetention).toHaveBeenCalledWith(nodeId, [reconstructionId], [reconstructionId], [], expect.any(Array));
@@ -1856,6 +1884,14 @@ describe('retention purge', () => {
     expect(restart.api.reconstructionCall).toHaveBeenCalledWith(reconstructionId, 'cleanup',
       { nodeId, state: 'failed', sequence: 8, pins: 'unresolved' });
     expect(api.ackReconstructionRetention).not.toHaveBeenCalled();
+  });
+
+  test.each([{} as Record<string, number>, { [reconstructionId]: 999 }])('a matching count without the purge sequence retains the journal %j', async sequences => {
+    const { bridge, api } = await finished();
+    api.reconstructionRetention.mockResolvedValueOnce({ purge: [reconstructionId] });
+    api.ackReconstructionRetention.mockResolvedValueOnce({ acknowledged: 1, sequences });
+    await bridge.purgeExpired(nodeId);
+    expect((await stateFile()).cleanupReport.purge).toBe(true);
   });
 
   test.each([true, false])('replays a lost ack after restart with committed=%s', async committed => {
@@ -2187,7 +2223,8 @@ describe('a lost provider is excluded for a while, not for the whole attempt', (
     await lose(bridge, api, lostJobIds[0]!, 'DISPUTED');
     later(24 * 60 * MINUTE);
     await bridge.advance(nodeId, waiting());
-    expect(providersCalls().at(-1)).toEqual([providerA]);
+    expect(providersCalls()).toHaveLength(1);
+    expect(actions()).toContain('failure');
     expect(created()).toBe(1);
   });
 
@@ -2199,7 +2236,8 @@ describe('a lost provider is excluded for a while, not for the whole attempt', (
     expect((await stateFile()).outdatedProviders).toEqual([providerA]);
     later(24 * 60 * MINUTE);
     await bridge.advance(nodeId, waiting());
-    expect(providersCalls().at(-1)).toEqual([providerA]);
+    expect(providersCalls()).toHaveLength(1);
+    expect(actions()).toContain('failure');
   });
 
   test('a record from before the cooldown (excludedProviders only) loads: the cooldown starts when it is first seen, and is saved', async () => {

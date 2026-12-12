@@ -11,6 +11,8 @@ export interface ManagedPinRecord {
   updatedAt: string;
   reason?: string;
   lastReleasedOwner?: string;
+  // null means the owner surrendered its reference but removal remains unproven.
+  releaseReceipts?: Record<string, string | null>;
 }
 export interface PinReleaseResult {
   ownerReleased: boolean;
@@ -101,6 +103,7 @@ export class ManagedPins {
           updatedAt: new Date().toISOString(),
         };
         current.ownership = ownership;
+        if (current.releaseReceipts) delete current.releaseReceipts[owner];
         current.owners[owner] ??= { createdAt: new Date().toISOString() };
         current.state = 'pending';
         current.reason = undefined;
@@ -133,19 +136,16 @@ export class ManagedPins {
       if (record?.state === 'releasing' || record?.state === 'release_uncertain') {
         throw new Error('pin_release_outcome_requires_review');
       }
-      if (
-        !record ||
-        (!record.owners[owner] && record.state !== 'release_pending')
-      )
-        return {
-          ownerReleased: false,
-          pinRemoved: false,
-          reason: 'owner_not_registered',
-        };
+      if (record?.releaseReceipts?.[owner]) return { ownerReleased: true, pinRemoved: true };
+      if (!record?.owners[owner]) {
+        if (record?.releaseReceipts?.[owner] === null) return this.releaseUnreferenced(cid);
+        return { ownerReleased: false, pinRemoved: false, reason: 'owner_not_registered' };
+      }
       await this.store.update((state) => {
         const current = state.managedPins![cid]!;
         delete current.owners[owner];
         current.lastReleasedOwner = owner;
+        (current.releaseReceipts ??= {})[owner] = null;
         if (!Object.keys(current.owners).length)
           current.state = 'release_pending';
         current.updatedAt = new Date().toISOString();
@@ -189,7 +189,7 @@ export class ManagedPins {
     return false;
   }
 
-  private async releaseUnreferenced(cid: string): Promise<PinReleaseResult> {
+  private async releaseUnreferenced(cid: string, ownerPrefix?: string): Promise<PinReleaseResult> {
     const state = this.store.snapshot();
     const record = state.managedPins?.[cid];
     if (!record)
@@ -204,6 +204,12 @@ export class ManagedPins {
         pinRemoved: false,
         reason: 'other_references',
       };
+    }
+    // The scan outside the CID lock is only a hint. A prior pass may have
+    // removed, quarantined or re-acquired this pin before we entered.
+    if (record.state !== 'release_pending' || !record.lastReleasedOwner ||
+        (ownerPrefix && !record.lastReleasedOwner.startsWith(ownerPrefix))) {
+      return { ownerReleased: true, pinRemoved: false, reason: record.reason ?? 'unresolved' };
     }
     if (record.ownership !== 'created') {
       await this.store.update((next) => {
@@ -253,7 +259,12 @@ export class ManagedPins {
       }
     }
     await this.store.update((next) => {
-      next.managedPins![cid]!.state = 'released';
+      const pin = next.managedPins![cid]!;
+      pin.state = 'released';
+      const receipts = pin.releaseReceipts ??= {};
+      const at = new Date().toISOString();
+      for (const owner of Object.keys(receipts)) if (receipts[owner] === null) receipts[owner] = at;
+      if (pin.lastReleasedOwner) receipts[pin.lastReleasedOwner] = at;
       next.managedPins![cid]!.reason = undefined;
       next.managedPins![cid]!.updatedAt = new Date().toISOString();
     });
@@ -267,7 +278,7 @@ export class ManagedPins {
     )) {
       if (record.state !== 'release_pending') continue;
       if (ownerPrefix && !record.lastReleasedOwner?.startsWith(ownerPrefix)) continue;
-      try { await this.exclusive(cid, () => this.releaseUnreferenced(cid)); } catch (error) { failure ??= error; }
+      try { await this.exclusive(cid, () => this.releaseUnreferenced(cid, ownerPrefix)); } catch (error) { failure ??= error; }
     }
     if (failure) throw failure;
   }

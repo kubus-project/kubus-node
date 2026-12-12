@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiClient, KubusApiError } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
-import { ManagedRequesterBridge, workerPrepare, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
+import { ManagedRequesterBridge, workerPrepare, renamePrepared, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
 import { backendReviewManifest, canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewFileRefusal, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
 import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
@@ -114,6 +114,7 @@ let supersessions: number;
 function attempt(overrides: Partial<ManagedReconstruction> = {}): ManagedReconstruction {
   return {
     id: reconstructionId, artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', attempt: 1, state: 'preparing', stage: null,
+    ownerRoute: { artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', requesterNodeId: nodeId, providerNodeId: providerA },
     sourceRevision: 3, sourceDigest: 'd'.repeat(64), chunkSizeBytes: 16, cancelRequested: false, computeJobId: null,
     providerNodeId: null, candidateDraftId: null, leaseExpiresAt: null,
     files: [
@@ -186,7 +187,7 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
   const api = {
     claimReconstruction: vi.fn(async () => null as ManagedReconstruction | null),
     reconstructionRetention: vi.fn(async () => ({ purge: [] as string[] })),
-    ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[]) => ({ acknowledged: ids.length })),
+    ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[], _pending?: string[], _failed?: string[], reports: { id: string; sequence: number }[] = []) => ({ acknowledged: ids.length, sequences: Object.fromEntries(reports.map(item => [item.id, item.sequence])) })),
     readReconstructionChunk: vi.fn(async (_id: string, fileId: string, offset: number) => sources.get(fileId)!.subarray(offset, offset + 16)),
     getReconstructionComputeJob: vi.fn(async () => job()),
     appendReconstructionCandidate: vi.fn(async () => { throw new Error('not used'); }),
@@ -214,7 +215,8 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
         expect(body.sequence).toEqual(expect.any(Number));
         expect(['pending', 'removed', 'unresolved']).toContain(body.pins);
         if (body.state === 'complete') expect(body.pins).toBe('removed');
-        body = { nodeId: body.nodeId, state: body.state };
+        calls.push({ action, body: { nodeId: body.nodeId, state: body.state } });
+        return { sequence: body.sequence };
       }
       calls.push({ action, body });
       if (action === 'progress') return reviewAttempt({ state: body.state as ManagedReconstruction['state'], cancelRequested: cancelNow || (cancelOnStage !== null && body.stage === cancelOnStage) });
@@ -647,7 +649,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
 
   test('a capture kept without a review is never sent: a waiting attempt fails before any provider is asked', async () => {
     // A capture kept while the review was not required (before the backend required it).
-    await makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    await expect(makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
     expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
     calls.length = 0;
     const { bridge, transport } = makeHarness();
@@ -661,13 +663,40 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
   });
 
   test('a capture kept without a review fails a preparing attempt too, before anything is matched', async () => {
-    await makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    await expect(makeHarness().bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
     calls.length = 0;
     const { bridge } = makeHarness();
     await bridge.advance(nodeId, reviewAttempt());
     expect(failures).toEqual(['mask_review_failed']);
     expect(actions()).not.toContain('providers');
     expect(await exists(path.join(root(), 'capture'))).toBe(false);
+  });
+
+  test.each(['mask-review', 'put', 'mask-review/ready'])('a superseded %s pass leaves the review for its successor', async action => {
+    const { bridge, api } = makeHarness();
+    const code = 'SPATIAL_CLAIM_SUPERSEDED';
+    if (action === 'put') api.putMaskReviewImage.mockRejectedValueOnce(new KubusApiError('stale', 409, { code }));
+    else refuseRoute = { action, status: 409, code };
+    await bridge.advance(nodeId, reviewAttempt({ claimGeneration: 1 }));
+    expect(failures).toEqual([]);
+    expect((await readRecord()).reviewFailure).toBeUndefined();
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    refuseRoute = null;
+    await makeHarness().bridge.advance(nodeId, reviewAttempt({ claimGeneration: 2 }));
+    expect(review.state).toBe('awaiting');
+    const successor = await readRecord();
+    await bridge.advance(nodeId, reviewAttempt({ claimGeneration: 1, cancelRequested: true }));
+    expect(await readRecord()).toEqual(successor);
+    expect(api.reconstructionCall).not.toHaveBeenCalledWith(expect.anything(), 'cancelled', expect.anything());
+  });
+
+  test('a transient Windows rename refusal retries the same prepared directory', async () => {
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EPERM' }))
+      .mockResolvedValueOnce(undefined);
+    try {
+      await renamePrepared('synthetic-a', 'synthetic-b', 'win32');
+      expect(rename).toHaveBeenCalledTimes(2);
+    } finally { rename.mockRestore(); }
   });
 
   test('a manifest the backend refuses (422) fails the attempt, and nothing is uploaded or kept', async () => {
@@ -1736,14 +1765,14 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(calls.at(-1)).toEqual({ action: 'cleanup', body: { nodeId, state: 'complete' } });
   });
 
-  test('an attempt the backend does not review takes the unchanged route, with no review request to the worker', async () => {
+  test('an explicit review bypass stops before encryption', async () => {
     const { bridge, prepare } = makeHarness();
-    await bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    await expect(bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
     expect(actions()).not.toContain('mask-review');
     expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
-    expect(actions()).toContain('compute-job');
+    expect(actions()).not.toContain('compute-job');
   });
 
   test.skipIf(process.platform === 'win32')('the review and stage A trees are read back private, directories 0700 and files 0600, with no warning', async () => {
@@ -1778,14 +1807,12 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     }
   });
 
-  test('a review this Node holds is removed when the attempt goes on without its review, and its blurred data does not survive the plain route', async () => {
-    // Stage A kept a review set while the review was required, and the review was then switched off. The plain route does not use that
-    // set: its blurred thumbnail, stage A's dataset and the record of the review go before the plain route runs.
+  test('disabling review cannot dispatch a prepared capture', async () => {
     await makeHarness().bridge.advance(nodeId, reviewAttempt());
     expect(await exists(path.join(root(), 'review', 'thumb', 'photo_00000.jpg'))).toBe(true);
     expect(await exists(path.join(root(), 'stage-a'))).toBe(true);
     const { bridge, prepare } = makeHarness();
-    await bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }));
+    await expect(bridge.advance(nodeId, attempt({ maskReview: { required: false, state: null } }))).rejects.toThrow('managed_owner_route_invalid');
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(prepare.mock.calls[0]![0]).not.toHaveProperty('review');
     expect(await exists(path.join(root(), 'review'))).toBe(false);
@@ -1794,7 +1821,7 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect((await readRecord()).maskReview).toBeUndefined();
     expect(await exists(path.join(root(), 'capture', 'dataset', 'prepared.json'))).toBe(true);
     expect((await listTree(path.join(root(), 'capture'))).some(file => file.includes('original') || file.startsWith('review'))).toBe(false);
-    expect(actions()).toContain('compute-job');
+    expect(actions()).not.toContain('compute-job');
   });
 
   test('a backend that predates the review field is the same as required false', async () => {
@@ -1979,17 +2006,15 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(await exists(path.join(root(), 'state.json'))).toBe(true);
   });
 
-  test('an attempt whose record cannot be read is reported as requester_unavailable, as an unreviewed one is, and its review files are removed before the report', async () => {
+  test('an unreadable review journal stays held for reconciliation', async () => {
     const first = makeHarness();
     await first.bridge.advance(nodeId, reviewAttempt());
     await fs.writeFile(path.join(root(), 'state.json'), '');
     const second = makeHarness();
     await second.bridge.advance(nodeId, reviewAttempt());
-    // An unreadable record is no reason about the review itself, so it is not one of the review's codes: a reviewed attempt reports the
-    // code an unreviewed one does, since these codes pass through unchanged on a reviewed attempt.
-    expect(failures).toEqual(['requester_unavailable']);
-    expect(await exists(path.join(root(), 'review'))).toBe(false);
-    expect(await exists(path.join(root(), 'stage-a'))).toBe(false);
+    expect(failures).toEqual(['requester_journal_lost']);
+    expect(await exists(path.join(root(), 'review'))).toBe(true);
+    expect(await exists(path.join(root(), 'stage-a'))).toBe(true);
   });
 
   test('a refused failure report on a reviewed attempt leaves its review files removed, and the next pass sends the same failure without running stage A or B again', async () => {
@@ -2064,9 +2089,8 @@ describe('mask review: the job read of a reviewed attempt reads only a typed ans
     return harness;
   }
 
-  /** The only eligible provider from now on is B, so the next pass has to ask about the input pinned for A. */
-  function onlyProviderB(): void {
-    providers = [{ nodeId: providerB, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
+  function changeKey(): void {
+    providers = [{ nodeId: providerA, encryptionPublicKey: 'key-b', privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
   }
 
   test('the claimed owner route wins over ranking and never encrypts to a substitute after a restart', async () => {
@@ -2089,7 +2113,7 @@ describe('mask review: the job read of a reviewed attempt reads only a typed ans
     // input is not released as one no job holds: the pass fails, nothing new is sent, and the next pass asks again.
     const { bridge, api, transport, remote } = await pinnedInput();
     api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('Cannot GET', 404, undefined));
-    onlyProviderB();
+    changeKey();
     await expect(bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node' }))).rejects.toThrow('Cannot GET');
     expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
     expect(transport.encryptCapture).toHaveBeenCalledTimes(1);
@@ -2097,15 +2121,15 @@ describe('mask review: the job read of a reviewed attempt reads only a typed ans
     expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1' } });
   });
 
-  test('the backend\'s typed no-job answer releases the stored input on a provider change, and the new input is sent to B', async () => {
+  test('a typed no-job answer allows re-encryption for a changed key of the same provider', async () => {
     const { bridge, api, transport, remote } = await pinnedInput();
     api.getReconstructionComputeJob.mockRejectedValue(new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' }));
     transport.encryptCapture.mockResolvedValueOnce({ inputCid: 'bafyinput2', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 2 } });
-    onlyProviderB();
+    changeKey();
     await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node' }));
     expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
     expect(transport.encryptCapture).toHaveBeenCalledTimes(2);
-    expect(calls.find(call => call.action === 'compute-job')!.body).toMatchObject({ providerNodeId: providerB, inputCid: 'bafyinput2' });
+    expect(calls.find(call => call.action === 'compute-job')!.body).toMatchObject({ providerNodeId: providerA, inputCid: 'bafyinput2' });
   });
 
   test('a cancel whose job read answers a 404 with no typed code stops before it reports anything, and keeps the stored input', async () => {
@@ -2119,17 +2143,16 @@ describe('mask review: the job read of a reviewed attempt reads only a typed ans
     expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1' } });
   });
 
-  test('a cancel the cleanup reads with an untyped 404 keeps the stored input, and the cleanup is reported failed', async () => {
-    // The cancel's own read finds no job (the typed answer), so the attempt is cancelled; the cleanup then reads the job again.
+  test('cancellation resolves the descriptor once before confirmation and never guesses after it', async () => {
     const { bridge, api, remote } = await pinnedInput();
     api.getReconstructionComputeJob
       .mockRejectedValueOnce(new KubusApiError('no job', 404, { success: false, code: 'SPATIAL_RECONSTRUCTION_COMPUTE_MISSING' }))
       .mockRejectedValueOnce(new KubusApiError('Cannot GET', 404, undefined));
     await bridge.advance(nodeId, reviewAttempt({ state: 'waiting_for_node', cancelRequested: true }));
     expect(actions().slice(-2)).toEqual(['cancelled', 'cleanup']);
-    expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'failed' });
-    expect(remote.releaseUnusedInput).not.toHaveBeenCalled();
-    expect(await readRecord()).toMatchObject({ pendingInput: { inputCid: 'bafyinput1' } });
+    expect(api.getReconstructionComputeJob).toHaveBeenCalledTimes(1);
+    expect(calls.at(-1)!.body).toEqual({ nodeId, state: 'complete' });
+    expect(remote.releaseUnusedInput).toHaveBeenCalledWith('bafyinput1');
   });
 
   test('a cancel the cleanup reads with the typed no-job answer releases the stored input, and the cleanup is reported complete', async () => {

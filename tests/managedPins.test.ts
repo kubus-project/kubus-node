@@ -43,6 +43,29 @@ async function fixture(preexisting = false) {
   };
   return { store, file, kubo, pins, manager: new ManagedPins(kubo, store, { allowUnpin: true }) };
 }
+
+it.each([true, false])('racing reconciliations remove once and retain the actual outcome (timeout=%s)', async timeout => {
+  const { store, file, kubo, manager } = await fixture();
+  const disabled = new ManagedPins(kubo, store);
+  const owners = ['provider-input:one', 'requester-input:two'];
+  for (const owner of owners) await disabled.acquire(cid, owner);
+  for (const owner of owners) await disabled.release(cid, owner);
+  kubo.pinRm.mockImplementationOnce(async () => {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    if (timeout) throw new Error('timeout');
+  });
+  await Promise.allSettled([manager.reconcile(), manager.reconcile()]);
+  const restored = new LocalStore(file);
+  await restored.load();
+  const restarted = new ManagedPins(kubo, restored, { allowUnpin: true });
+  await restarted.reconcile();
+  for (const owner of owners) {
+    if (timeout) await expect(restarted.release(cid, owner)).rejects.toThrow('requires_review');
+    else expect((await restarted.release(cid, owner)).pinRemoved).toBe(true);
+  }
+  expect(restored.snapshot().managedPins![cid]!.state).toBe(timeout ? 'release_uncertain' : 'released');
+  expect(kubo.pinRm).toHaveBeenCalledTimes(1);
+});
 it('journals a new owner before pinning and removes its unreferenced owned pin', async () => {
   const { store, kubo, manager } = await fixture();
   kubo.pinAdd.mockImplementationOnce(async (value) => {

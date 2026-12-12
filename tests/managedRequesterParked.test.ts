@@ -63,9 +63,10 @@ function claimView(id: string, overrides: Partial<ManagedReconstruction> = {}): 
   const state = cancelled.has(id) ? 'closed' : current.state;
   return {
     id, artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', attempt: 1, state: 'preparing', stage: null, sourceRevision: 3, sourceDigest: 'd'.repeat(64),
+    ownerRoute: { artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', requesterNodeId: nodeId, providerNodeId: providerA },
     chunkSizeBytes: 16, cancelRequested: cancelled.has(id), computeJobId: null, providerNodeId: null, candidateDraftId: null, leaseExpiresAt: null,
     files: [{ id: PHOTO_ID, format: 'jpeg', sizeBytes: photo.length, sha256: sha(photo) }],
-    maskReview: { required: id === A, state: id === A ? state : null } as ManagedReconstruction['maskReview'],
+    maskReview: id === A ? { required: true, state } : undefined,
     ...attemptOverrides.get(id),
     ...overrides,
   } as ManagedReconstruction;
@@ -133,7 +134,7 @@ function harness() {
       return next ? claimView(next) : null;
     }),
     reconstructionRetention: vi.fn(async () => ({ purge: [] as string[] })),
-    ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[]) => ({ acknowledged: ids.length })),
+    ackReconstructionRetention: vi.fn(async (_nodeId: string, ids: string[], _pending?: string[], _failed?: string[], reports: { id: string; sequence: number }[] = []) => ({ acknowledged: ids.length, sequences: Object.fromEntries(reports.map(item => [item.id, item.sequence])) })),
     readReconstructionChunk: vi.fn(async (_id: string, _fileId: string, offset: number) => photo.subarray(offset, offset + 16)),
     getReconstructionComputeJob: vi.fn(async () => null),
     appendReconstructionCandidate: vi.fn(async () => { throw new Error('not used'); }),
@@ -154,7 +155,8 @@ function harness() {
         expect(body.sequence).toEqual(expect.any(Number));
         expect(['pending', 'removed', 'unresolved']).toContain(body.pins);
         if (body.state === 'complete') expect(body.pins).toBe('removed');
-        body = { nodeId: body.nodeId, state: body.state };
+        calls.push({ id, action, body: { nodeId: body.nodeId, state: body.state } });
+        return { sequence: body.sequence };
       }
       calls.push({ id, action, body });
       if (action === 'progress') return claimView(id, { state: body.state as ManagedReconstruction['state'], cancelRequested: cancelled.has(id) });

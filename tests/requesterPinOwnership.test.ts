@@ -155,7 +155,7 @@ it('retains unresolved evidence for a shared, surrendered or absent owner', asyn
   await own();
   await manager.acquire(cid, 'archive:other-authorized-record');
   expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: false, reason: 'other_references' });
-  expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: false, reason: 'owner_not_registered' });
+  expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: false, reason: 'other_references' });
   expect(await runtime.releaseUnusedInput(syntheticCid('unknown-input'))).toEqual({ released: false, reason: 'unresolved' });
 });
 it('releases every encrypted input pinned under an owner, for a requester that crashed before it learned the CID', async () => {
