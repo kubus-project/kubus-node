@@ -66,7 +66,7 @@ function claimView(id: string, overrides: Partial<ManagedReconstruction> = {}): 
     ownerRoute: { artworkId: '53b99c8b-8503-545c-8a13-55f60cfb8342', requesterNodeId: nodeId, providerNodeId: providerA },
     chunkSizeBytes: 16, cancelRequested: cancelled.has(id), computeJobId: null, providerNodeId: null, candidateDraftId: null, leaseExpiresAt: null,
     files: [{ id: PHOTO_ID, format: 'jpeg', sizeBytes: photo.length, sha256: sha(photo) }],
-    maskReview: id === A ? { required: true, state } : undefined,
+    maskReview: { required: true, state },
     ...attemptOverrides.get(id),
     ...overrides,
   } as ManagedReconstruction;
@@ -77,6 +77,7 @@ function reviewRoute(id: string, action: string, body: Record<string, unknown>):
   if (action === 'mask-review') {
     const digest = canonicalSha256(body.manifest);
     if (current.digest !== digest) Object.assign(current, { state: 'collecting', digest, manifest: body.manifest, images: new Map() });
+    if (id !== A) Object.assign(current, { state: 'decided', decisions: DECISIONS, decisionsSha256: canonicalSha256(DECISIONS) });
     return { state: current.state, missing: EXPECTED.filter(item => !current.images.has(item)).map(item => ({ kind: item.split('/')[0], name: item.split('/')[1] })), manifestSha256: current.digest };
   }
   if (action === 'mask-review/ready') {
@@ -96,8 +97,8 @@ function reviewRoute(id: string, action: string, body: Record<string, unknown>):
   return undefined;
 }
 
-/** The fake worker: a plain run, stage A (`collect`) and stage B (`reviewed_set`), each writing what the real one writes. */
-async function worker(input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }): Promise<PrepareOutcome> {
+/** The fake worker writes the collected set and the applied result. */
+async function worker(input: { captureDirectory: string; outputDirectory: string; review: ReviewPrepare }): Promise<PrepareOutcome> {
   const dataset = path.join(input.outputDirectory, 'dataset');
   const clean = { images: 0, weakExcluded: 0, largeBelowCertain: 0, items: [] };
   const record = (maskReview?: Record<string, unknown>) => JSON.stringify({
@@ -109,12 +110,10 @@ async function worker(input: { captureDirectory: string; outputDirectory: string
     await writeTree(dataset, { 'images/photo_00000.jpg': 'final copy', 'transforms.json': '{"frames":[]}', 'sparse_pc.ply': 'ply',
       'prepared.json': record({ schema: 'kubus.mask-review/1', decisionsSha256: apply.decisionsSha256, reviewedImages: 1, shownRegions: 1, addedMasks: 0, excludedImages: 0 }) });
   } else {
-    await writeTree(dataset, { 'images/photo_00000.jpg': input.review ? 'masked copy' : 'clean copy', 'transforms.json': '{"frames":[]}', 'sparse_pc.ply': 'ply', 'prepared.json': record() });
-    if (input.review?.kind === 'collect') {
-      await writeTree(input.outputDirectory, {
-        'review/review.json': JSON.stringify(manifest()), 'review/thumb/photo_00000.jpg': 'blurred thumbnail',
-      });
-    }
+    await writeTree(dataset, { 'images/photo_00000.jpg': 'masked copy', 'transforms.json': '{"frames":[]}', 'sparse_pc.ply': 'ply', 'prepared.json': record() });
+    await writeTree(input.outputDirectory, {
+      'review/review.json': JSON.stringify(manifest()), 'review/thumb/photo_00000.jpg': 'blurred thumbnail',
+    });
   }
   return { ok: true, datasetDirectory: dataset, inputs: [], sfm: { registeredViews: 30, submittedViews: 34 } };
 }
@@ -167,7 +166,7 @@ function harness() {
       return {};
     }),
   };
-  const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review?: ReviewPrepare }) => worker(input));
+  const prepare = vi.fn(async (input: { captureDirectory: string; outputDirectory: string; review: ReviewPrepare }) => worker(input));
   const cancelPrepare = vi.fn(async () => undefined);
   const captures = { registerRemote: vi.fn(async (record: unknown) => record), removeRemote: vi.fn(async () => undefined) };
   const transport = { encryptCapture: vi.fn(async () => ({ inputCid: 'bafyinput1', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 1 } })) };
@@ -215,7 +214,7 @@ describe('mask review: parked attempts on a Node that holds several', () => {
     await bridge.tick();
     expect(await readRecord(A)).toMatchObject({ maskReview: { state: 'awaiting' } });
     expect(actionsFor(A)).toEqual(expect.arrayContaining(['mask-review', 'mask-review/ready']));
-    // B is a plain attempt. Its run is held until the test lets it finish, and A is decided in the meantime.
+    // Hold B's collection while the artist decides A.
     let started!: () => void;
     const runStarted = new Promise<void>(resolve => { started = resolve; });
     let release!: () => void;
@@ -509,7 +508,7 @@ describe('mask review: parked attempts on a Node that holds several', () => {
 });
 
 describe('mask review: a Node that serves its attempts in turn waits for another attempt\'s run and never stops it', () => {
-  /** A plain attempt that has run its prepare and holds its capture; it then waits for a provider, which none has. */
+  /** A reviewed capture waiting for a provider. */
   async function captured(bridge: ManagedRequesterBridge, id: string): Promise<void> {
     providerless.add(id);
     claims.push(id);
@@ -717,7 +716,7 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
     expect(failures).toEqual([]);
   });
 
-  test('a plain attempt whose review is not found is not ended by that answer: its run is left running, and the backend is asked every ten minutes', async () => {
+  test('an attempt still collecting whose review is not found is not ended by that answer: its run is left running, and the backend is asked every ten minutes', async () => {
     // An attempt without a review has no set for the backend to report missing, so its review not-found is no end. Closed, expired and
     // the attempt-level not-found end a run whether or not the attempt has a review (the tests above and below say so).
     const { api, cancelPrepare, bridgeWith } = harness();
@@ -782,8 +781,7 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
     expect(await readRecord(B)).toHaveProperty('prepareJobId', 'b-run-state-refused');
   });
 
-  test('a plain attempt whose run is recorded and whose backend answer is closed is stopped and cleaned up: closed ends an attempt with no review', async () => {
-    // The backend closes an ended attempt whether or not it has a review row, so a plain attempt answers closed too, and that is an end.
+  test('an attempt still collecting whose run is recorded and whose backend answer is closed is stopped and cleaned up: closed ends an attempt with no review', async () => {
     const { api, cancelPrepare, bridgeWith } = harness();
     const bridge = bridgeWith();
     vi.useFakeTimers({ toFake: ['Date'] });
@@ -798,8 +796,7 @@ describe('mask review: a recorded worker run whose attempt claim no longer retur
     expect(failures).toEqual([]);
   });
 
-  test('a plain attempt whose run is recorded and whose backend answer is expired is stopped and cleaned up: expired ends a run with or without a review', async () => {
-    // The run owner check asks every attempt the same question, so an expired answer ends a plain run as it ends a reviewed one.
+  test('an attempt still collecting whose run is recorded and whose backend answer is expired is stopped and cleaned up: expired ends a run with or without a review', async () => {
     const { api, cancelPrepare, bridgeWith } = harness();
     const bridge = bridgeWith();
     vi.useFakeTimers({ toFake: ['Date'] });

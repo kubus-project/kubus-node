@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   AvailabilityCommitment,
   AvailabilityEpoch,
@@ -35,6 +36,13 @@ interface ClientOptions {
   auth: AuthProvider;
   timeoutMs?: number;
   retries?: number;
+}
+
+export const requesterPass = new AsyncLocalStorage<{ id: string; generation: number; controller: AbortController }>();
+
+function requestSignal(controller: AbortController): AbortSignal {
+  const pass = requesterPass.getStore();
+  return pass ? AbortSignal.any([controller.signal, pass.controller.signal]) : controller.signal;
 }
 
 export class KubusApiClient {
@@ -194,8 +202,11 @@ export class KubusApiClient {
 
   private claimHeaders(path: string): Record<string, string> {
     if (path === '/api/spatial/reconstruction-bridge/claim') return { 'X-Kubus-Requester-Protocol': '3' };
-    return this.claim && path.startsWith(`/api/spatial/reconstruction-bridge/${this.claim.id}/`)
-      ? { 'X-Kubus-Claim-Generation': String(this.claim.generation) } : {};
+    const pass = requesterPass.getStore();
+    pass?.controller.signal.throwIfAborted();
+    const claim = pass ?? this.claim;
+    return claim && path.startsWith(`/api/spatial/reconstruction-bridge/${claim.id}/`)
+      ? { 'X-Kubus-Claim-Generation': String(claim.generation) } : {};
   }
 
   async claimReconstruction(nodeId: string): Promise<ManagedReconstruction | null> {
@@ -234,9 +245,9 @@ export class KubusApiClient {
   }
 
   /** One chunk of the full candidate, or of its lightweight companion with `variant: 'lightweight'`; the answer names the server's `receivedBytes`. */
-  async appendReconstructionCandidate(id: string, offset: number, bytes: Buffer, nodeId: string, variant?: 'lightweight'): Promise<{ reconstruction: ManagedReconstruction; candidate: { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } }> {
+  async appendReconstructionCandidate(id: string, offset: number, bytes: Buffer, nodeId: string, variant?: 'lightweight'): Promise<{ reconstruction: ManagedReconstruction; candidate: null | { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } }> {
     const response = await this.binary(`/api/spatial/reconstruction-bridge/${encodeURIComponent(id)}/candidate/chunks/${offset}${queryString({ nodeId, variant })}`, 'PUT', bytes);
-    return normalizeData(safeJson(response.toString('utf8'))) as { reconstruction: ManagedReconstruction; candidate: { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } };
+    return normalizeData(safeJson(response.toString('utf8'))) as { reconstruction: ManagedReconstruction; candidate: null | { state: string; receivedBytes?: number; lightweight?: { state: string; receivedBytes?: number } | null } };
   }
 
   /** The attempt's mask review: its state, and the reduced decisions with their digest once they exist (`decided` or `applied`). */
@@ -266,7 +277,7 @@ export class KubusApiClient {
       try {
         const headers: Record<string, string> = { Accept: method === 'GET' ? 'application/octet-stream' : 'application/json', ...this.options.auth.headers(), ...this.claimHeaders(path), ...extraHeaders };
         if (body) headers['Content-Type'] = 'application/octet-stream';
-        const response = await fetch(`${this.baseUrl}${path}`, { method, headers, body: body ? new Uint8Array(body) : undefined, signal: controller.signal });
+        const response = await fetch(`${this.baseUrl}${path}`, { method, headers, body: body ? new Uint8Array(body) : undefined, signal: requestSignal(controller) });
         const bytes = Buffer.from(await response.arrayBuffer());
         if (!response.ok) {
           const parsed = safeJson(bytes.toString('utf8'));
@@ -300,7 +311,7 @@ export class KubusApiClient {
           method,
           headers,
           body: init.body === undefined ? undefined : JSON.stringify(init.body),
-          signal: controller.signal,
+          signal: requestSignal(controller),
         });
         const text = await response.text();
         const parsed = text ? safeJson(text) : null;

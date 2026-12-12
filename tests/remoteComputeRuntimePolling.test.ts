@@ -247,6 +247,18 @@ describe('RemoteComputeRuntime provider polling (Part 11 / Part 40)', () => {
     runtime.stop();
   });
 
+  it('reauthorizing while paused continues polling a result awaiting acknowledgement', async () => {
+    const poll = vi.fn(async () => ({ jobs: [] }));
+    const { runtime } = buildRuntime(poll, { config: { remoteComputePaused: true }, initialState: {
+      remoteJobs: { fixture: { backendJobId: 'fixture', role: 'provider', state: 'OUTPUT_READY', cleanup: { plaintext: 'complete' } } },
+    } });
+    try {
+      expect(await runtime.retryAuthorization()).toEqual({ resumed: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(poll).toHaveBeenCalled();
+    } finally { runtime.stop(); }
+  });
+
   it('retryAuthorization resumes polling for an operator who fixed the scope server-side', async () => {
     let polls = 0;
     const { runtime } = buildRuntime(
