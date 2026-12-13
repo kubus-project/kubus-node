@@ -259,6 +259,24 @@ describe('dispatchLocalRequest', () => {
     expect((deps.store.snapshot().spatial as Record<string, { state: string }>).fresh!.state).toBe('superseded');
   });
 
+  it('refuses publication of a spatial record whose source capture is reserved to a pilot job', async () => {
+    const publishExistingSpatial = vi.fn(async () => ({ requested: true }));
+    deps.api = { publishExistingSpatial } as never;
+    vi.spyOn(deps.pairing, 'authorize').mockResolvedValue(true);
+    await deps.store.update(state => {
+      state.captures = { 'remote-11111111-1111-4111-8111-111111111111': {
+        id: 'remote-11111111-1111-4111-8111-111111111111', pilotJobId: '11111111-1111-4111-8111-111111111111',
+      } } as never;
+      state.spatial = { pilot: { state: 'local', manifest: { captureId: 'remote-11111111-1111-4111-8111-111111111111' } } } as never;
+    });
+    await expect(dispatchLocalRequest(request({
+      method: 'POST', path: '/local/v1/spatial/pilot/publish', credential: token,
+      body: jsonBody({ backendAuthorization: 'Bearer x', artworkId: 'art' }),
+    }), deps)).rejects.toMatchObject({ statusCode: 409, code: 'pilot_capture_reserved', message: 'This capture is reserved for its private network job.' });
+    expect(publishExistingSpatial).not.toHaveBeenCalled();
+    expect((deps.store.snapshot().spatial as Record<string, { publishInFlightAt?: string }>).pilot!.publishInFlightAt).toBeUndefined();
+  });
+
   it('refuses to publish a record with images left to look at until the operator acknowledged them in the GUI; no client flag can do it', async () => {
     const publishExistingSpatial = vi.fn(async () => ({ requested: true }));
     deps.api = { publishExistingSpatial } as never;

@@ -53,7 +53,9 @@ function fixture(phase?: PilotRecord['phase'], root = empty) {
   const listed = [job];
   const replies: RemoteComputeJob[] = [job];
   const writes: string[] = [];
+  const pilotPosts: string[] = [];
   const sent: ProviderCleanupAttestation[] = [];
+  let onGate: (() => Promise<void>) | undefined;
   const api = {
     getProviderComputeJobs: async (_node: string, _states: string[], target?: string) => {
       step(target ? 'lookup' : 'list');
@@ -64,12 +66,15 @@ function fixture(phase?: PilotRecord['phase'], root = empty) {
       writes.push(key + '/' + state);
       step(state);
     },
+    transitionProviderComputeJobOnce: async (key: string, payload: { state: string }) => { pilotPosts.push('transition:' + payload.state); return api.transitionProviderComputeJob(key, payload); },
     submitProviderComputeOutput: async () => { step('submit'); },
+    submitProviderComputeOutputOnce: async () => { pilotPosts.push('output'); step('submit'); },
     submitProviderCleanupAttestation: async (_key: string, body: { attestation: ProviderCleanupAttestation }) => {
       sent.push(body.attestation);
       step('deliver');
       return { jobId: id, state: body.attestation.payload.state };
     },
+    submitProviderCleanupAttestationOnce: async (key: string, body: { attestation: ProviderCleanupAttestation }) => { pilotPosts.push('cleanup'); return api.submitProviderCleanupAttestation(key, body); },
   };
   const kubo = {
     pinLs: async () => { step('inspect'); return { Keys: {} }; },
@@ -87,11 +92,15 @@ function fixture(phase?: PilotRecord['phase'], root = empty) {
     jobs: {
       ensureJobQuiescent: async () => { step('quiet'); },
       create: async () => { step('create'); await store.update(s => { (s.jobs ??= {}).child = child; }); return child; },
+      createPilot: async (_type: string, _input: Record<string, unknown>, _pilotJobId: string) => {
+        step('create'); await store.update(s => { (s.jobs ??= {}).child = child; }); return child;
+      },
+      authorizePilotJob: vi.fn(),
       get: () => child,
     },
     identity: { signPayload: async () => { step('sign output'); return 'receipt'; },
       signProviderCleanup: async () => { step('sign'); return 'signature'; } },
-    gate: { assertUsefulOperation: async () => { step('gate'); } },
+    gate: { assertUsefulOperation: async () => { step('gate'); await onGate?.(); } },
     transport: { decryptToDirectory: async (_data: unknown, _key: unknown, dir: string) => {
       step('decrypt');
       await fs.mkdir(dir, { recursive: true });
@@ -108,10 +117,13 @@ function fixture(phase?: PilotRecord['phase'], root = empty) {
   function pin(cid: string, owner: string) {
     (state.managedPins ??= {})[cid] = { cid, ownership: 'created', owners: { [owner]: { createdAt: at } }, state: 'pinned', updatedAt: at };
   }
-  return { store, job, child, record, pin, state: () => state, calls, fail, writes, api, replies, listed, config, sent, kubo,
+  return { store, job, child, record, pin, state: () => state, calls, fail, writes, pilotPosts, api, replies, listed, config, sent, kubo,
     manager: new ManagedPins(kubo, store as never, { allowUnpin: true }),
     diagnostics: () => runtime.cleanupDiagnostics(), poll: () => poller().pollProvider(),
-    offer: () => poller().pilot.offer(job, runtime.settings()), tick: () => poller().pilot.tick(),
+    offer: () => poller().pilot.offer(job, runtime.settings()),
+    pilotOffer: (settings: Parameters<PilotProvider['offer']>[1]) => poller().pilot.offer(job, settings),
+    setGateHook: (hook: () => Promise<void>) => { onGate = hook; },
+    tick: () => poller().pilot.tick(),
     restart() { state = JSON.parse(JSON.stringify(state)); runtime = new RemoteComputeRuntime(deps as never); } };
 }
 
@@ -312,6 +324,23 @@ function cleanup() {
   return f;
 }
 
+it('R8.5 uses single-attempt calls for pilot acceptance, output and cleanup decisions', async () => {
+  const accepted = fixture();
+  await accepted.offer();
+  expect(accepted.pilotPosts).toEqual(['transition:ACCEPTED']);
+
+  const output = fixture('owned');
+  output.job.state = 'RUNNING';
+  await output.tick();
+  expect(output.pilotPosts).toEqual(['output']);
+
+  const finished = cleanup();
+  await finished.tick();
+  await finished.tick();
+  await finished.tick();
+  expect(finished.pilotPosts).toEqual(['cleanup']);
+});
+
 it.each([false, true])('R5.3 every pin request and save fails once, each independent, restart=%s', async restart => {
   const pins = [input, output, extra];
   const trace = ['lookup', ...pins.flatMap(cid => ['save', 'save', 'remove ' + cid, 'save']), 'sign', 'save'];
@@ -370,6 +399,82 @@ it('release disabled holds for review and ordinary reconciliation never removes 
   await f.manager.reconcile();
   await f.manager.reconcile({ ownerPrefix: 'provider-input:' });
   expect(f.calls.some(c => c.startsWith('remove'))).toBe(false);
+});
+
+it('R8.1 retries a master release_pending record once, while uncertain evidence stays quarantined', async () => {
+  const f = fixture();
+  f.state().managedPins = { [input]: { cid: input, ownership: 'created', owners: {}, state: 'release_pending',
+    updatedAt: at, lastReleasedOwner: 'spatial:legacy' } };
+  await expect(f.manager.release(input, 'spatial:legacy')).resolves.toMatchObject({ pinRemoved: true });
+  await expect(f.manager.release(input, 'spatial:legacy')).resolves.toMatchObject({ pinRemoved: true });
+  expect(f.calls.filter(call => call === 'remove ' + input)).toHaveLength(1);
+  f.state().managedPins![extra] = { cid: extra, ownership: 'created', owners: {}, state: 'release_uncertain',
+    updatedAt: at, lastReleasedOwner: 'spatial:legacy' };
+  await expect(f.manager.release(extra, 'spatial:legacy')).rejects.toThrow('requires_review');
+  expect(f.calls.filter(call => call === 'remove ' + extra)).toHaveLength(0);
+});
+
+it.each(['paused', 'disabled'] as const)('R8.4 rechecks %s inside the saved acceptance intention', async setting => {
+  const f = fixture();
+  const stale = { enabled: true, paused: false, maxConcurrency: 1, maxQueueDepth: 0,
+    maxAcceptedInputBytes: 1024, minimumFreeVramBytes: 0 };
+  f.setGateHook(() => f.store.update(state => {
+    state.computeProviderSettings = { ...stale, enabled: setting === 'paused', paused: setting === 'paused' };
+  }).then(() => undefined));
+
+  await f.pilotOffer(stale);
+
+  expect(f.record()).toBeUndefined();
+  expect(f.writes).toEqual([]);
+  expect(f.calls).toEqual(['gate', 'save']);
+});
+
+it('R8.6 sends a denied pilot lookup through the provider authorization stop while paused', async () => {
+  const f = fixture('owned');
+  f.config.remoteComputePaused = true;
+  vi.spyOn(f.api, 'getProviderComputeJobs').mockRejectedValue(Object.assign(new Error('forbidden'), { status: 403 }));
+
+  await f.poll();
+
+  expect(f.state().computeAuthorization).toMatchObject({ state: 'AUTHORIZATION_REQUIRED', status: 403, surface: 'provider_jobs' });
+  expect(f.calls).not.toContain('list');
+});
+
+it('R8.7 does not add a pilot input pin after its first ownership inspection fails', async () => {
+  const f = fixture();
+  f.job.state = 'ACCEPTED';
+  f.state().jobs = {};
+  f.state().pilotProviders = { [id]: { id, nodeId, phase: 'owned', receivedAt: at, inputCid: input, inputHash: f.job.inputHash } };
+  f.fail.index = 2;
+
+  await f.tick();
+
+  expect(f.calls).toEqual(['lookup', 'inspect']);
+  expect(f.state().managedPins?.[input]).toBeUndefined();
+  now += 60000;
+  f.fail.index = -1;
+
+  await f.tick();
+
+  const inspect = f.calls.indexOf('inspect', 2);
+  const pin = f.calls.indexOf('pin', 2);
+  expect(inspect).toBeGreaterThan(1);
+  expect(pin).toBeGreaterThan(inspect);
+});
+
+it('R8.2 removes the capture reservation with the readable input', async () => {
+  const root = await directory();
+  const f = fixture('owned', root);
+  f.job.state = 'COMPLETED';
+  const captureDirectory = path.join(root, 'private', 'remote-jobs', id, 'capture');
+  await fs.mkdir(captureDirectory, { recursive: true });
+  await fs.writeFile(path.join(captureDirectory, 'capture.json'), '{}');
+  f.state().captures = { ['remote-' + id]: { id: 'remote-' + id, directory: captureDirectory, pilotJobId: id } };
+
+  await f.tick();
+
+  expect(f.state().captures?.['remote-' + id]).toBeUndefined();
+  expect(f.record()?.decryptedInput).toBe('deleted');
 });
 
 it.each([true, false])('racing reconciliations share receipts and remove once across restart, timeout=%s', async timeout => {

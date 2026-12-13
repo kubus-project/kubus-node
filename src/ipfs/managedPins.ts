@@ -28,7 +28,7 @@ export class ManagedPins {
   constructor(
     private readonly kubo: Pick<KuboClient, 'pinLs' | 'pinAdd' | 'pinRm'>,
     private readonly store: LocalStore,
-    private readonly options: { allowUnpin?: boolean } = {},
+    private readonly options: { allowUnpin?: boolean; requireKnownOwnership?: boolean } = {},
   ) {
     this.locks = sharedLocks.get(store) ?? new Map();
     sharedLocks.set(store, this.locks);
@@ -94,6 +94,7 @@ export class ManagedPins {
         !previous || previous.state === 'released' || previous.state === 'pending'
           ? await this.probeOwnership(cid)
           : previous.ownership;
+      if (this.options.requireKnownOwnership && ownership === 'unknown') throw new Error('pin_ownership_unavailable');
       await this.store.update((state) => {
         const current = (state.managedPins ??= {})[cid] ?? {
           cid,
@@ -139,6 +140,8 @@ export class ManagedPins {
       if (record?.releaseReceipts?.[owner]) return { ownerReleased: true, pinRemoved: true };
       if (!record?.owners[owner]) {
         if (record?.releaseReceipts?.[owner] === null) return this.releaseUnreferenced(cid, { caller: owner });
+        if (!record?.releaseReceipts && record?.state === 'release_pending' && record.lastReleasedOwner === owner)
+          return this.releaseUnreferenced(cid, { caller: owner });
         return { ownerReleased: false, pinRemoved: false, reason: 'owner_not_registered' };
       }
       await this.store.update((state) => {

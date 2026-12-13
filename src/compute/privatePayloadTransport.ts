@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import type { CaptureStore } from '../captures/captureStore.js';
+import { assertCaptureNotPilot, type CaptureStore } from '../captures/captureStore.js';
 import type { KuboClient } from '../ipfs/kuboClient.js';
 import { localError } from '../localApi/pairingService.js';
 import type { LocalStore } from '../state/localStore.js';
@@ -84,6 +84,7 @@ export class PrivatePayloadTransport {
       providerEncryptionKey = encryptionPublicKey(providerPublicKey);
     } catch { throw localError(400, 'compute_provider_key_invalid'); }
     const capture = this.deps.captures.get(captureId);
+    assertCaptureNotPilot(capture);
     if (capture.kind !== 'prepared') throw localError(422, 'remote_compute_media_capture_unsupported');
     const filePaths = await walkFilePaths(capture.directory);
     if (!filePaths.includes('capture.json') || !filePaths.includes('dataset/prepared.json') ||
