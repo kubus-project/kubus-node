@@ -82,6 +82,7 @@ export interface LocalState {
     createdAt: string;
   };
   remoteJobs?: Record<string, unknown>;
+  pilotProviders?: Record<string, import('../compute/pilotProvider.js').PilotRecord>;
   /** Provider cleanup attestations by compute job id: signed, kept until the backend accepts them. */
   providerCleanupAttestations?: Record<string, StoredCleanupAttestation>;
   computeProviderSettings?: {

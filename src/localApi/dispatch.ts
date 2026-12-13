@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import type { KubusApiClient } from '../backend/kubusApiClient.js';
 import type { CapabilityRegistry } from '../capabilities/registry.js';
 import type { CaptureDraftPayload, CapturePackagePayload, CaptureStore } from '../captures/captureStore.js';
+import { assertCaptureNotPilot } from '../captures/captureStore.js';
 import type { AppConfig } from '../config/schema.js';
 import { createIdentityProof, IDENTITY_PROOF_PROTOCOL_VERSION } from '../identity/identityProof.js';
 import type { PermissionUpdateService } from '../setup/permissionUpdate.js';
@@ -697,6 +698,8 @@ async function route(
     const spatialId = publishMatch[1]!;
     const spatial = store.snapshot().spatial?.[spatialId] as Record<string, unknown> | undefined;
     if (!spatial) throw localError(404, 'spatial_not_found');
+    const captureId = (spatial.manifest as { captureId?: string } | undefined)?.captureId;
+    if (captureId) assertCaptureNotPilot(store.snapshot().captures?.[captureId] as { pilotJobId?: string } | undefined ?? {});
     // Only a record that is local (or already requested) can be offered to the backend. A superseded record
     // (for example one reconstructed from images that showed people) must never be revived by this route.
     if (spatial.state !== 'local' && spatial.state !== 'publication_requested') throw localError(409, 'spatial_not_publishable', { message: `A record in state ${String(spatial.state)} cannot be published` });
@@ -719,6 +722,7 @@ async function route(
     await store.update((state) => {
       const current = state.spatial?.[spatialId] as Record<string, unknown> | undefined;
       if (!current || (current.state !== 'local' && current.state !== 'publication_requested')) throw localError(409, 'spatial_not_publishable', { message: `A record in state ${String(current?.state)} cannot be published` });
+      if (captureId) assertCaptureNotPilot(state.captures?.[captureId] as { pilotJobId?: string } | undefined ?? {});
       current.publishInFlightAt = new Date().toISOString();
     });
     let result: Awaited<ReturnType<typeof api.publishExistingSpatial>>;

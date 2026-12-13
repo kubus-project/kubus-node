@@ -1,6 +1,7 @@
 import { localError } from '../localApi/pairingService.js';
 import { ManagedPins } from '../ipfs/managedPins.js';
 import { removeFaceReviewImages } from './faceReview.js';
+import { assertCaptureNotPilot } from '../captures/captureStore.js';
 import type { KuboClient } from '../ipfs/kuboClient.js';
 import type { LocalStore } from '../state/localStore.js';
 import type { SpatialManifest } from './models.js';
@@ -75,8 +76,11 @@ export async function supersedeSpatialRecord(
   newId: string,
 ): Promise<SupersedeResult> {
   const records = (deps.store.snapshot().spatial || {}) as Record<string, StoredSpatial>;
+  const captures = deps.store.snapshot().captures || {};
   const old = records[oldId];
   const replacement = records[newId];
+  if (old?.manifest) assertCaptureNotPilot(captures[old.manifest.captureId] as { pilotJobId?: string } | undefined ?? {});
+  if (replacement?.manifest) assertCaptureNotPilot(captures[replacement.manifest.captureId] as { pilotJobId?: string } | undefined ?? {});
   if (!old?.manifest) throw localError(404, 'spatial_record_not_found', { message: 'No local spatial record has the id to supersede' });
   if (!replacement?.manifest) throw localError(404, 'spatial_replacement_not_found', { message: 'No local spatial record has the replacing id' });
   if (oldId === newId) throw localError(422, 'spatial_supersede_self', { message: 'A record cannot supersede itself' });

@@ -150,13 +150,13 @@ it('reports the input released once pin release is switched on and the same rele
   expect(pins.size).toBe(0);
   expect(store.snapshot().privateComputeCids![cid]!.releasedAt).toBeDefined();
 });
-it('says released for an input that was released, shared with another owner, or never ours to remove', async () => {
+it('retains unresolved evidence for a shared, surrendered or absent owner', async () => {
   const { own, manager, runtime } = await fixture();
   await own();
   await manager.acquire(cid, 'archive:other-authorized-record');
-  expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: true });
-  expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: true });
-  expect(await runtime.releaseUnusedInput(syntheticCid('unknown-input'))).toEqual({ released: true });
+  expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: false, reason: 'other_references' });
+  expect(await runtime.releaseUnusedInput(cid)).toEqual({ released: false, reason: 'other_references' });
+  expect(await runtime.releaseUnusedInput(syntheticCid('unknown-input'))).toEqual({ released: false, reason: 'unresolved' });
 });
 it('releases every encrypted input pinned under an owner, for a requester that crashed before it learned the CID', async () => {
   const { own, runtime, kubo, store, pins } = await fixture();
@@ -169,6 +169,5 @@ it('releases every encrypted input pinned under an owner, for a requester that c
   // The other owner's input is untouched.
   expect(store.snapshot().privateComputeCids![other]!.releasedAt).toBeUndefined();
   expect(pins.has(canonicalPinCid(other))).toBe(true);
-  // Nothing under an owner: nothing to release, which is released.
-  expect(await runtime.releaseInputsOwnedBy('requester-input:00000000-0000-4000-8000-000000000000')).toEqual({ released: true });
+  expect(await runtime.releaseInputsOwnedBy('requester-input:00000000-0000-4000-8000-000000000000')).toEqual({ released: false, reason: 'unresolved' });
 });
