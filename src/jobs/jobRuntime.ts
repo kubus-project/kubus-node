@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { AnalyticsStore } from '../analytics/analyticsStore.js';
-import type { CaptureStore } from '../captures/captureStore.js';
+import { assertCaptureNotPilot, type CaptureStore } from '../captures/captureStore.js';
 import { NEEDS_LOOK_LIST_LIMIT, PINNED_WEIGHTS_SHA256, effectiveMasking, publicMaskingSummary, type NeedsLook, type NeedsLookItem } from '../captures/faceMasking.js';
 import type { KuboClient } from '../ipfs/kuboClient.js';
 import { localError } from '../localApi/pairingService.js';
@@ -57,7 +57,7 @@ export interface LocalJob {
    * the Node's own job record and is not part of the manifest, which can be pinned and published.
    */
   maskingDetail?: Record<string, unknown>;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; workerFailed?: true };
   createdAt: string;
   updatedAt: string;
   startedAt?: string;
@@ -298,6 +298,7 @@ export class JobRuntime {
   /** The cleanup start() began and did not wait out; set while it is still running. */
   private startupCleanup: Promise<void> | undefined;
   private readonly tasks = new Map<string, Promise<void>>();
+  private readonly authorizedPilotJobs = new Set<string>();
   /** Tail of the in-flight reconstruction request per capture id. */
   private readonly captureLocks = new Map<string, Promise<void>>();
   constructor(
@@ -409,6 +410,20 @@ export class JobRuntime {
   }
 
   async create(type: JobType, input: Record<string, unknown>): Promise<LocalJob> {
+    return this.createForCapture(type, input);
+  }
+
+  async createPilot(type: JobType, input: Record<string, unknown>, pilotJobId: string): Promise<LocalJob> {
+    if (input.remoteComputeJobId !== pilotJobId) throw Object.assign(new Error('This capture is reserved for its private network job.'), { statusCode: 409, code: 'pilot_capture_reserved' });
+    return this.createForCapture(type, input, pilotJobId);
+  }
+
+  authorizePilotJob(pilotJobId: string): void {
+    this.authorizedPilotJobs.add(pilotJobId);
+    this.schedule();
+  }
+
+  private async createForCapture(type: JobType, input: Record<string, unknown>, pilotJobId?: string): Promise<LocalJob> {
     if (this.hasBlockedCleanup() || this.startupCleanup) {
       // The worker may be back since the cleanup last failed; ask again before refusing. A hung worker must not hold
       // the request for the whole fetch timeout: wait a short, bounded time. The attempt carries on in the
@@ -423,6 +438,8 @@ export class JobRuntime {
     const captureId = typeof input.captureId === 'string' ? input.captureId : '';
     if (!captureId) throw localError(400, 'job_capture_required');
     const target = this.deps.captureStore.get(captureId);
+    assertCaptureNotPilot(target, pilotJobId);
+    if (pilotJobId && target.pilotJobId !== pilotJobId) assertCaptureNotPilot(target);
     // Import refuses a record without an artwork, but only after training and export. An artwork-less capture is a
     // normal thing to hold (private, not yet for an artwork), so the job must name one now, not burn a GPU run first.
     if (!String(input.artworkId || target.artworkId || '')) {
@@ -615,7 +632,11 @@ export class JobRuntime {
   private async dispatch(): Promise<void> {
     try {
       while (this.running.size < this.deps.concurrency) {
-        const next = this.list().reverse().find((job) => job.state === 'queued');
+        const next = this.list().reverse().find((job) => {
+          if (job.state !== 'queued') return false;
+          const capture = this.deps.store.snapshot().captures?.[String(job.input.captureId || '')] as { pilotJobId?: string } | undefined;
+          return !capture?.pilotJobId || (capture.pilotJobId === job.input.remoteComputeJobId && this.authorizedPilotJobs.has(capture.pilotJobId));
+        });
         if (!next) break;
         const controller = new AbortController();
         this.running.set(next.id, controller);
@@ -730,7 +751,7 @@ export class JobRuntime {
       if (!response.ok) {
         // FastAPI reports the reason under `detail`, as a string or as a typed object.
         const failure = workerFailure(body, response.status);
-        throw Object.assign(new Error(failure.message), { code: failure.code });
+        throw Object.assign(new Error(failure.message), { code: failure.code, workerFailed: true });
       }
       // Nothing is imported, and no record is made, for a result whose faces the worker did not mask.
       const unmasked = missingMasking(job.input.maskFaces as { photos?: boolean; video?: boolean } | undefined, body.provenance);
@@ -761,6 +782,11 @@ export class JobRuntime {
         current.state = aborted ? 'cancelled' : 'failed';
         current.stage = aborted ? 'cancelled' : 'failed';
         current.error = { code: String((error as { code?: string }).code || (aborted ? 'cancelled' : 'job_failed')), message: String((error as Error).message || error) };
+        // A failed child alone is ambiguous: this catch also handles local storage and transport errors.
+        const remote = current.input.remoteComputeJobId;
+        if (typeof remote === 'string' && this.deps.store.snapshot().pilotProviders?.[remote] &&
+            ((error as { workerFailed?: boolean }).workerFailed || ['provider_face_review_required', 'face_masking_failed'].includes(current.error.code)))
+          current.error.workerFailed = true;
         current.completedAt = current.updatedAt = new Date().toISOString();
         current.logs.push({ at: current.updatedAt, level: aborted ? 'warn' : 'error', message: current.error.message });
       });
@@ -834,6 +860,8 @@ export class JobRuntime {
   }
 
   private async importOutputs(job: LocalJob, capture: ReturnType<CaptureStore['get']>, outputDirectory: string, output: WorkerOutput): Promise<Record<string, unknown>> {
+    if (capture.pilotJobId && (capture.pilotJobId !== job.input.remoteComputeJobId ||
+        typeof job.input.privateOutputRequesterPublicKey !== 'string')) assertCaptureNotPilot(capture);
     const derivation = this.derivationOf(capture, output.provenance);
     if (!Array.isArray(output.variants) || output.variants.length === 0) throw Object.assign(new Error('Worker returned no variants'), { code: 'worker_output_invalid' });
     if (output.variants.length > 16) throw new Error('worker_output_variant_limit');

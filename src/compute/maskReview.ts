@@ -5,13 +5,12 @@ import crypto from 'node:crypto';
  * backend expects for it, and the digests both ends agree on. Nothing here touches the disk or the network; the bridge
  * reads files, uploads them and decides what to do with the answers.
  *
- * The review is the owner's rule that a face stays blurred unless the person whose face it is has given permission (or
- * the mark sits on the artwork). What leaves this Node for the review, and what never does:
+ * A region stays blurred or its entire view is excluded. No reveal is offered.
  *
  * - `thumb/<name>.jpg`: each image with all reported regions already blurred. It is the only image artifact in a review set.
  *   The artist receives region positions and counts from the manifest and can report a missed face.
- * - `artifactPolicy` and `artifacts` in the local manifest declare and enumerate that blurred-only set. They are stripped before
- *   posting the existing manifest shape to the backend. Any legacy folder, unknown entry, or backend request for `original` or
+ * - `artifactPolicy` and `artifacts` declare and enumerate that blurred-only set in the posted manifest.
+ *   Any legacy folder, unknown entry, or backend request for `original` or
  *   `crop` is refused; the Node never sends those files.
  * - Stage B copies only the already blurred dataset images. The final dataset remains blurred before it can be offered to a provider.
  *
@@ -41,7 +40,7 @@ const IMAGE_NAME = /^(photo|video)_[0-9]{5}$/;
 
 export type MaskReviewUploadKind = 'thumb';
 
-/** One region the masker filled (`masked`) or flagged without filling (`flagged`), as fractions of the upright image. */
+/** Both masked and flagged regions are filled. Flagged regions also require an artist decision. */
 export interface ReviewRegion {
   index: number;
   kind: 'masked' | 'flagged';
@@ -82,8 +81,9 @@ export interface ReviewUpload {
  * limits, or a typed artifact refusal for anything that could name a path outside the blurred-only set. A worker set that fails
  * here is one the Node will not send.
  */
+const fail = (code = 'mask_review_manifest_invalid'): never => { throw Object.assign(new Error(code), { code }); };
 export function validateReviewManifest(raw: unknown): ReviewManifest {
-  const fail = (code = 'mask_review_manifest_invalid'): never => { throw Object.assign(new Error(code), { code }); };
+
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail();
   const manifest = raw as Partial<ReviewManifest>;
   if (manifest.schema !== MASK_REVIEW_SET_SCHEMA || !Array.isArray(manifest.images)) fail();
@@ -157,12 +157,21 @@ export function expectedReviewUploads(manifest: ReviewManifest): ReviewUpload[] 
   return manifest.artifacts.map(artifact => ({ ...artifact }));
 }
 
-/** Local-only safety fields are not part of the current backend manifest request. */
-export function backendReviewManifest(manifest: ReviewManifest): Omit<ReviewManifest, 'artifactPolicy' | 'artifacts'> {
-  const body = { ...manifest } as Record<string, unknown>;
-  delete body.artifactPolicy;
-  delete body.artifacts;
-  return body as Omit<ReviewManifest, 'artifactPolicy' | 'artifacts'>;
+/** Both the wire-size check and the POST use the complete, validated covered-only set. */
+export function backendReviewManifest(manifest: ReviewManifest): ReviewManifest {
+  const { schema, workerVersion, artifactPolicy, artifacts, images } = validateReviewManifest(manifest);
+  const id = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}';
+  const photo = new RegExp(`^photos/${id}[.](jpg|png)$`);
+  const frame = new RegExp(`^videos/${id}[.](mp4|mov)$`);
+  return {
+    schema, workerVersion, artifactPolicy,
+    artifacts: artifacts.map(({ kind, name, relative }) => ({ kind, name, relative })),
+    images: images.map(({ name, input, kind, width, height, seconds, regions }) => {
+      if (!(kind === 'frame' ? frame : photo).test(input)) fail();
+      return { name, input, kind, width, height, ...(kind === 'frame' ? { seconds } : {}),
+        regions: regions.map(({ index, kind, box }) => ({ index, kind, box })) };
+    }),
+  };
 }
 
 /** Validate both the manifest's own artifact list and every entry found on disk. */
