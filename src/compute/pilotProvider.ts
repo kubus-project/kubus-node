@@ -8,7 +8,7 @@ import type { LocalState } from '../state/localStore.js';
 import { PRIVATE_OUTPUT_PROTOCOL, type PrivateOutputCommitment } from './privateOutputTransport.js';
 import { cleanupState, PROVIDER_CLEANUP_SCHEMA, TERMINAL_JOB_STATES,
   type CleanupItemStatus, type ProviderCleanupAttestation, type ProviderCleanupPayload } from './providerCleanupAttestation.js';
-import type { ComputeProviderSettings } from './providerSettings.js';
+import { effectiveComputeProviderSettings, type ComputeProviderSettings } from './providerSettings.js';
 import type { RemoteComputeRuntime } from './remoteComputeRuntime.js';
 
 export interface PilotRecord {
@@ -29,7 +29,7 @@ function pilot(job: RemoteComputeJob): boolean {
 
 const live = ['ACCEPTED', 'INPUT_READY', 'RUNNING'];
 const children = (state: LocalState, id: string) => (Object.values(state.jobs ?? {}) as LocalJob[])
-  .filter(child => child.input?.remoteComputeJobId === id || child.input?.captureId === 'remote-' + id);
+  .filter(child => child.input?.remoteComputeJobId === id);
 
 /** Only the poll owns this slot. The ordinary cleanup timer and ordinary failure handler have no pilot records. */
 export class PilotProvider {
@@ -37,7 +37,7 @@ export class PilotProvider {
   private retryAt = 0;
 
   constructor(private readonly deps: ConstructorParameters<typeof RemoteComputeRuntime>[0],
-    private readonly prepareWorker: (job: RemoteComputeJob, nodeId: string, owner: string) => Promise<LocalJob>,
+    private readonly prepareWorker: (job: RemoteComputeJob, nodeId: string, owner: string, pilotJobId?: string) => Promise<LocalJob>,
     private readonly sendOutput: (job: RemoteComputeJob, child: LocalJob) => Promise<void>) {}
 
   private get records() { return this.deps.store.snapshot().pilotProviders ?? {}; }
@@ -61,7 +61,9 @@ export class PilotProvider {
       await work();
       this.backoff.success();
       this.retryAt = 0;
-    } catch {
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      if (status === 401 || status === 403) throw error;
       this.retryAt = Date.now() + this.backoff.failure();
       this.deps.logger.warn({ code: 'pilot_provider_retry', retryAt: this.retryAt }, 'pilot provider will retry');
     }
@@ -77,10 +79,12 @@ export class PilotProvider {
       await gate.assertUsefulOperation('remote_compute_acceptance');
       const receivedAt = new Date().toISOString();
       await store.update(state => {
+        const current = effectiveComputeProviderSettings(this.deps.config, state);
+        if (current.paused || !current.enabled) throw new Error('pilot_offers_disabled');
         (state.pilotProviders ??= {})[job.id] = { phase: 'intended', nodeId, receivedAt, id: job.id, inputCid: job.inputCid, inputHash: job.inputHash };
       });
       // Even if the POST reply is lost, only a targeted read can settle the intention.
-      await api.transitionProviderComputeJob(job.id, { nodeId, state: 'ACCEPTED', metadata: { acceptedAt: receivedAt } });
+      await api.transitionProviderComputeJobOnce(job.id, { nodeId, state: 'ACCEPTED', metadata: { acceptedAt: receivedAt } });
     });
   }
 
@@ -98,25 +102,28 @@ export class PilotProvider {
       const final = TERMINAL_JOB_STATES.some(state => state === job.state);
       if (record.phase === 'intended') {
         if (final && job.acceptedAt === null) await store.update(state => { delete state.pilotProviders![id]; });
-        else if (live.includes(job.state) || job.state === 'OUTPUT_READY' || (final && Number.isFinite(Date.parse(job.acceptedAt ?? ''))))
+        else if (live.includes(job.state) || job.state === 'OUTPUT_READY' || (final && Number.isFinite(Date.parse(job.acceptedAt ?? '')))) {
           await store.update(state => { state.pilotProviders![id]!.phase = 'owned'; });
+          if (live.includes(job.state)) this.deps.jobs.authorizePilotJob(id);
+        }
         return;
       }
       if (final) return this.clean(job, record);
+      if (live.includes(job.state)) this.deps.jobs.authorizePilotJob(id);
       if (!live.includes(job.state) || record.decryptedInput || record.statement) return;
       const child = children(store.snapshot(), id)[0];
       if (!child) {
         const key = job.verification?.requesterEncryptionPublicKey;
         if (typeof key !== 'string' || !key) throw new Error('private_output_requester_key_unavailable');
         // The child links back to this job. There is no second save to lose its id.
-        if (job.state !== 'RUNNING') await this.prepareWorker(job, nodeId, 'provider-input:' + id);
+        if (job.state !== 'RUNNING') await this.prepareWorker(job, nodeId, 'provider-input:' + id, id);
       } else if (child.state === 'failed' || child.state === 'cancelled') {
         if (child.state === 'failed' && child.error?.workerFailed)
-          await api.transitionProviderComputeJob(id, { nodeId, state: 'FAILED', metadata: { code: child.error.code } });
+          await api.transitionProviderComputeJobOnce(id, { nodeId, state: 'FAILED', metadata: { code: child.error.code } });
       } else if (job.state === 'ACCEPTED') {
-        await api.transitionProviderComputeJob(id, { nodeId, state: 'INPUT_READY' });
+        await api.transitionProviderComputeJobOnce(id, { nodeId, state: 'INPUT_READY' });
       } else if (job.state === 'INPUT_READY') {
-        await api.transitionProviderComputeJob(id, { nodeId, state: 'RUNNING', metadata: { localJobId: child.id } });
+        await api.transitionProviderComputeJobOnce(id, { nodeId, state: 'RUNNING', metadata: { localJobId: child.id } });
       } else if (child.state === 'completed') await this.sendOutput(job, child);
     });
   }
@@ -126,7 +133,7 @@ export class PilotProvider {
     const { id, nodeId, statement } = record;
     if (statement) {
       if (statement.payload.finalState !== job.state) throw new Error('pilot_final_state_changed');
-      const answer = await api.submitProviderCleanupAttestation(id, { nodeId, attestation: statement }) as
+      const answer = await api.submitProviderCleanupAttestationOnce(id, { nodeId, attestation: statement }) as
         { jobId?: string; state?: string } | null;
       if (answer?.jobId !== id || answer.state !== statement.payload.state) throw new Error('pilot_cleanup_unconfirmed');
       await store.update(state => { state.pilotProviders![id]!.phase = answer.state === 'complete' ? 'finished' : 'review'; });

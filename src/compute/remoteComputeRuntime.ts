@@ -770,7 +770,7 @@ export class RemoteComputeRuntime {
       await this.providerCleanup.runPreparation(job.id, async () => {
         const pinOwner = record!.cleanup?.pinOwner;
         if (!pinOwner) throw localError(409, 'legacy_provider_pin_ownership_requires_review');
-        const local = await this.prepareWorker(job, nodeId, pinOwner, () => this.providerCleanup.assertPreparing(job.id));
+        const local = await this.prepareWorker(job, nodeId, pinOwner, undefined, () => this.providerCleanup.assertPreparing(job.id));
         await this.deps.store.update(state => {
           const current = state.remoteJobs![job.id] as RemoteRuntimeRecord;
           current.localJobId = local.id; current.state = 'RUNNING'; current.updatedAt = new Date().toISOString();
@@ -790,24 +790,27 @@ export class RemoteComputeRuntime {
     }
   }
 
-  private async prepareWorker(job: RemoteComputeJob, nodeId: string, pinOwner: string, check?: () => void): Promise<LocalJob> {
+  private async prepareWorker(job: RemoteComputeJob, nodeId: string, pinOwner: string, pilotJobId?: string, check?: () => void): Promise<LocalJob> {
     const captureId = `remote-${job.id}`;
     const directory = path.join(this.deps.config.localDataPath, 'private', 'remote-jobs', job.id, 'capture');
-    await new ManagedPins(this.deps.kubo, this.deps.store).acquire(job.inputCid, pinOwner);
+    await new ManagedPins(this.deps.kubo, this.deps.store, { requireKnownOwnership: Boolean(pilotJobId) }).acquire(job.inputCid, pinOwner);
     check?.();
     const encrypted = await this.deps.kubo.cat(job.inputCid);
     check?.();
     await this.deps.transport.decryptToDirectory(encrypted, job.inputKeyEnvelope as unknown as ComputeKeyEnvelope, directory, job.inputHash, { nodeId, inputCid: job.inputCid });
     check?.();
     const capture = await this.readRemoteCapture(captureId, directory);
-    await this.deps.captures.registerRemote(capture);
+    await this.deps.captures.registerRemote(capture, pilotJobId);
     check?.();
     const requesterKey = isPrivateOutput(job) ? job.verification?.requesterEncryptionPublicKey : null;
     if (isPrivateOutput(job) && typeof requesterKey !== 'string') throw localError(422, 'private_output_requester_key_unavailable');
-    return this.deps.jobs.create(job.type as 'spatial.reconstruct', {
+    const input = {
       captureId, artworkId: capture.artworkId, markerId: capture.markerId, remoteComputeJobId: job.id,
       ...(requesterKey ? { privateOutputRequesterPublicKey: requesterKey } : {}),
-    });
+    };
+    return pilotJobId
+      ? this.deps.jobs.createPilot('spatial.reconstruct', input, pilotJobId)
+      : this.deps.jobs.create(job.type as 'spatial.reconstruct', input);
   }
 
   private async submitProviderOutput(job: RemoteComputeJob, local: LocalJob, record: RemoteRuntimeRecord): Promise<void> {
@@ -830,7 +833,10 @@ export class RemoteComputeRuntime {
       ...(privateOutput ? { privateOutput } : {}),
     };
     const signature = await this.deps.identity.signPayload(payload);
-    await this.deps.api.submitProviderComputeOutput(job.id, { nodeId, outputManifestCid, outputCids, receipt: { payload, signature } });
+    const submit = isPrivateOutput(job) && job.verification?.sameOwner === true
+      ? this.deps.api.submitProviderComputeOutputOnce.bind(this.deps.api)
+      : this.deps.api.submitProviderComputeOutput.bind(this.deps.api);
+    await submit(job.id, { nodeId, outputManifestCid, outputCids, receipt: { payload, signature } });
   }
 
   /** Gives a provider record the terminal state the backend reports for its job. Idempotent: an unchanged state is not written again. */

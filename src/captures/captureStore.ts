@@ -9,6 +9,7 @@ import { VIDEO_EXTENSIONS, VIDEO_MAX_BYTES, VIDEO_MIN_BYTES, type VideoExtension
 import { PHOTO_EXTENSIONS, PHOTO_MAX_BYTES, PHOTO_MAX_COUNT, PHOTO_MIN_COUNT, listPhotoSources, type PhotoFacts } from './photoPackage.js';
 import { FaceMaskingReportError, readPremaskedReport, type CaptureFaceMasking } from './faceMasking.js';
 import { newFaceKeepRecord, type FaceKeepRecord } from './faceKeep.js';
+import { jobIdPattern } from '../jobs/ownedWorkDirectory.js';
 
 export interface CaptureFilePayload { path: string; contentBase64: string; mimeType?: string }
 export interface CapturePackagePayload {
@@ -52,6 +53,8 @@ export interface CaptureRecord {
   sizeBytes: number;
   fileCount: number;
   directory: string;
+  /** Present while this provider-held source is reserved to one private network job. */
+  pilotJobId?: string;
   retention?: { deleteAfter?: string };
   /** `video`, `photos` or `mixed` for a media package; absent or `frames` for posed frames; `prepared` for verified blurred provider input. */
   kind?: CapturePackageKind | 'prepared';
@@ -84,6 +87,13 @@ export interface CaptureRecord {
    * instead of creating a duplicate.
    */
   localCaptureId?: string;
+}
+
+export function assertCaptureNotPilot(record: Pick<CaptureRecord, 'pilotJobId'>, expectedPilotJobId?: string): void {
+  if (!record.pilotJobId || record.pilotJobId === expectedPilotJobId) return;
+  throw Object.assign(new Error('This capture is reserved for its private network job.'), {
+    statusCode: 409, code: 'pilot_capture_reserved',
+  });
 }
 
 /**
@@ -884,6 +894,7 @@ export class CaptureStore {
     options: { capturedAt?: string; maskFaces?: boolean } = {},
   ): Promise<CaptureRecord> {
     const base = this.get(baseCaptureId);
+    assertCaptureNotPilot(base);
     if (base.kind !== 'photos') throw localError(422, 'capture_extension_invalid', { message: 'A video can only be added to a photo capture (kind photos)' });
     const video = await this.resolveVideoFile(videoPath);
     const photos = await listPhotoSources(base.directory);
@@ -1163,16 +1174,23 @@ export class CaptureStore {
 
   async delete(id: string): Promise<void> {
     const record = this.get(id);
+    assertCaptureNotPilot(record);
     if (this.hasActiveJob(id)) throw localError(409, 'capture_in_use');
     await fs.rm(record.directory, { recursive: true, force: true });
     await this.store.update((state) => { if (state.captures) delete state.captures[id]; });
   }
 
-  async registerRemote(record: CaptureRecord): Promise<CaptureRecord> {
+  async registerRemote(record: CaptureRecord, pilotJobId?: string): Promise<CaptureRecord> {
     if (!record.private || record.schema !== 'kubus.capture/1' || !path.isAbsolute(record.directory)) throw localError(400, 'remote_capture_invalid');
+    if (pilotJobId && (record.id !== 'remote-' + pilotJobId || !jobIdPattern.test(pilotJobId))) throw localError(400, 'remote_capture_pilot_binding_invalid');
     await fs.access(record.directory);
-    await this.store.update((state) => { (state.captures ??= {})[record.id] = record; });
-    return structuredClone(record);
+    const saved = { ...record, ...(pilotJobId ? { pilotJobId } : {}) };
+    await this.store.update((state) => {
+      const current = state.captures?.[saved.id] as CaptureRecord | undefined;
+      if (current?.pilotJobId) assertCaptureNotPilot(current, pilotJobId);
+      (state.captures ??= {})[saved.id] = saved;
+    });
+    return structuredClone(saved);
   }
 
   async removeRemote(id: string): Promise<void> {

@@ -188,13 +188,25 @@ export class KubusApiClient {
     return this.request(`/api/compute/provider/jobs/${encodeURIComponent(jobId)}/transition`, { method: 'POST', body: payload });
   }
 
+  transitionProviderComputeJobOnce(jobId: string, payload: Record<string, unknown>): Promise<RemoteComputeJob> {
+    return this.request(`/api/compute/provider/jobs/${encodeURIComponent(jobId)}/transition`, { method: 'POST', body: payload, singleAttempt: true });
+  }
+
   submitProviderComputeOutput(jobId: string, payload: Record<string, unknown>): Promise<RemoteComputeJob> {
     return this.request(`/api/compute/provider/jobs/${encodeURIComponent(jobId)}/output`, { method: 'POST', body: payload });
+  }
+
+  submitProviderComputeOutputOnce(jobId: string, payload: Record<string, unknown>): Promise<RemoteComputeJob> {
+    return this.request(`/api/compute/provider/jobs/${encodeURIComponent(jobId)}/output`, { method: 'POST', body: payload, singleAttempt: true });
   }
 
   /** The provider's signed statement of what it did with a finished job's data; only the job's provider may send it. */
   submitProviderCleanupAttestation(jobId: string, payload: { nodeId: string; attestation: { payload: unknown; signature: string } }): Promise<unknown> {
     return this.request(`/api/compute/provider/jobs/${encodeURIComponent(jobId)}/cleanup`, { method: 'POST', body: payload });
+  }
+
+  submitProviderCleanupAttestationOnce(jobId: string, payload: { nodeId: string; attestation: { payload: unknown; signature: string } }): Promise<unknown> {
+    return this.request(`/api/compute/provider/jobs/${encodeURIComponent(jobId)}/cleanup`, { method: 'POST', body: payload, singleAttempt: true });
   }
 
   // Managed requester bridge. These use the Node's own operator token and always name this node; the backend
@@ -296,11 +308,12 @@ export class KubusApiClient {
     throw last instanceof Error ? last : new Error(String(last));
   }
 
-  private async request<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean; authorization?: string } = {}): Promise<T> {
+  private async request<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean; authorization?: string; singleAttempt?: boolean } = {}): Promise<T> {
     const method = init.method ?? 'GET';
     const backoff = new Backoff(500, 5000);
     let last: unknown;
-    for (let attempt = 0; attempt <= this.retries; attempt += 1) {
+    const retries = init.singleAttempt ? 0 : this.retries;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
@@ -323,7 +336,7 @@ export class KubusApiClient {
         return normalizeData(parsed) as T;
       } catch (error) {
         last = error;
-        if (!isTransient(error) || attempt >= this.retries) throw error;
+        if (!isTransient(error) || attempt >= retries) throw error;
         await sleep(backoff.failure());
       } finally {
         clearTimeout(timeout);

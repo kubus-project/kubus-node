@@ -81,6 +81,14 @@ describe('KubusApiClient', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('does not retry a pilot provider decision after an ambiguous server failure', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: 'unavailable' }), { status: 503 }));
+    const client = new KubusApiClient({ baseUrl: 'http://api.test', auth: new BearerAuthProvider('synthetic'), retries: 2 });
+    await expect(client.transitionProviderComputeJobOnce('synthetic-job', { nodeId: 'synthetic-node', state: 'ACCEPTED' }))
+      .rejects.toMatchObject({ status: 503 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('fetches the public pin set separately from rewardable cids', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
       success: true,
