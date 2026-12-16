@@ -7,9 +7,13 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { KubusApiClient, KubusApiError, requesterPass } from '../src/backend/kubusApiClient.js';
 import type { ManagedReconstruction, RemoteComputeJob } from '../src/backend/models.js';
 import { ManagedRequesterBridge, workerPrepare, renamePrepared, type ManagedRequesterDeps, type PrepareOutcome, type ReviewPrepare } from '../src/compute/managedRequesterBridge.js';
+import { ComputeIdentityService } from '../src/compute/computeIdentity.js';
 import { backendReviewManifest, canonicalJson, canonicalSha256, applyDocument, expectedReviewUploads, manifestHasTooManyImages, manifestHasTooManyRegions, reviewFileRefusal, reviewSizeRefusal, validateReviewManifest } from '../src/compute/maskReview.js';
+import { PrivatePayloadTransport } from '../src/compute/privatePayloadTransport.js';
 import { PRIVATE_OUTPUT_PROTOCOL, SPATIAL_OUTPUT_PROTOCOL } from '../src/compute/privateOutputTransport.js';
+import { LocalStore } from '../src/state/localStore.js';
 import { WORKER_TYPED_ERROR_CODES, WORKER_UNNAMED_TYPED_ERROR_CODES } from '../src/spatial/workerClient.js';
+import { syntheticCid } from './fixtures/contentIds.js';
 
 /**
  * The reviewed prepare on the requester Node. The worker is a fake that writes what stage A and
@@ -183,7 +187,7 @@ function decide(decisions: Record<string, unknown>, digest = canonicalSha256(dec
   review.decisionsSha256 = digest;
 }
 
-function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
+function makeHarness(extra: Partial<ManagedRequesterDeps> = {}, captureOverride?: ManagedRequesterDeps['captures']) {
   const api = {
     claimReconstruction: vi.fn(async () => null as ManagedReconstruction | null),
     reconstructionRetention: vi.fn(async () => ({ purge: [] as string[] })),
@@ -232,7 +236,7 @@ function makeHarness(extra: Partial<ManagedRequesterDeps> = {}) {
       return {};
     }),
   };
-  const captures = { registerRemote: vi.fn(async (record: unknown) => record), removeRemote: vi.fn(async () => undefined) };
+  const captures = captureOverride ?? { registerRemote: vi.fn(async (record: unknown) => record), removeRemote: vi.fn(async () => undefined) };
   const transport = { encryptCapture: vi.fn(async () => ({ inputCid: 'bafyinput1', inputBytes: 11, inputHash: 'e'.repeat(64), inputKeyEnvelope: {}, jobSpec: { fileCount: 2 } })) };
   const remote = {
     stagePrivateOutput: vi.fn(), signedAcknowledgement: vi.fn(),
@@ -429,6 +433,75 @@ describe('mask review: the reviewed prepare on the requester bridge', () => {
     expect(review.state).toBe('applied');
     expect(review.summary).toEqual(await sharedFixture('maskreview-record.json'));
     expect(failures).toEqual([]);
+  });
+
+  test('only the applied reviewed capture is encrypted to its provider, and the provider decrypts no original bytes', async () => {
+    const records = new Map<string, { directory: string }>();
+    const captures = {
+      get: vi.fn((id: string) => records.get(id)),
+      registerRemote: vi.fn(async (record: { id: string; directory: string }) => { records.set(record.id, record); return record; }),
+      removeRemote: vi.fn(async (id: string) => { records.delete(id); }),
+    };
+    const requesterStore = new LocalStore(path.join(dataRoot, 'requester-store.json'));
+    const providerStore = new LocalStore(path.join(dataRoot, 'provider-store.json'));
+    const wrongProviderStore = new LocalStore(path.join(dataRoot, 'wrong-provider-store.json'));
+    await Promise.all([requesterStore.load(), providerStore.load(), wrongProviderStore.load()]);
+    const requesterIdentity = new ComputeIdentityService(requesterStore);
+    const providerIdentity = new ComputeIdentityService(providerStore);
+    const wrongProviderIdentity = new ComputeIdentityService(wrongProviderStore);
+    const providerPublicKey = (await providerIdentity.publicIdentity()).encryptionPublicKey;
+    const inputCid = syntheticCid('reviewed-private-input');
+    let encrypted = Buffer.alloc(0);
+    const kubo = {
+      pinLs: vi.fn(async () => ({ Keys: {} })),
+      pinAdd: vi.fn(async () => undefined),
+      addBytes: vi.fn(async (bytes: Uint8Array) => { encrypted = Buffer.from(bytes); return { Hash: inputCid }; }),
+    };
+    const requesterTransport = new PrivatePayloadTransport({ captures: captures as never, kubo: kubo as never, store: requesterStore, identity: requesterIdentity, dataRoot, maxInputBytes: 1024 * 1024 });
+    const encryptCapture = vi.spyOn(requesterTransport, 'encryptCapture');
+    const providerTransport = new PrivatePayloadTransport({ captures: captures as never, kubo: kubo as never, store: providerStore, identity: providerIdentity, dataRoot, maxInputBytes: 1024 * 1024 });
+    const wrongProviderTransport = new PrivatePayloadTransport({ captures: captures as never, kubo: kubo as never, store: wrongProviderStore, identity: wrongProviderIdentity, dataRoot, maxInputBytes: 1024 * 1024 });
+    providers = [{ nodeId: providerA, encryptionPublicKey: providerPublicKey, privateOutputProtocol: PRIVATE_OUTPUT_PROTOCOL, spatialOutputProtocol: SPATIAL_OUTPUT_PROTOCOL }];
+    const { bridge } = makeHarness({ transport: requesterTransport }, captures as never);
+
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('awaiting');
+    expect(captures.registerRemote).not.toHaveBeenCalled();
+    expect(records.size).toBe(0);
+    expect(encryptCapture).not.toHaveBeenCalled();
+    expect(kubo.addBytes).not.toHaveBeenCalled();
+    expect(actions()).not.toContain('compute-job');
+
+    decide(decisionsFixture());
+    await bridge.advance(nodeId, reviewAttempt());
+    expect(review.state).toBe('applied');
+    expect(encryptCapture).toHaveBeenCalledTimes(1);
+    expect(encryptCapture.mock.calls[0]?.[1]).toBe(providerA);
+    expect(actions()).toContain('mask-review/applied');
+    expect(actions()).toContain('compute-job');
+    expect(actions().indexOf('mask-review/applied')).toBeLessThan(actions().indexOf('compute-job'));
+    expect(kubo.addBytes).toHaveBeenCalledTimes(1);
+
+    const prepared = await encryptCapture.mock.results[0]!.value;
+    const wrongOutput = path.join(dataRoot, 'wrong-provider-output');
+    await expect(wrongProviderTransport.decryptToDirectory(encrypted, prepared.inputKeyEnvelope, wrongOutput, prepared.inputHash, { nodeId: providerB, inputCid }))
+      .rejects.toMatchObject({ code: 'encrypted_payload_context_mismatch' });
+    await expect(wrongProviderTransport.decryptToDirectory(encrypted, prepared.inputKeyEnvelope, wrongOutput, prepared.inputHash, { nodeId: providerA, inputCid }))
+      .rejects.toThrow();
+    await expect(fs.stat(wrongOutput)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const providerOutput = path.join(dataRoot, 'provider-output');
+    await providerTransport.decryptToDirectory(encrypted, prepared.inputKeyEnvelope, providerOutput, prepared.inputHash, { nodeId: providerA, inputCid });
+    const received = await fs.readFile(path.join(providerOutput, 'dataset', 'images', 'photo_00000.jpg'));
+    expect(received.toString()).toBe('final copy');
+    // A prepared image alone cannot rule out a second, unreviewed file.
+    // Check the entire decrypted delivery against both synthetic originals.
+    const delivered = await listTree(providerOutput);
+    expect(delivered).toContain('dataset/images/photo_00000.jpg');
+    for (const file of delivered) {
+      const bytes = await fs.readFile(path.join(providerOutput, file));
+      for (const source of [photo, clip]) expect(bytes.includes(source), file).toBe(false);
+    }
   });
 
   test('a restart after stage A resumes at the upload, without running stage A again', async () => {
