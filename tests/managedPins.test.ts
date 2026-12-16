@@ -282,6 +282,32 @@ it('re-probes a record left pending by a crash and never removes a pin it did no
   expect(kubo.pinRm).not.toHaveBeenCalled();
   expect(pins.has(v0)).toBe(true);
 });
+it('keeps a recovered pilot pin with unknown ownership quarantined through cleanup', async () => {
+  const { store, kubo, pins } = await fixture(true);
+  const owner = 'provider-input:legacy-job';
+  await store.update((state) => {
+    (state.managedPins ??= {})[cid] = {
+      cid,
+      ownership: 'unknown',
+      owners: { [owner]: { createdAt: new Date().toISOString() } },
+      state: 'pinned',
+      updatedAt: new Date().toISOString(),
+    };
+  });
+
+  const pilot = new ManagedPins(kubo, store, { allowUnpin: true, requireKnownOwnership: true });
+  await expect(pilot.acquire(cid, owner)).rejects.toThrow('pin_ownership_unavailable');
+  expect(kubo.pinLs).not.toHaveBeenCalled();
+  expect(kubo.pinAdd).not.toHaveBeenCalled();
+  expect(await pilot.release(cid, owner)).toMatchObject({
+    ownerReleased: true,
+    pinRemoved: false,
+    reason: 'preexisting_or_unknown_pin',
+  });
+  expect(kubo.pinRm).not.toHaveBeenCalled();
+  expect(pins.has(v0)).toBe(true);
+  expect(store.snapshot().managedPins?.[cid]?.state).toBe('retained');
+});
 it('accepts the provider-output owner a remote job uses for its sealed result blobs', async () => {
   const { store, kubo, manager } = await fixture();
   const owner = 'provider-output:3ef91af5-5335-4595-8e8a-0618d2c1c039';
